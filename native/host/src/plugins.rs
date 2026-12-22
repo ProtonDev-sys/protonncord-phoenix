@@ -56,7 +56,7 @@ use protoncord_phoenix_api::{
     SPOTIFY_INTERFACE_VERSION, SpotifyApiV1,
     BLOCKED_MESSAGES_INTERFACE_VERSION, BlockedMessagesApiV1,
     SETTINGS_INTERFACE_VERSION, SETTINGS_ITEM_BUTTON, SETTINGS_ITEM_CHOICE, SETTINGS_ITEM_INPUT, SETTINGS_ITEM_SECTION,
-    SETTINGS_ITEM_SWITCH, SETTINGS_ITEM_TEXT, MAX_CHOICES, TextSinkV1,
+    SETTINGS_ITEM_SEARCH, SETTINGS_ITEM_SWITCH, SETTINGS_ITEM_TEXT, SETTINGS_ITEM_UNDER, MAX_CHOICES, TextSinkV1,
     STORAGE_INTERFACE_VERSION, SecretsApiV1, SettingsApiV1, SettingsItemV1, StartFn, Status,
     StopFn, StorageApiV1, TASKS_INTERFACE_VERSION, TaskFn, TasksApiV1, TimerSpecV1,
     TranslationApiV1, UNSUPPORTED, UiEventFn, WINDOW_INTERFACE_VERSION, WindowApiV1,
@@ -83,7 +83,7 @@ use protoncord_phoenix_api::{
     MEMBER_LIST_INTERFACE_VERSION, MemberListApiV1,
     LISTS_INTERFACE_VERSION, ListsApiV1,
     OVERLAY_INTERFACE_VERSION, OverlayApiV1,
-    SHORTCUTS_INTERFACE_VERSION, ShortcutsApiV1,
+    SHORTCUTS_INTERFACE_VERSION, ShortcutsApiV1, COMPOSER_INTERFACE_VERSION, ComposerApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -439,6 +439,7 @@ struct PluginContext {
     lists: ListsApiV1,
     overlay: OverlayApiV1,
     shortcuts: ShortcutsApiV1,
+    composer: ComposerApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -645,6 +646,12 @@ impl PluginContext {
                 set_clipboard_text: system::desktop_set_clipboard_text,
                 open_link: system::desktop_open_link,
                 run: system::desktop_run,
+                start: system::desktop_start,
+                write: system::desktop_write,
+                read: system::desktop_read,
+                end: system::desktop_end,
+                ask_permission: system::desktop_ask_permission,
+                give_back: system::desktop_give_back,
             },
             devices: DevicesApiV1 {
                 struct_size: size_of::<DevicesApiV1>() as u32,
@@ -852,6 +859,15 @@ impl PluginContext {
                 set: extensions::shortcuts_set,
                 set_handler: extensions::shortcuts_set_handler,
             },
+            composer: ComposerApiV1 {
+                struct_size: size_of::<ComposerApiV1>() as u32,
+                version: COMPOSER_INTERFACE_VERSION,
+                context: null_mut(),
+                set_handler: extensions::composer_set_handler,
+                set_keys: extensions::composer_set_keys,
+                edit: extensions::composer_edit,
+                read: extensions::composer_read,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -904,6 +920,7 @@ impl PluginContext {
             (&raw mut (*raw).lists.context).write(pointer);
             (&raw mut (*raw).overlay.context).write(pointer);
             (&raw mut (*raw).shortcuts.context).write(pointer);
+            (&raw mut (*raw).composer.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2153,7 +2170,10 @@ impl Manager {
                 decided_by_report.push(Some(decided));
                 continue;
             }
-            // It runs with the permissions the user left on.
+            // It runs with the permissions the user left on, and what it
+            // asked for while it ran that they left on: checked at each
+            // use, so that changes without the plugin starting again.
+            system::set_asked(&manifest.id, decided.extra());
             let allowed = decided.limit(&manifest.permissions);
             let stamp = manifest.enabled.then(|| fingerprint(&directory, &manifest, &allowed));
             if let Some(index) = self
@@ -2377,7 +2397,7 @@ impl Manager {
                 && let Some(decided) = decided
             {
                 report.approved = decided.reviewed(&report.permissions);
-                report.permissions = decided.mark(std::mem::take(&mut report.permissions));
+                report.permissions = decided.mark(grants::listed_with(std::mem::take(&mut report.permissions), &decided.added));
             }
         }
         self.last_reports = reports.clone();
@@ -3469,14 +3489,15 @@ pub(crate) fn switch(directory: &Path, enabled: bool, shown: &BTreeSet<String>) 
 /// user just did in settings. A running plugin starts again with it.
 pub(crate) fn permit(directory: &Path, key: &str, allow: bool) -> Result<(), String> {
     let manifest = read_manifest(directory)?;
-    let asked = grants::describe(&manifest.permissions);
-    let permission =
-        asked.iter().find(|permission| permission.key == key).ok_or("This plugin no longer asks for that.")?;
     let data = DATA
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .ok_or("plugins are not running")?;
+    // What it asked for while it ran is switched with the manifest's.
+    let asked = grants::listed_with(grants::describe(&manifest.permissions), &grants::decided(&data, &manifest.id).added);
+    let permission =
+        asked.iter().find(|permission| permission.key == key).ok_or("This plugin no longer asks for that.")?;
     grants::decide(&data, &manifest.id, permission, allow)
         .map_err(|error| format!("cannot save what was allowed: {error}"))?;
     if let Some(signal) = RECONCILE.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
@@ -3551,18 +3572,18 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     for item in &page.items {
         let (id, title, subtitle, label) = match item {
-            settings::PageItem::Text { title, subtitle } => (None, title, subtitle, None),
+            settings::PageItem::Text { title, subtitle, .. } => (None, title, subtitle, None),
             settings::PageItem::Section { title, subtitle } => (None, title, subtitle, None),
-            settings::PageItem::Button { id, title, subtitle, label } => (Some(id), title, subtitle, Some(label)),
+            settings::PageItem::Button { id, title, subtitle, label, .. } => (Some(id), title, subtitle, Some(label)),
             settings::PageItem::Switch { id, title, subtitle, .. } => (Some(id), title, subtitle, None),
-            settings::PageItem::Input { id, title, subtitle, value, secret } => {
+            settings::PageItem::Input { id, title, subtitle, value, secret, .. } => {
                 text(value, "an input's text", MAX_INPUT)?;
                 if *secret && !value.is_empty() {
                     return Err(format!("secret input {id:?} cannot declare its text"));
                 }
                 (Some(id), title, subtitle, None)
             }
-            settings::PageItem::Choice { id, title, subtitle, options, chosen } => {
+            settings::PageItem::Choice { id, title, subtitle, options, chosen, .. } => {
                 if !choices_fit(options) || *chosen >= options.len() {
                     return Err(format!("choice {id:?} needs 2 to {MAX_CHOICES} options of up to 60 characters, one chosen"));
                 }
@@ -3571,6 +3592,10 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
         };
         text(title, "a row's title", 200)?;
         text(subtitle, "a row's subtitle", 4096)?;
+        if let Some(look) = item.look() {
+            text(&look.tag, "a row's tag", MAX_TAG)?;
+            text(&look.hint, "an input's hint", MAX_HINT)?;
+        }
         if matches!(item, settings::PageItem::Section { .. }) && title.trim().is_empty() {
             return Err("a section needs a title".into());
         }
@@ -3865,6 +3890,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Lists => (&raw const context.lists).cast(),
                     LiveInterface::Overlay => (&raw const context.overlay).cast(),
                     LiveInterface::Shortcuts => (&raw const context.shortcuts).cast(),
+                    LiveInterface::Composer => (&raw const context.composer).cast(),
                     LiveInterface::Uploads => (&raw const context.uploads).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
@@ -3974,7 +4000,11 @@ unsafe extern "C" fn host_publish_settings(
 }
 
 /// Most rows a plugin's settings page may have.
-const MAX_SETTINGS_ITEMS: usize = 64;
+const MAX_SETTINGS_ITEMS: usize = 256;
+
+/// The longest tag at a row's end, and hint in an empty input, in bytes.
+const MAX_TAG: usize = 60;
+const MAX_HINT: usize = 200;
 
 /// A settings or composer string: at most `limit` bytes, no control
 /// characters except line breaks.
@@ -4015,8 +4045,21 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
     }
     let title = ui_text(item.title, "settings item title", 200)?;
     let subtitle = ui_text(item.subtitle, "settings item subtitle", 4096)?;
-    Ok(match item.kind {
-        SETTINGS_ITEM_TEXT => settings::PageItem::Text { title, subtitle },
+    let kind = item.kind & !(SETTINGS_ITEM_UNDER | SETTINGS_ITEM_SEARCH);
+    let mut look = settings::Look {
+        under: item.kind & SETTINGS_ITEM_UNDER != 0,
+        search: item.kind & SETTINGS_ITEM_SEARCH != 0,
+        ..settings::Look::default()
+    };
+    // A heading is always shown, and only an input is searched with.
+    if (look.under && kind == SETTINGS_ITEM_SECTION) || (look.search && (kind != SETTINGS_ITEM_INPUT || item.checked != 0)) {
+        return Err(INVALID_ARGUMENT);
+    }
+    Ok(match kind {
+        SETTINGS_ITEM_TEXT => {
+            look.tag = ui_text(item.label, "settings item tag", MAX_TAG)?;
+            settings::PageItem::Text { title, subtitle, look }
+        }
         SETTINGS_ITEM_SECTION if !title.trim().is_empty() => settings::PageItem::Section { title, subtitle },
         SETTINGS_ITEM_SECTION => return Err(INVALID_ARGUMENT),
         SETTINGS_ITEM_BUTTON => {
@@ -4029,17 +4072,23 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
                 title,
                 subtitle,
                 label,
+                look,
             }
         }
-        SETTINGS_ITEM_SWITCH => settings::PageItem::Switch {
-            id: ui_id(item.id)?,
-            title,
-            subtitle,
-            checked: item.checked != 0,
-        },
+        SETTINGS_ITEM_SWITCH => {
+            look.tag = ui_text(item.label, "settings item tag", MAX_TAG)?;
+            settings::PageItem::Switch { id: ui_id(item.id)?, title, subtitle, checked: item.checked != 0, look }
+        }
         SETTINGS_ITEM_INPUT => {
             let secret = item.checked != 0;
-            let value = ui_text(item.label, "settings input text", MAX_INPUT)?;
+            // Its text, and what it says while it has none on a line after.
+            let text = ui_text(item.label, "settings input text", MAX_INPUT + 1 + MAX_HINT)?;
+            let (value, hint) = text.split_once('\n').unwrap_or((&text, ""));
+            if value.len() > MAX_INPUT || hint.len() > MAX_HINT || hint.contains('\n') {
+                return Err(INVALID_ARGUMENT);
+            }
+            look.hint = hint.to_owned();
+            let value = value.to_owned();
             settings::PageItem::Input {
                 id: ui_id(item.id)?,
                 title,
@@ -4047,6 +4096,7 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
                 // A secret is never shown back, whatever the plugin sends.
                 value: if secret { String::new() } else { value },
                 secret,
+                look,
             }
         }
         SETTINGS_ITEM_CHOICE => {
@@ -4056,7 +4106,7 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
             if !choices_fit(&options) || chosen >= options.len() {
                 return Err(INVALID_ARGUMENT);
             }
-            settings::PageItem::Choice { id: ui_id(item.id)?, title, subtitle, options, chosen }
+            settings::PageItem::Choice { id: ui_id(item.id)?, title, subtitle, options, chosen, look }
         }
         _ => return Err(UNSUPPORTED),
     })
@@ -5322,8 +5372,17 @@ mod tests {
         assert_eq!(page.title, "Example");
         assert_eq!(
             page.items[1],
-            settings::PageItem::Switch { id: "a".into(), title: "A".into(), subtitle: String::new(), checked: true }
+            settings::PageItem::Switch { id: "a".into(), title: "A".into(), subtitle: String::new(), checked: true, look: settings::Look::default() }
         );
+        // Rows may fold away, be searched with, and say what is typed in them.
+        let manifest = with(
+            r#"{"title":"Example","items":[{"kind":"text","title":"More","tag":"New"},{"kind":"input","id":"find","title":"","search":true,"hint":"Find one","under":true}]}"#,
+        )
+        .unwrap();
+        let items = manifest.settings.clone().unwrap().items;
+        assert!(!items[0].is_under() && items[1].is_under());
+        assert_eq!(items[0].look().unwrap().tag, "New");
+        assert!(items[1].look().is_some_and(|look| look.search && look.hint == "Find one"));
         // It survives the manifest being written back, as a switch does it.
         assert!(serde_json::to_string(&manifest).unwrap().contains(r#""settings""#));
         for refused in [

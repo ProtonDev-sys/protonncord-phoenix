@@ -97,12 +97,21 @@ enum {
     PC_SETTINGS_ITEM_SWITCH = 2, /* flipping sends the item's id with the new state */
     PC_SETTINGS_ITEM_SECTION = 3, /* a heading that starts a group of rows; since 1.6 */
     /* A line of text the user types, label holding it; checked marks a
-       secret, whose text is never shown. Leaving it changed sends its id
-       with value 0; input_text reads the text. Since 1.9. */
+       secret, whose text is never shown. A second line of label is what
+       an empty one says is typed in it; one without a title and subtitle is
+       as wide as the page. Leaving it changed sends its id with value 0;
+       input_text reads the text. Since 1.9. */
     PC_SETTINGS_ITEM_INPUT = 4,
     /* 2 to 16 options, the lines of label, with the one numbered checked
        chosen. Choosing one sends its id with the option's number. Since 1.9. */
-    PC_SETTINGS_ITEM_CHOICE = 5
+    PC_SETTINGS_ITEM_CHOICE = 5,
+    /* OR'd into a kind but SECTION: the row folds away under the row above
+       it, whose title opens and closes it. An earlier 1.9 host refuses the
+       page. */
+    PC_SETTINGS_ITEM_UNDER = 0x100,
+    /* OR'd into INPUT: Discord's search bar, whose text is sent as it is
+       typed. An earlier 1.9 host refuses the page. */
+    PC_SETTINGS_ITEM_SEARCH = 0x200
 };
 
 /* One row of a plugin's settings page, below its description. */
@@ -112,7 +121,8 @@ typedef struct pc_settings_item_v1 {
     pc_str id;       /* ASCII, at most 64 bytes; unused for text */
     pc_str title;
     pc_str subtitle;
-    pc_str label;    /* a button's label, an input's text, a choice's options */
+    pc_str label;    /* a button's label, an input's text, a choice's options,
+                        a tag at the end of a text or a switch */
     uint8_t checked; /* a switch's state, a secret input, a choice's option */
     uint8_t reserved[7];
 } pc_settings_item_v1;
@@ -1336,6 +1346,44 @@ typedef struct pc_shortcuts_api_v1 {
     pc_status (PC_CALL *set_handler)(void *context, pc_shortcut_fn handler, void *user);
 } pc_shortcuts_api_v1;
 
+/* Lookup "protoncord.composer" (since 1.9) with the "composer" capability:
+ * the text field that has the keyboard in Phoenix's window, such as the
+ * message box. Its state is JSON: {"version", "focused", "channel", "text",
+ * "start", "end", "box": {"x", "y", "width", "height"}}, offsets in UTF-16
+ * code units, start..end the selection, box in the window's logical
+ * pixels; {"version", "focused": false} when no field has the keyboard.
+ * The handler (messages: rewrite) is told (user, PC_COMPOSER_CHANGED, "",
+ * state) when it changes, and (user, PC_COMPOSER_KEY, key, state) for one
+ * of the keys set_keys (discord: interface) takes, a JSON array of at most
+ * PC_MAX_COMPOSER_KEYS such as ["Tab", "Shift+Tab", "Ctrl+Space"]; Phoenix
+ * is not given those while a field has the keyboard. edit (messages:
+ * rewrite, within a few seconds of the plugin's key or a click on something
+ * of the plugin's) takes {"version", "start", "end", "text", "caret"},
+ * replacing start..end with text and putting the caret at caret, with
+ * "select" code units after it selected if that is given, or
+ * {"version", "press": key}, giving Phoenix a key the plugin took; it
+ * types, and returns once the field shows it: PC_CONFLICT when the text
+ * changed since version, PC_NOT_FOUND when no field has the keyboard,
+ * PC_ERROR when the field did not end as asked. read (messages: rewrite)
+ * writes the state now. Conversations Secure Messaging protects are not
+ * shown: no field has the keyboard there. */
+#define PC_COMPOSER_CHANGED 1u
+#define PC_COMPOSER_KEY 2u
+#define PC_MAX_COMPOSER_KEYS 16u
+#define PC_MAX_COMPOSER_KEYS_JSON (4u * 1024u)
+#define PC_MAX_COMPOSER_EDIT (16u * 1024u)
+#define PC_MAX_COMPOSER_TEXT (16u * 1024u)
+typedef void (PC_CALL *pc_composer_event_fn)(void *user, uint32_t kind, pc_str key, pc_str json);
+typedef struct pc_composer_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_handler)(void *context, pc_composer_event_fn handler, void *user);
+    pc_status (PC_CALL *set_keys)(void *context, pc_str json);
+    pc_status (PC_CALL *edit)(void *context, pc_str json);
+    pc_status (PC_CALL *read)(void *context, const pc_text_sink_v1 *sink);
+} pc_composer_api_v1;
+
 /* Lookup "protoncord.uploads" (since 1.9) with the "uploads" capability:
  * the files the user attaches to a message. set_hook (messages: rewrite and
  * files) sets, or with NULL removes, the plugin's upload hook; unloading
@@ -1541,7 +1589,44 @@ typedef struct pc_desktop_api_v1 {
     pc_status (PC_CALL *run)(
         void *context, const pc_run_request_v1 *request, int32_t *exit_code,
         const pc_bytes_sink_v1 *output, const pc_bytes_sink_v1 *errors);
+    /* Appended after run, so check struct_size: start runs a program as
+     * run does but leaves it running, having written the request's input
+     * to it (its timeout, max_output and output_file are not used), and
+     * writes its handle; PC_CONFLICT with PC_MAX_PROCESSES running. write
+     * gives it bytes on its standard input (at most PC_MAX_PROCESS_WRITE).
+     * read writes what it printed since the last read, waiting up to
+     * timeout_ms (at most PC_MAX_PROCESS_WAIT_MS) for something:
+     * PC_TIMEOUT when nothing came, PC_NOT_FOUND once it has ended and all
+     * it printed was read. end ends it and what it started; unloading ends
+     * them all. Each needs the program under permissions.run. */
+    pc_status (PC_CALL *start)(void *context, const pc_run_request_v1 *request, uint64_t *handle);
+    pc_status (PC_CALL *write)(void *context, uint64_t handle, pc_bytes bytes);
+    pc_status (PC_CALL *read)(void *context, uint64_t handle, uint32_t timeout_ms, const pc_bytes_sink_v1 *sink);
+    pc_status (PC_CALL *end)(void *context, uint64_t handle);
+    /* Appended after end, so check struct_size: asks the user, in a window
+     * of the host's, to allow the plugin more while it runs, as when they
+     * install a tool with it. entries is one or more lines (at most
+     * PC_MAX_ASKED), each "run:<program>" (a program to run, as under
+     * permissions.run, which needs the desktop capability) or
+     * "net:<host>" (a site to reach, which needs net); reason says why, in
+     * at most PC_MAX_ASK_REASON bytes. Works only within a few seconds of
+     * the user clicking something of the plugin's, and waits for their
+     * answer. PC_OK at once when the plugin already has them all;
+     * PC_DENIED when the user said no, PC_CONFLICT while another window of
+     * the plugin's is open. What they allow is kept, listed on the plugin's
+     * Permissions page and switched off there like the manifest's. */
+    pc_status (PC_CALL *ask_permission)(void *context, pc_str entries, pc_str reason);
+    /* Appended with ask_permission: gives back entries (lines, as above)
+     * the plugin asked for while it ran and needs no longer, such as a
+     * program it removed. The manifest's own are kept. */
+    pc_status (PC_CALL *give_back)(void *context, pc_str entries);
 } pc_desktop_api_v1;
+#define PC_MAX_ASKED 8u
+#define PC_MAX_ASK_REASON 200u
+#define PC_MAX_PROCESSES 4u
+#define PC_MAX_PROCESS_WRITE (4u << 20)
+#define PC_MAX_PROCESS_READ (4u << 20)
+#define PC_MAX_PROCESS_WAIT_MS 60000u
 #define PC_MAX_CLIPBOARD_TEXT (1u << 20)
 
 /* Lookup "protoncord.devices" with the "devices" capability. */
@@ -1681,7 +1766,8 @@ static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 lay
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
 static_assert(sizeof(pc_run_request_v1) == 96, "unexpected pc_run_request_v1 layout");
-static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
+static_assert(offsetof(pc_desktop_api_v1, ask_permission) == 136, "unexpected desktop v1 prefix size");
+static_assert(sizeof(pc_desktop_api_v1) == 152, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -1715,6 +1801,7 @@ static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 lay
 static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
 static_assert(sizeof(pc_overlay_api_v1) == 72, "unexpected pc_overlay_api_v1 layout");
 static_assert(sizeof(pc_shortcuts_api_v1) == 32, "unexpected pc_shortcuts_api_v1 layout");
+static_assert(sizeof(pc_composer_api_v1) == 48, "unexpected pc_composer_api_v1 layout");
 static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
 static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
@@ -1744,7 +1831,7 @@ _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 la
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
 _Static_assert(sizeof(pc_run_request_v1) == 96, "unexpected pc_run_request_v1 layout");
-_Static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 136, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -1778,6 +1865,7 @@ _Static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 la
 _Static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
 _Static_assert(sizeof(pc_overlay_api_v1) == 72, "unexpected pc_overlay_api_v1 layout");
 _Static_assert(sizeof(pc_shortcuts_api_v1) == 32, "unexpected pc_shortcuts_api_v1 layout");
+_Static_assert(sizeof(pc_composer_api_v1) == 48, "unexpected pc_composer_api_v1 layout");
 _Static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
 _Static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");

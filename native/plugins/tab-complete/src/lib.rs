@@ -1,0 +1,766 @@
+//! TabComplete: Discord's code blocks typed in as in an editor. Inside a
+//! fenced block, Tab indents to the next stop (or indents the lines
+//! selected), Shift+Tab takes a level off, and Enter starts the next line
+//! as deep as it should be, closing a Luau block with its `end`. As you
+//! type, a list above the message box suggests what may come next: from
+//! the language's language server when one is installed (luau-lsp with
+//! Roblox's types, clangd, pyright, typescript-language-server,
+//! rust-analyzer), or else from the words the plugin knows of the
+//! language and the words in the message. Each language's blocks can be
+//! switched off, named by other words, or indented by other widths. These
+//! servers and most others are found in Mason's registry and installed from
+//! the settings, or added by the command that starts them, each for the
+//! blocks it is named for.
+
+mod blocks;
+mod complete;
+mod config;
+mod declared;
+mod highlight;
+mod indent;
+mod install;
+mod look;
+mod lsp;
+mod manage;
+mod page;
+mod registry;
+mod servers;
+mod signatures;
+mod snippet;
+mod text;
+mod words;
+
+use blocks::{Block, Language};
+use complete::{Item, Menu};
+use config::Config;
+use indent::Style;
+use look::Look;
+use lsp::Running;
+use manage::{Finder, Trouble};
+use page::Work;
+use protoncord_phoenix_api::{
+    COMPOSER_CHANGED, COMPOSER_KEY, CONFLICT, ComposerEdit, ComposerEvent, Host, LogLevel, OVERLAY_EVENT_CLICK, OVERLAY_EVENT_MOVE,
+    OVERLAY_EVENT_WHEEL, OverlayEvent, PcStr, Plugin, Status, export_plugin,
+    options::{Opt, Options},
+};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use text::{Change, Field};
+
+/// How long the theme's look is kept before it is read again, when a list
+/// opens.
+const LOOK_KEPT: Duration = Duration::from_secs(2);
+
+const TITLE: &str = "TabComplete";
+const DESCRIPTION: &str = "Tab, Shift+Tab and Enter indent inside code blocks as an editor does, and suggestions complete what you type, from a language server when one is installed.";
+const OPTIONS: &[Opt] = &[
+    Opt::section("Suggestions", "In code blocks, above the message box"),
+    Opt::switch("suggest", "While typing", "Ctrl+Space shows them any time", true),
+    Opt::choice("accept", "Accept with", "Up and Down pick one, Escape closes the list", &["Tab or Enter", "Tab"], "Tab or Enter"),
+];
+const STORE: &str = "tab-complete";
+const SURFACE: &str = "suggestions";
+
+/// The keys taken in a code block, and the ones more taken while the list
+/// shows.
+const BLOCK_KEYS: [&str; 4] = ["Tab", "Shift+Tab", "Enter", "Ctrl+Space"];
+const LIST_KEYS: [&str; 3] = ["Up", "Down", "Escape"];
+
+/// What the message box was last seen holding, and what shows.
+#[derive(Default)]
+struct State {
+    field: Option<Field>,
+    menu: Option<Menu>,
+    /// The keys taken now.
+    keys: Vec<&'static str>,
+    /// The version the plugin's own last edit left: it opens no list.
+    own: u64,
+    /// Whether one of the plugin's edits is being typed: the states on
+    /// the way are not the user's typing.
+    editing: bool,
+    /// A call's arguments being filled in, which Tab goes between.
+    snippet: Option<Session>,
+}
+
+/// A snippet being filled in: its stops, as byte ranges of the field's
+/// text, the one being filled, and the text they are for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Session {
+    stops: Vec<(usize, usize)>,
+    at: usize,
+    text: String,
+}
+
+impl Session {
+    /// Follows the field to `now`. A change inside the stop being filled
+    /// moves the stops after it; one anywhere else ends the session, as
+    /// does one that cannot be told.
+    fn follow(&mut self, now: &str) -> bool {
+        let old = self.text.as_str();
+        if old == now {
+            return true;
+        }
+        let prefix = old.char_indices().zip(now.chars()).find(|((_, a), b)| a != b).map_or(old.len().min(now.len()), |((at, _), _)| at);
+        let most = old.len().min(now.len()) - prefix;
+        let mut suffix = 0;
+        for (a, b) in old.chars().rev().zip(now.chars().rev()) {
+            if a != b || suffix + a.len_utf8() > most {
+                break;
+            }
+            suffix += a.len_utf8();
+        }
+        let (from, to) = (prefix, old.len() - suffix);
+        let (start, end) = self.stops[self.at];
+        if from < start || to > end {
+            return false;
+        }
+        let moved = |at: usize| (at as isize + now.len() as isize - old.len() as isize).max(0) as usize;
+        for (index, stop) in self.stops.iter_mut().enumerate() {
+            if index == self.at {
+                stop.1 = moved(stop.1);
+            } else {
+                if stop.0 >= to && stop.0 > from {
+                    stop.0 = moved(stop.0);
+                }
+                if stop.1 >= to && stop.1 > from {
+                    stop.1 = moved(stop.1);
+                }
+            }
+        }
+        self.text = now.to_owned();
+        true
+    }
+}
+
+/// Suggestions to find, for the field as it was.
+struct Job {
+    field: Field,
+    forced: bool,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Shared {
+    host: Host,
+    options: Options,
+    config: Mutex<Config>,
+    state: Mutex<State>,
+    job: Mutex<Option<Job>>,
+    woken: Condvar,
+    stopping: AtomicBool,
+    /// The servers running, by their keys.
+    servers: Mutex<HashMap<String, Arc<Running>>>,
+    /// Servers that did not start or did not stay, by their keys.
+    trouble: Mutex<HashMap<String, Trouble>>,
+    /// Servers being installed, updated or removed, or that failed to be.
+    work: Mutex<HashMap<String, Work>>,
+    finder: Mutex<Finder>,
+    /// Held while the list of servers is loaded.
+    fetching: Mutex<()>,
+    /// Held while the page is published.
+    publishing: Mutex<()>,
+    /// The language whose settings the page shows.
+    picked: Mutex<Language>,
+    /// The theme's look, and when it was read.
+    look: Mutex<Option<(Instant, Look)>>,
+}
+
+/// What a change to the field was: some text typed at the caret, or some
+/// taken away just before it.
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+    Inserted(String),
+    Deleted,
+}
+
+fn typed(previous: Option<&Field>, now: &Field) -> Option<Typed> {
+    let previous = previous?;
+    if !previous.collapsed() || !now.collapsed() {
+        return None;
+    }
+    let (old, new) = (&previous.text, &now.text);
+    if new.len() > old.len() {
+        let added = new.len() - old.len();
+        if now.start != previous.start + added
+            || new.get(..previous.start) != old.get(..previous.start)
+            || new.get(now.start..) != old.get(previous.start..)
+        {
+            return None;
+        }
+        return Some(Typed::Inserted(new.get(previous.start..now.start)?.to_owned()));
+    }
+    if new.len() < old.len() {
+        let removed = old.len() - new.len();
+        if now.start + removed != previous.start
+            || new.get(..now.start) != old.get(..now.start)
+            || new.get(now.start..) != old.get(previous.start..)
+        {
+            return None;
+        }
+        return Some(Typed::Deleted);
+    }
+    None
+}
+
+/// The line and UTF-16 column of `at` in `code`, as the protocol counts.
+fn position(code: &str, at: usize) -> (usize, usize) {
+    let before = &code[..at];
+    let line = before.matches('\n').count();
+    let column = before.rsplit('\n').next().unwrap_or("").encode_utf16().count();
+    (line, column)
+}
+
+impl Shared {
+    fn config(&self) -> Config {
+        lock(&self.config).clone()
+    }
+
+    /// The code block the caret is in and its language, if the plugin
+    /// works there.
+    fn place(&self, field: &Field) -> Option<(Block, Language)> {
+        let block = blocks::at(&field.text, field.end)?;
+        let language = self.config().language(&block.word)?;
+        Some((block, language))
+    }
+
+    // -----------------------------------------------------------------
+    // The list.
+
+    fn show(&self, state: &State) {
+        let Ok(overlay) = self.host.overlay() else { return };
+        let (Some(menu), Some(place)) = (state.menu.as_ref(), state.field.as_ref().and_then(|field| field.place)) else {
+            let _ = overlay.hide(SURFACE);
+            return;
+        };
+        // How far into its line the word starts, for the list to open
+        // under it.
+        let column = state.field.as_ref().map_or(0, |field| {
+            let start = menu.start.min(field.text.len());
+            field.text.get(text::line_start(&field.text, start)..start).map_or(0, |line| line.chars().count())
+        });
+        let _ = overlay.show(SURFACE, &menu.placement(place, column));
+        let _ = overlay.draw(SURFACE, &menu.drawing());
+    }
+
+    fn close(&self, state: &mut State) {
+        if state.menu.take().is_some()
+            && let Ok(overlay) = self.host.overlay()
+        {
+            let _ = overlay.hide(SURFACE);
+        }
+    }
+
+    /// Takes the keys the plugin needs where the caret is.
+    fn claim(&self, state: &mut State, in_block: bool) {
+        let mut keys: Vec<&'static str> = Vec::new();
+        if in_block {
+            keys.extend(BLOCK_KEYS);
+            if state.menu.is_some() {
+                keys.extend(LIST_KEYS);
+            }
+        }
+        if keys != state.keys {
+            match self.host.composer().and_then(|composer| composer.set_keys(&keys)) {
+                Ok(()) => {
+                    let told = if keys.is_empty() { "gave back its keys".to_owned() } else { format!("took {}", keys.join(", ")) };
+                    self.host.log(LogLevel::DEBUG, &told);
+                    state.keys = keys;
+                }
+                Err(status) => self.host.log(LogLevel::WARN, &format!("the keys could not be taken: status {status}")),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // The message box.
+
+    fn on_composer(&self, event: &ComposerEvent<'_>) {
+        let field = Field::parse(event.json);
+        match event.kind {
+            COMPOSER_CHANGED => self.changed(field),
+            COMPOSER_KEY => self.key(event.key, field),
+            _ => {}
+        }
+    }
+
+    fn changed(&self, field: Option<Field>) {
+        let mut state = lock(&self.state);
+        let previous = std::mem::replace(&mut state.field, field.clone());
+        let Some(field) = field else {
+            state.snippet = None;
+            self.close(&mut state);
+            return;
+        };
+        let place = self.place(&field);
+        if state.editing {
+            return;
+        }
+        if state.snippet.as_mut().is_some_and(|session| !session.follow(&field.text)) {
+            state.snippet = None;
+        }
+        if place.is_none() || !field.collapsed() || field.version == state.own {
+            self.close(&mut state);
+            self.claim(&mut state, place.is_some());
+            return;
+        }
+        let Some((block, language)) = place else { return };
+        let context = complete::context(&field.text, field.start, &block, language);
+        let change = typed(previous.as_ref(), &field);
+        // The same word, typed on or taken back: the list matches again.
+        if let Some(menu) = state.menu.as_mut()
+            && menu.start == context.start
+            && menu.context.place == context.place
+            && change.is_some()
+        {
+            menu.retype(&context.typed);
+            if menu.is_empty() {
+                self.close(&mut state);
+            } else {
+                self.show(&state);
+            }
+            self.claim(&mut state, true);
+            return;
+        }
+        self.close(&mut state);
+        self.claim(&mut state, true);
+        let starts = match change {
+            Some(Typed::Inserted(inserted)) => {
+                !inserted.contains('\n')
+                    && (inserted.chars().last().is_some_and(text::is_word) && !context.typed.is_empty()
+                        || context.trigger().is_some())
+            }
+            _ => false,
+        };
+        if starts && self.options.on("suggest") {
+            drop(state);
+            self.queue(Job { field, forced: false });
+        }
+    }
+
+    fn queue(&self, job: Job) {
+        *lock(&self.job) = Some(job);
+        self.woken.notify_all();
+    }
+
+    fn key(&self, key: &str, field: Option<Field>) {
+        let Some(field) = field else { return };
+        let mut state = lock(&self.state);
+        state.field = Some(field.clone());
+        let enter_accepts = self.options.text("accept") != "Tab";
+        if state.menu.is_some() {
+            match key {
+                "Up" | "Down" => {
+                    if let Some(menu) = state.menu.as_mut() {
+                        menu.step(if key == "Up" { -1 } else { 1 });
+                    }
+                    self.show(&state);
+                    return;
+                }
+                "Escape" => {
+                    self.close(&mut state);
+                    self.claim(&mut state, true);
+                    return;
+                }
+                "Tab" => return self.accept(state, None),
+                "Enter" if enter_accepts => return self.accept(state, None),
+                _ => {}
+            }
+        }
+        let place = self.place(&field);
+        if key == "Ctrl+Space" {
+            if place.is_some() && field.collapsed() {
+                drop(state);
+                self.queue(Job { field, forced: true });
+            }
+            return;
+        }
+        let Some((block, language)) = place else {
+            // Taken just as the caret left a block: Phoenix has it after all.
+            drop(state);
+            self.press(&field, key);
+            return;
+        };
+        if matches!(key, "Tab" | "Shift+Tab")
+            && let Some(mut session) = state.snippet.take()
+            && session.follow(&field.text)
+            && field.start >= session.stops[session.at].0
+            && field.end <= session.stops[session.at].1
+        {
+            let next = if key == "Tab" { session.at + 1 } else { session.at.saturating_sub(1) };
+            let (start, end) = session.stops[next];
+            // The last stop is where the caret ends: the session with it.
+            if next + 1 < session.stops.len() {
+                session.at = next;
+                state.snippet = Some(session);
+            }
+            self.close(&mut state);
+            drop(state);
+            let change = Change { start: field.end, end: field.end, text: String::new(), caret: start };
+            self.apply(&field, &change, end - start);
+            return;
+        }
+        let setup = self.config().setup(language).clone();
+        let style = Style { width: setup.width, close_luau: setup.close_end };
+        let change = match key {
+            "Tab" => Some(indent::tab(&field.text, &block, field.start, field.end, style)),
+            "Shift+Tab" => indent::untab(&field.text, &block, field.start, field.end, style),
+            "Enter" => Some(indent::enter(&field.text, &block, field.start, field.end, style)),
+            _ => {
+                drop(state);
+                self.press(&field, key);
+                return;
+            }
+        };
+        self.close(&mut state);
+        drop(state);
+        if let Some(change) = change {
+            self.apply(&field, &change, 0);
+        }
+    }
+
+    fn press(&self, field: &Field, key: &str) {
+        if matches!(key, "Ctrl+Space") {
+            return;
+        }
+        if let Err(status) = self.host.composer().and_then(|composer| composer.press(field.version, key)) {
+            self.host.log(LogLevel::WARN, &format!("{key} could not be given back: status {status}"));
+        }
+    }
+
+    /// Makes `change` to the field as it was, leaving `select` bytes after
+    /// the caret selected.
+    fn apply(&self, field: &Field, change: &Change, select: usize) {
+        let Ok(composer) = self.host.composer() else { return };
+        let (start, end, caret) = change.units(&field.text);
+        let after = change.apply(&field.text);
+        let select = text::units(&after, change.caret + select) - caret;
+        let edit = ComposerEdit { version: field.version, start, end, text: &change.text, caret, select };
+        lock(&self.state).editing = true;
+        match composer.edit(&edit) {
+            Ok(()) => {}
+            Err(CONFLICT) => self.host.log(LogLevel::INFO, "the message changed before an edit; it was left alone"),
+            Err(status) => self.host.log(LogLevel::WARN, &format!("an edit was not made: status {status}")),
+        }
+        // What the edit left is the plugin's own doing.
+        let now = composer.read().ok().and_then(|json| Field::parse(&json));
+        let mut state = lock(&self.state);
+        state.editing = false;
+        if let Some(now) = now {
+            if state.snippet.as_mut().is_some_and(|session| !session.follow(&now.text)) {
+                state.snippet = None;
+            }
+            state.own = now.version;
+            let in_block = self.place(&now).is_some();
+            state.field = Some(now);
+            self.claim(&mut state, in_block);
+        }
+    }
+
+    /// Puts the picked suggestion, or row `row`, in place of the word typed.
+    fn accept(&self, mut state: std::sync::MutexGuard<'_, State>, row: Option<usize>) {
+        let (Some(field), Some(menu)) = (state.field.clone(), state.menu.take()) else { return };
+        if let Ok(overlay) = self.host.overlay() {
+            let _ = overlay.hide(SURFACE);
+        }
+        let item = row.and_then(|row| menu.shown.get(row)).or_else(|| menu.picked()).cloned();
+        let caret = field.start;
+        self.claim(&mut state, true);
+        drop(state);
+        let Some(item) = item else { return };
+        if menu.start > caret || !field.collapsed() {
+            return;
+        }
+        // A call is typed with its arguments to fill in, unless its
+        // brackets are there already.
+        let snippet = item.snippet.as_deref().filter(|_| !field.text[caret..].starts_with('('));
+        let (text, stops) = match snippet {
+            Some(snippet) => {
+                let expanded = snippet::expand(snippet);
+                (expanded.text, expanded.stops)
+            }
+            None => (item.insert.clone(), Vec::new()),
+        };
+        let stops: Vec<(usize, usize)> = stops.iter().map(|(start, end)| (menu.start + start, menu.start + end)).collect();
+        let (to, select) = stops.first().map_or((menu.start + text.len(), 0), |(start, end)| (*start, end - start));
+        let change = Change { start: menu.start, end: caret, text, caret: to };
+        let expected = change.apply(&field.text);
+        self.apply(&field, &change, select);
+        if stops.len() > 1 {
+            let mut state = lock(&self.state);
+            if state.field.as_ref().is_some_and(|now| now.text == expected) {
+                state.snippet = Some(Session { stops, at: 0, text: expected });
+            }
+        }
+    }
+
+    fn on_overlay(&self, event: &OverlayEvent<'_>) {
+        if event.surface != SURFACE {
+            return;
+        }
+        let mut state = lock(&self.state);
+        let Some(menu) = state.menu.as_mut() else { return };
+        match event.kind {
+            OVERLAY_EVENT_CLICK => {
+                let Some(row) = event.point().and_then(|(_, y)| menu.row_at(y)) else { return };
+                self.accept(state, Some(row));
+            }
+            OVERLAY_EVENT_WHEEL => {
+                menu.scroll(event.delta() < 0);
+                self.show(&state);
+            }
+            OVERLAY_EVENT_MOVE if event.point().is_some_and(|(_, y)| menu.hover(y)) => self.show(&state),
+            _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Finding suggestions, on a thread of the plugin's.
+
+    fn work(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut job = lock(&self.job);
+                loop {
+                    if self.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(taken) = job.take() {
+                        break taken;
+                    }
+                    job = self.woken.wait(job).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            self.suggest(job);
+        }
+    }
+
+    fn suggest(self: &Arc<Self>, job: Job) {
+        let Some((block, language)) = self.place(&job.field) else { return };
+        let field = &job.field;
+        let context = complete::context(&field.text, field.start, &block, language);
+        let config = self.config();
+        let message = complete::Message::read(&field.text, |block| config.language(&block.word), language, field.start);
+        let mut pool = complete::known(language, &context, &message);
+        if let Some((running, (language_id, extension))) = self.server_for(&block.word, language) {
+            let code = &field.text[block.start..block.end];
+            let at = position(code, field.start - block.start);
+            let kind = (language_id.as_str(), extension.as_str());
+            if let Some(found) = running.complete("message", kind, code, at, context.trigger(), Duration::from_millis(1500))
+                && !found.is_empty()
+            {
+                let mut items: Vec<Item> = found
+                    .into_iter()
+                    .map(|found| {
+                        Item {
+                            label: found.label,
+                            insert: found.insert,
+                            kind: found.kind,
+                            detail: found.detail,
+                            filter: found.filter,
+                            sort: found.sort,
+                            snippet: found.snippet,
+                        }
+                        .signed(language, &context)
+                    })
+                    .collect();
+                if matches!(context.place, complete::Place::Code | complete::Place::Member) {
+                    message.add_to(&mut items, &context, language);
+                }
+                pool = items;
+            }
+        }
+        let mut state = lock(&self.state);
+        if state.editing {
+            return;
+        }
+        // The field may have moved on while the server answered: the list
+        // is for the word typed now, if it is still the same word.
+        let Some(now) = state.field.clone() else { return };
+        if !now.collapsed() {
+            return;
+        }
+        let Some((block, language)) = self.place(&now) else { return };
+        let current = complete::context(&now.text, now.start, &block, language);
+        if current.start != context.start || current.place != context.place {
+            return;
+        }
+        let menu = Menu::new(pool, current, self.look());
+        if menu.is_empty() || (!job.forced && !self.options.on("suggest")) {
+            self.close(&mut state);
+        } else {
+            state.menu = Some(menu);
+            self.show(&state);
+        }
+        self.claim(&mut state, true);
+    }
+
+    /// The theme's look, read again when it is older than `LOOK_KEPT`.
+    fn look(&self) -> Look {
+        let mut kept = lock(&self.look);
+        match kept.as_ref() {
+            Some((read, look)) if read.elapsed() < LOOK_KEPT => look.clone(),
+            _ => {
+                let look = Look::read(self.host);
+                *kept = Some((Instant::now(), look.clone()));
+                look
+            }
+        }
+    }
+
+    fn load(&self) {
+        let kept = self
+            .host
+            .storage()
+            .and_then(|storage| storage.begin_read(STORE)?.get(b"languages"))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        if let Some(kept) = kept {
+            *lock(&self.config) = Config::from_json(&kept);
+        }
+    }
+}
+
+struct TabComplete {
+    shared: Arc<Shared>,
+}
+
+impl Plugin for TabComplete {
+    fn new(host: Host) -> Result<Self, Status> {
+        let options = Options::load(host, OPTIONS)?;
+        let shared = Arc::new(Shared {
+            host,
+            options,
+            config: Mutex::new(Config::default()),
+            state: Mutex::new(State::default()),
+            job: Mutex::new(None),
+            woken: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            servers: Mutex::new(HashMap::new()),
+            trouble: Mutex::new(HashMap::new()),
+            work: Mutex::new(HashMap::new()),
+            finder: Mutex::new(Finder::default()),
+            fetching: Mutex::new(()),
+            publishing: Mutex::new(()),
+            picked: Mutex::new(Language::Luau),
+            look: Mutex::new(None),
+        });
+        Ok(Self { shared })
+    }
+
+    fn start(&mut self) -> Result<(), Status> {
+        let shared = &self.shared;
+        // An install that Discord was closed in the middle of.
+        if let Ok(folder) = shared.host.data_dir() {
+            install::recover_all(&folder);
+        }
+        shared.load();
+        shared.options.publish(TITLE, DESCRIPTION)?;
+        shared.publish();
+        let user = (&raw const self.shared).cast_mut().cast();
+        // SAFETY: the plugin instance, and the Arc in it, outlive the
+        // registration; the host drains events before dropping it.
+        unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
+        let working = Arc::clone(shared);
+        let _ = std::thread::Builder::new().name("tab-complete-suggest".into()).spawn(move || working.work());
+        let looking = Arc::clone(shared);
+        let _ = std::thread::Builder::new().name("tab-complete-servers".into()).spawn(move || looking.keep_up());
+        let overlay = Arc::clone(shared);
+        shared.host.overlay()?.set_handler(move |event| overlay.on_overlay(event))?;
+        let composer = Arc::clone(shared);
+        shared.host.composer()?.set_handler(move |event| composer.on_composer(event))?;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), Status> {
+        let shared = &self.shared;
+        shared.stopping.store(true, Ordering::Release);
+        // Past any look at it that is under way, so that each hears of it.
+        drop(lock(&shared.job));
+        shared.woken.notify_all();
+        if let Ok(composer) = shared.host.composer() {
+            let _ = composer.set_keys(&[]);
+            let _ = composer.clear_handler();
+        }
+        if let Ok(overlay) = shared.host.overlay() {
+            let _ = overlay.hide(SURFACE);
+        }
+        for (_, running) in std::mem::take(&mut *lock(&shared.servers)) {
+            running.stop();
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
+        let shared = unsafe { &*user.cast::<Arc<Shared>>() };
+        if let Ok(id) = unsafe { id.as_str() } {
+            shared.setting(id, value);
+        }
+    });
+}
+
+export_plugin! {
+    type: TabComplete,
+    id: "protonncord.tab-complete",
+    name: "TabComplete",
+    version: "0.1.0",
+    capabilities: ["composer", "overlay", "theme", "settings", "storage", "desktop", "net"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(text: &str, caret: usize) -> Field {
+        Field { version: 1, text: text.into(), start: caret, end: caret, place: None }
+    }
+
+    #[test]
+    fn typing_is_told_from_other_changes() {
+        assert_eq!(typed(Some(&field("ab", 1)), &field("axb", 2)), Some(Typed::Inserted("x".into())));
+        assert_eq!(typed(Some(&field("ab", 2)), &field("ab.", 3)), Some(Typed::Inserted(".".into())));
+        assert_eq!(typed(Some(&field("abc", 2)), &field("ac", 1)), Some(Typed::Deleted));
+        // The caret moved, or text came from elsewhere.
+        assert_eq!(typed(Some(&field("ab", 2)), &field("ab", 0)), None);
+        assert_eq!(typed(Some(&field("ab", 2)), &field("xab", 3)), None);
+        assert_eq!(typed(None, &field("ab", 2)), None);
+    }
+
+    #[test]
+    fn a_snippet_follows_what_is_typed_in_it() {
+        // `f(a, b)` with `a` (2..3) being filled, then `b` (5..6), then the end.
+        let mut session = Session { stops: vec![(2, 3), (5, 6), (7, 7)], at: 0, text: "f(a, b)".into() };
+        assert!(session.follow("f(x, b)"));
+        assert!(session.follow("f(xyz, b)"));
+        assert_eq!(session.stops, [(2, 5), (7, 8), (9, 9)]);
+        assert!(session.follow("f(, b)"));
+        assert_eq!(session.stops, [(2, 2), (4, 5), (6, 6)]);
+        assert!(session.follow("f(1, b)"));
+        assert_eq!(session.stops, [(2, 3), (5, 6), (7, 7)]);
+        session.at = 1;
+        assert!(session.follow("f(1, value)"));
+        assert_eq!(session.stops, [(2, 3), (5, 10), (11, 11)]);
+        // A change outside the stop being filled ends it.
+        assert!(!session.follow("g(1, value)"));
+        let mut session = Session { stops: vec![(2, 3), (4, 4)], at: 0, text: "f(a)".into() };
+        assert!(!session.follow("f(a) x"));
+    }
+
+    #[test]
+    fn positions_count_lines_and_utf16() {
+        assert_eq!(position("a\nb😀c", 7), (1, 3));
+        assert_eq!(position("abc", 0), (0, 0));
+    }
+}

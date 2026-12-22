@@ -149,6 +149,24 @@ pub(crate) struct ExtensionPage {
     pub(crate) items: Vec<PageItem>,
 }
 
+/// How a row of a plugin's settings page is drawn, besides what it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Look {
+    /// It folds away under the row above it, which opens and closes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) under: bool,
+    /// A few words at a line of text's or a switch's end, in a tag.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) tag: String,
+    /// What an empty input says is typed in it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) hint: String,
+    /// An input that is a search bar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) search: bool,
+}
+
 /// A row of a plugin's settings page.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -157,6 +175,8 @@ pub(crate) enum PageItem {
         title: String,
         #[serde(default)]
         subtitle: String,
+        #[serde(flatten)]
+        look: Look,
     },
     /// A heading that starts a group of rows.
     Section {
@@ -170,6 +190,8 @@ pub(crate) enum PageItem {
         #[serde(default)]
         subtitle: String,
         label: String,
+        #[serde(flatten)]
+        look: Look,
     },
     Switch {
         id: String,
@@ -178,6 +200,8 @@ pub(crate) enum PageItem {
         subtitle: String,
         #[serde(default)]
         checked: bool,
+        #[serde(flatten)]
+        look: Look,
     },
     /// A line of text the user types, sent to the plugin when they leave
     /// it having changed it. A secret's text is never kept here.
@@ -190,6 +214,8 @@ pub(crate) enum PageItem {
         value: String,
         #[serde(default)]
         secret: bool,
+        #[serde(flatten)]
+        look: Look,
     },
     /// A few options, one chosen, as buttons.
     Choice {
@@ -200,7 +226,28 @@ pub(crate) enum PageItem {
         options: Vec<String>,
         #[serde(default)]
         chosen: usize,
+        #[serde(flatten)]
+        look: Look,
     },
+}
+
+impl PageItem {
+    /// How it is drawn; nothing for a heading, which is always the same.
+    pub(crate) fn look(&self) -> Option<&Look> {
+        match self {
+            Self::Section { .. } => None,
+            Self::Text { look, .. }
+            | Self::Button { look, .. }
+            | Self::Switch { look, .. }
+            | Self::Input { look, .. }
+            | Self::Choice { look, .. } => Some(look),
+        }
+    }
+
+    /// Whether it folds away under the row above it.
+    pub(crate) fn is_under(&self) -> bool {
+        self.look().is_some_and(|look| look.under)
+    }
 }
 
 /// The key of plugin `plugin`'s input row `id`, on its page (`channel` 0)

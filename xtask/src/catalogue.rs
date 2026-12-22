@@ -54,7 +54,8 @@ fn pairs<'a>(environment: &[&'a str]) -> Result<Vec<(&'a str, &'a str)>> {
 
 /// What a plugin's check waits for in the log once the plugin is active.
 struct Check {
-    /// The folder under `native/plugins`.
+    /// The folder under `native/plugins`, or `<folder>:<name>` for a
+    /// further check of that plugin.
     folder: &'static str,
     /// Lines the log must show, each at least once, in any order.
     lines: &'static [&'static str],
@@ -413,6 +414,45 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(240),
     action: Some(run_from_the_command_palette),
+}, Check {
+    // A Luau block typed in the test DM's message box comes out indented,
+    // with a suggestion picked from the list; nothing is sent.
+    folder: "tab-complete",
+    lines: &[
+        "[protonncord.tab-complete] active",
+        "text fields are read for plugins",
+        "showed the surface \"suggestions\"",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(crate::code::tab_complete),
+}, Check {
+    // lua-language-server, found in Mason's registry from TabComplete's
+    // page and installed once the host's question is allowed, completes a lua
+    // block, and is removed, giving back what it was allowed.
+    folder: "tab-complete:servers",
+    lines: &[
+        "[protonncord.tab-complete] active",
+        "[protonncord.tab-complete] allowed while it ran: run:lua-language-server",
+        "[protonncord.tab-complete] installed lua-language-server",
+        "[protonncord.tab-complete] lua-language-server is ready",
+        "showed the surface \"suggestions\"",
+        "[protonncord.tab-complete] removed lua-language-server",
+        "[protonncord.tab-complete] gave back: run:lua-language-server",
+    ],
+    environment: &[],
+    within: Duration::from_secs(420),
+    action: Some(crate::code::tab_complete_servers),
+}, Check {
+    // One server of each kind that is installed another way, each running
+    // in a block of its own: from Open VSX, with npm and pip, by a batch
+    // file, and one TabComplete knows itself. Needs Node.js, Python and
+    // Java, and downloads some 300 MB.
+    folder: "tab-complete:installs",
+    lines: &["[protonncord.tab-complete] active"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(crate::code::tab_complete_installs),
 }, Check {
     // Its page's Try it shows the scare, at 5% volume.
     folder: "jumpscare",
@@ -5037,7 +5077,7 @@ fn card_under(phoenix: &Phoenix, captures: &Path, name: &str, line: &str) -> Res
 
 /// Clicks the button labelled `label` beside the row titled `row` on the
 /// open page, scrolling down to it if need be.
-fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &str) -> Result {
+pub(crate) fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &str) -> Result {
     for attempt in 0..8 {
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
@@ -7176,7 +7216,7 @@ fn copied(before: &Option<String>) -> Result<String> {
 
 /// Waits for the plugin's window titled `title`, saves a capture of it and
 /// returns it with what it reads.
-fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
+pub(crate) fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let window = loop {
         if let Some(window) = screen::find_titled(phoenix.pid, title) {
@@ -7997,16 +8037,17 @@ pub fn plugin_check(folder: &str) -> Result {
         .find(|check| check.folder == folder)
         .ok_or_else(|| format!("no check for {folder}; known: {}", names()))?;
     files::build()?;
-    let home = files::test_home(&format!("plugin-{folder}"))?;
+    let home = files::test_home(&format!("plugin-{}", folder.replace(':', "-")))?;
+    let plugin_folder = folder.split(':').next().unwrap_or(folder);
     // A bundled plugin, or else one of the tests' fixtures.
-    let mut source = files::root().join("native").join("plugins").join(folder);
+    let mut source = files::root().join("native").join("plugins").join(plugin_folder);
     if !source.is_dir() {
-        source = files::root().join("xtask").join("fixtures").join(folder);
+        source = files::root().join("xtask").join("fixtures").join(plugin_folder);
     }
     let plugin = crate::install::install_plugin(&source, &home.join("plugins"))?;
     protoncord_sandbox::grants::approve_manifest(&home.join("data"), &plugin)?;
     set_enabled(&plugin, true)?;
-    seed_options(folder, &home)?;
+    seed_options(plugin_folder, &home)?;
     if let Some((_, prepare)) = PREPARE.iter().find(|(known, _)| *known == folder) {
         prepare(&home)?;
     }
@@ -8039,7 +8080,7 @@ pub fn plugin_check(folder: &str) -> Result {
     let log = phoenix.log();
     let errors: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains("ERROR") && (line.contains(folder) || line.contains("panicked")))
+        .filter(|line| line.contains("ERROR") && (line.contains(plugin_folder) || line.contains("panicked")))
         .collect();
     if !errors.is_empty() {
         return Err(format!("{folder}: errors in the log:\n{}", errors.join("\n")));

@@ -15,6 +15,9 @@
 //! the plugin asked. Clicks, keys and the rest reach the plugin on a thread
 //! of its own (`Lane`), in order, and never hold up Phoenix or the host.
 //! Unloading a plugin removes its surfaces and images.
+//!
+//! The host's own questions (`ask.rs`) are drawn the same way, over every
+//! plugin's surfaces, which are gone while one shows.
 
 use crate::log;
 use protoncord_phoenix_api::{
@@ -44,15 +47,17 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Input::KeyboardAndMouse::{GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         WindowsAndMessaging::*,
     },
 };
 
+mod ask;
 mod faces;
 mod measure;
 mod paint;
 
+pub(crate) use ask::{Answer, Question, ask};
 pub(crate) use measure::edges as text_edges;
 
 /// What a plugin's handler is given: the event's kind, the surface's name
@@ -519,6 +524,32 @@ pub(crate) fn draw(owner: u64, name: &str, drawing: &str) -> Status {
     status
 }
 
+/// Shows a surface of the host's own at `placement`, or moves it there.
+fn put(owner: u64, name: &str, placement: Placement) {
+    with_state(|state| match state.surfaces.iter_mut().find(|surface| surface.owner == owner && surface.name == name) {
+        Some(surface) => surface.placement = placement,
+        None => {
+            state.next_version += 1;
+            let version = state.next_version;
+            state.surfaces.push(Surface { owner, name: name.to_owned(), placement, drawing: Arc::default(), version });
+        }
+    });
+    wake();
+}
+
+/// Draws a surface of the host's own.
+fn put_drawing(owner: u64, name: &str, drawing: Vec<Command>) {
+    with_state(|state| {
+        state.next_version += 1;
+        let version = state.next_version;
+        if let Some(surface) = state.surfaces.iter_mut().find(|surface| surface.owner == owner && surface.name == name) {
+            surface.drawing = Arc::new(drawing);
+            surface.version = version;
+        }
+    });
+    wake();
+}
+
 pub(crate) fn hide(owner: u64, name: &str) -> Status {
     let found = with_state(|state| {
         let before = state.surfaces.len();
@@ -602,7 +633,9 @@ pub(crate) fn revoke(owner: u64) {
     });
     drop(lane);
     if removed {
-        log("overlay", "INFO", "a plugin's surfaces were removed as it unloaded");
+        if owner != ask::HOST {
+            log("overlay", "INFO", "a plugin's surfaces were removed as it unloaded");
+        }
         wake();
     }
 }
@@ -830,9 +863,13 @@ struct Wanted {
 /// none for removed ones, each placed and drawn as it is now wanted.
 fn reconcile(painter: &mut Option<paint::Painter>) {
     let (wanted, images, images_version) = with_state(|state| {
+        // While the host asks something, nothing of a plugin's is shown
+        // that could cover it or stand beside it.
+        let asking = state.surfaces.iter().any(|surface| surface.owner == ask::HOST);
         let wanted: Vec<Wanted> = state
             .surfaces
             .iter()
+            .filter(|surface| !asking || surface.owner == ask::HOST)
             .map(|surface| Wanted {
                 owner: surface.owner,
                 name: surface.name.clone(),
@@ -853,8 +890,7 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
                     wanted.owner == live.owner && wanted.name == live.name && wanted.placement.input == live.input
                 });
             if !keep {
-                // SAFETY: a window of this thread.
-                unsafe { DestroyWindow(live.window) };
+                close(live);
             }
             keep
         });
@@ -876,8 +912,7 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
         }
         LIVES.with_borrow_mut(|lives| {
             for live in lives.drain(..) {
-                // SAFETY: a window of this thread.
-                unsafe { DestroyWindow(live.window) };
+                close(&live);
             }
         });
         return;
@@ -1001,6 +1036,19 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
         });
     }
     SHOWN.store(LIVES.with_borrow(|lives| lives.iter().filter(|live| live.shown).count()) as u32, Ordering::Relaxed);
+}
+
+/// Closes a surface's window. One that has the keyboard gives it back to
+/// Phoenix's first, so that what is typed next goes where it did before:
+/// Windows does not always do so itself, with an owner of another thread.
+fn close(live: &Live) {
+    // SAFETY: a window of this thread, whose input queue its owner shares.
+    unsafe {
+        if live.input == Input::Keyboard && GetFocus() == live.window {
+            SetFocus(live.phoenix);
+        }
+        DestroyWindow(live.window);
+    }
 }
 
 fn create(phoenix: HWND, wanted: &Wanted) -> Option<Live> {

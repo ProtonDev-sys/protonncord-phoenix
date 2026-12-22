@@ -51,7 +51,7 @@ use protoncord_phoenix_api::{
     MEMBER_LIST_INTERFACE_NAME, MEMBER_LIST_INTERFACE_VERSION,
     LISTS_INTERFACE_NAME, LISTS_INTERFACE_VERSION,
     OVERLAY_INTERFACE_NAME, OVERLAY_INTERFACE_VERSION,
-    SHORTCUTS_INTERFACE_NAME, SHORTCUTS_INTERFACE_VERSION,
+    SHORTCUTS_INTERFACE_NAME, SHORTCUTS_INTERFACE_VERSION, COMPOSER_INTERFACE_NAME, COMPOSER_INTERFACE_VERSION,
     UPLOADS_INTERFACE_NAME, UPLOADS_INTERFACE_VERSION,
 };
 use std::{
@@ -101,6 +101,7 @@ pub(crate) enum LiveInterface {
     Lists,
     Overlay,
     Shortcuts,
+    Composer,
 }
 
 impl LiveInterface {
@@ -146,6 +147,7 @@ impl LiveInterface {
             Self::Lists => "lists",
             Self::Overlay => "overlay",
             Self::Shortcuts => "shortcuts",
+            Self::Composer => "composer",
         }
     }
 }
@@ -394,6 +396,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         capability: "shortcuts",
         live: Some((LiveInterface::Shortcuts, SHORTCUTS_INTERFACE_VERSION)),
     },
+    InterfaceSpec {
+        name: COMPOSER_INTERFACE_NAME,
+        capability: "composer",
+        live: Some((LiveInterface::Composer, COMPOSER_INTERFACE_VERSION)),
+    },
 ];
 
 /// Result of resolving an interface name against [`INTERFACES`].
@@ -524,6 +531,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Lists => crate::tweaks::status(crate::lists::TWEAK.title),
         LiveInterface::Overlay => crate::overlay::available(),
         LiveInterface::Shortcuts => crate::shortcuts::available(),
+        LiveInterface::Composer => crate::fields::available(),
     }
 }
 

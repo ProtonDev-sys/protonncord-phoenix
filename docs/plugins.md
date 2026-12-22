@@ -190,6 +190,24 @@ A message that is only a link to an image shows the link above the image, where 
 
 A code block sent without a language, such as ```` ```let x = 1;``` ````, is drawn highlighted as the language it looks like: Rust, Python, JavaScript, TypeScript, JSON, HTML, CSS, C, C++, C#, Java, Go, shell, SQL, Lua, YAML, PHP or Ruby. A block it is not sure of is left plain. Only how chat shows it changes; the message stays as it was sent.
 
+## TabComplete
+
+Typing a code block in the message box works as it does in an editor. Inside a block opened with a language, such as ```` ```lua ````:
+
+- **Tab** indents to the next level, or every line of a selection, and **Shift+Tab** takes a level back out.
+- **Enter** keeps the line's indentation and goes a level deeper after `then`, `do`, `function(...)`, `{`, `:` in Python and the like; a closing `end`, `else` or `}` moves back out. In Luau it writes the `end` of an `if`, `for` or `function` for you. Outside a code block Enter sends as always.
+- A list of suggestions opens over the message box as you type: keywords, Roblox's globals, services (`game:GetService("`), members after `.` and `:`, C and C++ headers after `#include <`, and words already in the message. **Tab** or **Enter** picks one, **Up** and **Down** move through it, **Escape** closes it, **Ctrl+Space** opens it, and a click picks a row. It opens under the word being typed, in the colours, corners and shadow of the theme in use, and each suggestion is coloured as code blocks colour that kind of code.
+- Each suggestion shows its type or signature, such as `(x: number, min: number, max: number): number` for `math.clamp`, coloured as code: parameter names, types and keywords each in their own colour. Functions and variables the message's own code declares are suggested with theirs (`local part = Instance.new("Part")` is a `Part`).
+- Picking a function writes its call with the arguments it needs: `math.clamp(x, min, max)` with `x` selected, to type over. **Tab** goes on to the next argument, **Shift+Tab** back to the one before, and Tab after the last puts the caret after the brackets. A function that needs no arguments leaves the caret after `()`, and one that only takes optional ones leaves it between them. When the brackets are already there, only the name is written.
+
+**Code blocks**, in its settings, has each language's: whether TabComplete works in its blocks, the words after the fence that name it (`lua luau rbx roblox` for Luau), and how many spaces a level is.
+
+A language server suggests what fits the code itself, so a Roblox script gets the types of `Instance.new("Part")`, the members of a service and the like; without one, or while it starts, the built-in lists are used. **Add a language server** offers one for each language TabComplete knows: luau-lsp (with Roblox's types and API documentation), clangd, pyright, typescript-language-server and rust-analyzer. Searching it, by a name or a language, finds the nearly 300 more of [Mason's registry](https://github.com/mason-org/mason-registry) that run on Windows, the list Neovim's users install theirs from. **Install** asks you to let TabComplete run what it needs (the server, and Node.js, Python, Rust, Go, Java, .NET or Ruby when it is made with that, which it needs you to have), then puts it in the plugin's folder, or Go's own for a Go module. **Use a server you already have** adds a program on `PATH` by the command that starts it, as `gopls serve`, and the names of the blocks it is for.
+
+**Language servers** lists the ones there are, those TabComplete found on the PC too, with a switch for each and how it stands: running, not found, or that there is an update. A click on a server's name opens what can be changed about it: the block names it is for and the arguments it is started with, which come from [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) at first, **Update**, and **Remove**, which deletes it and gives back what it was allowed. For a block more than one server is for, the one added last is used, and one for many languages, such as a spelling checker, only where no other is.
+
+Phoenix's message box is read through Windows UI Automation and edited by typing keys into it, so a large edit far from the caret takes a moment. Conversations Secure Messaging protects are left alone.
+
 ## ExportMessages
 
 **Export Message** on a message's menu saves it to a file where you choose: one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`. With **As JSON** on, it saves what Phoenix knows of the message as data instead. Attachments are not listed yet, and messages Secure Messaging protects cannot be exported.

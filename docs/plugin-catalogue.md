@@ -133,6 +133,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: Phoenix's table drawing and its Table/Raw toggle are not found; renderers can restyle text in a message but not lay it out as a table |
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
+| TabComplete | Tab, Shift+Tab and Enter indent code blocks in the message box as an editor does, and a list completes code from built-in lists or a language server (luau-lsp, clangd, rust-analyzer, pyright, TypeScript) installed from its settings. ProtonnCord's own | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
 | CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
 | ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
