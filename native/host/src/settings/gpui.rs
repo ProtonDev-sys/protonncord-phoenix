@@ -3694,6 +3694,15 @@ fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review:
     root.with(lined(ui, panel(ui), rows))
 }
 
+/// The first row of a page opened from the page `from`: the way back there,
+/// then its title.
+fn page_top(ui: &Builders, id: &str, from: Page, title: &str) -> Div {
+    let back = ui.chip(id, "Back", false, Action::Show(from));
+    let title = ui.title(title);
+    ui.fill(&title);
+    ui.child(ui.child(ui.top_row(14.0), back), title)
+}
+
 /// What a plugin's rows are on.
 fn panel(ui: &Builders) -> Div {
     let panel = ui.column(8.0);
@@ -3769,10 +3778,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         (None, Some(plugin)) => (name, plugin.description.clone()),
         (None, None) => (name, "Not installed".to_owned()),
     };
-    let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
-    let heading = ui.title(&title);
-    ui.fill(&heading);
-    let mut top = ui.child(ui.child(ui.top_row(14.0), back), heading);
+    let mut top = page_top(ui, "protonncord-plugin-settings-back", Page::Plugins, &title);
     if let Some(plugin) = plugin {
         let toggle = ui.toggle(
             &format!("protonncord-plugin-page-{}", plugin.id),

@@ -774,24 +774,23 @@ fn background_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
 
 /// The editor for the theme `id`.
 pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate::settings::Catalog) -> Rows {
-    let back = ui.chip("protonncord-theme-back", "Themes", false, Action::Show(Page::Themes));
-    let root = root.with(ui.child(ui.map(ui.flex, ui.div()), back));
+    let top = |name: &str| page_top(ui, "protonncord-theme-back", Page::Themes, name);
     if theme_editor::editing() != Some(id) {
         reset_token_browse();
         if let Err(error) = theme_editor::open(id) {
-            return root.with(problem_card(ui, ("This theme cannot be edited here", error, tone::problem())));
+            return root.with(top(id)).with(problem_card(ui, ("This theme cannot be edited here", error, tone::problem())));
         }
     }
     let view = theme_editor::with(|editing| View { manifest: editing.manifest.clone(), picker: editing.picker, tab: editing.tab.min(TABS.len() - 1) });
     let (Some(mut view), Some(theme)) = (view, catalog.theme_by_id(id)) else {
-        return root.with(ui.words("This theme is no longer installed", ""));
+        return root.with(top(id)).with(ui.words("This theme is no longer installed", ""));
     };
     let name = view.manifest.get("name").and_then(Value::as_str).unwrap_or(id);
     let description = view.manifest.get("description").and_then(Value::as_str).unwrap_or_default();
     super::super::field::set_text(theme_editor::NAME, name);
     super::super::field::set_text(theme_editor::DESCRIPTION, description);
     let active = catalog.active_theme.as_deref() == Some(id);
-    let root = root.with(ui.child(ui.top_row(12.0), ui.title(name)));
+    let root = root.with(top(name));
 
     let labelled = |title: &str, detail: &str, control: Div| {
         let words = ui.words(title, detail);
