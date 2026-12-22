@@ -40,9 +40,24 @@ use std::{
 /// The ID of the search field on Phoenix's analytics panel, the smallest
 /// function that builds a `Field` from start to finish.
 pub(crate) const FIELD_ANCHOR: &[u8] = b"devtools-analytics-search";
-/// The ID of a dropdown on Phoenix's developer options, built in one run
-/// of calls: its options, what is chosen and what choosing does.
-pub(crate) const SELECT_ANCHOR: &[u8] = b"premium-type-override";
+/// How a page holds its dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// In a settings row, which makes an element of it.
+    Row,
+    /// As an element the page makes of it.
+    Alone,
+}
+
+/// The IDs of dropdowns built in one run of calls (a label, a description,
+/// options from a table, what is chosen and what choosing does), tried in
+/// order, each with how it is held: the premium type of the developer
+/// options up to 2.0.102075, which 2.0.102109 made an entry of a list the
+/// page draws; and the forced state of the controls beside a story of
+/// Phoenix's component playground.
+pub(crate) const SELECT_ANCHORS: [(&[u8], Held); 2] = [(b"premium-type-override", Held::Row), (b"playground-pseudo", Held::Alone)];
+/// What Phoenix calls that dropdown.
+const SELECT_NAME: &[u8] = b"leyline::hosted::select::Select";
 /// The ID of the dropdown of kinds on Phoenix's panel that tries toasts
 /// out: a dropdown with a search in it, over a list of plain names.
 pub(crate) const LONG_SELECT_ANCHOR: &[u8] = b"devtools-toasts-type";
@@ -57,20 +72,35 @@ pub(crate) const STATE_SOURCE: &[u8] = b"mana-gpui/src\\field_state.rs";
 /// it makes the entity in.
 pub(crate) const NEW_ENTITY: Pattern = Pattern::new("48 FF 82 ?? ?? 00 00");
 
-/// Which side of its ID a plain text input is made an element on.
+/// Where a plain text input is made, and made an element, by its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
+    /// Both before it.
     Before,
+    /// Both after it.
     After,
+    /// Made before it and made an element after it: the text is the
+    /// input's label.
+    Around,
 }
 
-/// The IDs of plain lines of text over a field's state, tried in order,
-/// each with the side of it the input is made an element on: the field of
-/// Phoenix's test-mode dialog, made an element and then given the ID, up
-/// to 2.0.101652; and since 2.0.101989, which rebuilt that dialog on a
-/// form field of its own, the change log override of the developer
-/// options, whose ID keys the state the input is then made over.
-pub(crate) const TEXT_ANCHORS: [(&[u8], Side); 2] = [(b"test-mode-modal-id", Side::Before), (b"change-log-override", Side::After)];
+/// Texts beside plain lines of text over a field's state, tried in order,
+/// each with where the input is made by it:
+///
+/// - the ID of the field of Phoenix's test-mode dialog, up to 2.0.101652,
+///   which made it an element and then gave it the ID;
+/// - the ID of the developer options' change log override, from 2.0.101989
+///   (which rebuilt that dialog on a form field of its own) to 2.0.102075:
+///   it keys the state the input is then made over;
+/// - the label of a clip's title in the clip editor, and of the postal
+///   code asked for where a gift card is redeemed, for 2.0.102109, whose
+///   developer options no longer have the override.
+pub(crate) const TEXT_ANCHORS: [(&[u8], Side); 4] = [
+    (b"test-mode-modal-id", Side::Before),
+    (b"change-log-override", Side::After),
+    (b"CLIPS_EDIT_TITLE", Side::Around),
+    (b"GiftCard.GIFT_CARD_REDEMPTION_MODAL_POSTAL_CODE_INPUT_LABEL", Side::Around),
+];
 /// What Phoenix asks its translations for to put in an empty answer of a
 /// new poll: the line a text input shows while it is empty.
 pub(crate) const HINT_ANCHOR: &[u8] = b"CREATE_POLL_ANSWER_PLACEHOLDER";
@@ -191,9 +221,22 @@ pub(crate) fn find_field_row(anchors: &Anchors) -> Result<usize, String> {
     unique(anchors.functions_loading(FIELD_ANCHOR), "Phoenix's analytics search field")
 }
 
-/// The function that builds a dropdown of Phoenix's developer options.
+/// The function that builds a dropdown, by the first of
+/// [`SELECT_ANCHORS`] that one function builds one with.
 pub(crate) fn find_select_row(anchors: &Anchors) -> Result<usize, String> {
-    unique(anchors.functions_loading(SELECT_ANCHOR), "Phoenix's developer options dropdown")
+    let mut errors = Vec::new();
+    for (anchor, held) in SELECT_ANCHORS {
+        let rows = anchors.functions_loading(anchor);
+        let built: Vec<usize> = rows.iter().copied().filter(|&row| dropdown_at(anchors.image, row, anchor, held).is_ok()).collect();
+        match unique(built, SELECT_WHAT) {
+            Ok(row) => return Ok(row),
+            Err(error) => {
+                errors.push(format!("{}: {error}", String::from_utf8_lossy(anchor)));
+                errors.extend(rows.iter().filter_map(|&row| dropdown_at(anchors.image, row, anchor, held).err()));
+            }
+        }
+    }
+    Err(errors.join("; "))
 }
 
 /// What may be the `TypeId` of the type called `type_name`: the sixteen
@@ -770,20 +813,37 @@ fn text_input_at(image: &Image, row: usize, anchor: &[u8], side: Side) -> Result
     let element = |call: &Call| text_element(image, call.target).map(|into_any| (call.at, into_any));
     let (made, into_any) = match side {
         Side::Before => calls.iter().rev().filter(|call| call.at < site).find_map(element),
-        Side::After => calls.iter().filter(|call| call.at > site).find_map(element),
+        Side::After | Side::Around => calls.iter().filter(|call| call.at > site).find_map(element),
     }
     .ok_or_else(|| format!("{TEXT_WHAT} is not made an element beside its ID"))?;
     let size = code::function(image, into_any)
         .and_then(|body| moved_size(&body))
         .ok_or("what makes a text input an element does not move it")?;
     // Made over its state, then built up to the element: after the ID
-    // where that keys the state.
+    // where that keys the state, before a label it is then given.
     let new = calls
         .iter()
         .rev()
-        .filter(|call| call.at < made && (side == Side::Before || call.at > site))
+        .filter(|call| {
+            call.at < made
+                && match side {
+                    Side::Before => true,
+                    Side::After => call.at > site,
+                    Side::Around => call.at < site,
+                }
+        })
         .find(|call| makes_over_entity(image, call.target))
         .ok_or_else(|| format!("{TEXT_WHAT} is not made over its state"))?;
+    // The label is the input's own: a setter of the input's, which moves
+    // it, is called between the text and the element.
+    if side == Side::Around
+        && !calls
+            .iter()
+            .filter(|call| call.at > site && call.at < made)
+            .any(|call| moves(image, call.target, size) && protoncord_hook::arguments::arguments(image, call.target) == Some(3))
+    {
+        return Err(format!("{TEXT_WHAT} is not given its label"));
+    }
     Ok((new.target, into_any, size))
 }
 
@@ -1114,20 +1174,43 @@ fn is_child_any(image: &Image, function: usize, div_size: usize) -> bool {
         && moves_element(image, first.target)
 }
 
-pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<SelectParts, String> {
-    let site = code::loads_text(image, row, SELECT_ANCHOR).ok_or("Phoenix's developer options dropdown changed")?;
-    let body = body_of(image, row, "Phoenix's developer options dropdown")?;
+const SELECT_WHAT: &str = "Phoenix's dropdown of options in a table";
+
+/// What builds a dropdown, and what its page calls once it has its ID.
+struct Dropdown {
+    new: usize,
+    options: usize,
+    adding: Adding,
+    selected: usize,
+    into_any: usize,
+    size: usize,
+    on_change: usize,
+    after: Vec<usize>,
+}
+
+/// Reads [`Dropdown`] from the function at `row`, which makes one with the
+/// ID `anchor` and holds it as `held` says.
+fn dropdown_at(image: &Image, row: usize, anchor: &[u8], held: Held) -> Result<Dropdown, String> {
+    let site = code::loads_text(image, row, anchor).ok_or_else(|| format!("{SELECT_WHAT} changed"))?;
+    let body = body_of(image, row, SELECT_WHAT)?;
     let calls = builder_calls(image, &body);
     let after: Vec<&Call> = calls.iter().filter(|call| call.at > site).collect();
-    // new, label, description, options, selected, on_change, a second
-    // handler, then the settings row that holds it.
-    let [new, _label, description, options, selected, on_change, _, row_of, ..] = after[..] else {
-        return Err(format!("the dropdown is built in {} calls, not eight", after.len()));
+    let (new, description, options, selected, on_change, holder) = match (held, &after[..]) {
+        // new, label, description, options, selected, on_change, a second
+        // handler, then the settings row that holds it.
+        (Held::Row, [new, _label, description, options, selected, on_change, _, holder, ..])
+        // new, the label's translation, label, the description's
+        // translation, description, options, selected, on_change, then the
+        // element it becomes.
+        | (Held::Alone, [new, _, _label, _, description, options, selected, on_change, holder, ..]) => {
+            (*new, *description, *options, *selected, *on_change, *holder)
+        }
+        _ => return Err(format!("the dropdown is built in {} calls, too few", after.len())),
     };
-    if !matches!(new.args[1], Value::Static(text) if image.read(text, SELECT_ANCHOR.len()) == Some(SELECT_ANCHOR))
+    if !matches!(new.args[1], Value::Static(text) if image.read(text, anchor.len()) == Some(anchor))
         // The length may come by way of another register.
         || !matches!(new.args[2], Value::Unknown | Value::Immediate(_))
-        || matches!(new.args[2], Value::Immediate(length) if length != SELECT_ANCHOR.len() as u64)
+        || matches!(new.args[2], Value::Immediate(length) if length != anchor.len() as u64)
     {
         return Err("the dropdown is not made with its ID".into());
     }
@@ -1143,39 +1226,14 @@ pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<Se
     if on_change + 16 > size {
         return Err("the dropdown's on_change lies outside it".into());
     }
-    // The settings row turns the dropdown into an element, in either of
-    // two branches, in the function it ends with.
-    let inner = code::call_targets(image, row_of.target)
-        .and_then(|targets| targets.last().copied())
-        .ok_or("the dropdown's settings row is unmapped")?;
-    let inner_calls = code::call_targets(image, inner).ok_or("the dropdown's settings row is unmapped")?;
-    let into_any = unique(
-        {
-            let mut twice: Vec<usize> = inner_calls
-                .iter()
-                .copied()
-                .filter(|&target| inner_calls.iter().filter(|&&other| other == target).count() == 2 && moves(image, target, size))
-                .collect();
-            twice.sort_unstable();
-            twice.dedup();
-            twice
-        },
-        "Select into AnyElement",
-    )?;
-    let child_any = unique(
-        {
-            let mut found: Vec<usize> = after
-                .iter()
-                .map(|call| call.target)
-                .filter(|&target| is_child_any(image, target, div_size))
-                .collect();
-            found.sort_unstable();
-            found.dedup();
-            found
-        },
-        "Div::child<AnyElement>",
-    )?;
-    Ok(SelectParts {
+    let into_any = match held {
+        Held::Row => row_element(image, holder.target, size)?,
+        Held::Alone => holder.target,
+    };
+    if !names_control(image, into_any, SELECT_NAME) {
+        return Err("the dropdown is not made an element after its handler".into());
+    }
+    Ok(Dropdown {
         new: new.target,
         options: options.target,
         adding,
@@ -1183,8 +1241,39 @@ pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<Se
         into_any,
         size,
         on_change,
-        child_any,
+        after: after.iter().map(|call| call.target).collect(),
     })
+}
+
+/// `Select -> AnyElement` as the settings row at `row` reaches it, for a
+/// dropdown of `size` bytes: in either of two branches, in the function it
+/// ends with.
+fn row_element(image: &Image, row: usize, size: usize) -> Result<usize, String> {
+    let inner = code::call_targets(image, row)
+        .and_then(|targets| targets.last().copied())
+        .ok_or("the dropdown's settings row is unmapped")?;
+    let calls = code::call_targets(image, inner).ok_or("the dropdown's settings row is unmapped")?;
+    let mut twice: Vec<usize> = calls
+        .iter()
+        .copied()
+        .filter(|&target| calls.iter().filter(|&&other| other == target).count() == 2 && moves(image, target, size))
+        .collect();
+    twice.sort_unstable();
+    twice.dedup();
+    unique(twice, "Select into AnyElement")
+}
+
+pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<SelectParts, String> {
+    let (anchor, held) = SELECT_ANCHORS
+        .into_iter()
+        .find(|(anchor, _)| code::loads_text(image, row, anchor).is_some())
+        .ok_or_else(|| format!("{SELECT_WHAT} changed"))?;
+    let Dropdown { new, options, adding, selected, into_any, size, on_change, after } = dropdown_at(image, row, anchor, held)?;
+    let mut children: Vec<usize> = after.into_iter().filter(|&target| is_child_any(image, target, div_size)).collect();
+    children.sort_unstable();
+    children.dedup();
+    let child_any = unique(children, "Div::child<AnyElement>")?;
+    Ok(SelectParts { new, options, adding, selected, into_any, size, on_change, child_any })
 }
 
 /// Everything found of Phoenix's controls: a dropdown; a search bar with
@@ -2749,6 +2838,44 @@ mod tests {
         assert!(same("My theme ", "My theme"));
         assert!(same("#5865F2", "#5865f2"));
         assert!(!same("My theme", "My themes"));
+    }
+
+    /// Every anchor of the dropdown and of the plain text field that a
+    /// build still has must read the same control. The first one is what
+    /// is used; the others are only worth keeping while they agree. That
+    /// one of them is found is `locates_every_target_build`'s to check.
+    #[test]
+    fn the_anchors_of_a_control_agree() {
+        use protoncord_hook::builds;
+        let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+        let mut paths = builds::windows_history();
+        paths.extend(std::env::var_os("PROTONCORD_PHOENIX").map(|path| ("candidate".to_owned(), path.into())));
+        for (target, path) in paths {
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let sites = crate::sites::Sites::find(&image, ui);
+            let (_, div_size) = crate::settings::plan(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}")).div_info();
+            let anchors = Anchors::new(&image, ui);
+            let mut selects = Vec::new();
+            for (anchor, _) in SELECT_ANCHORS {
+                for row in anchors.functions_loading(anchor) {
+                    if let Ok(parts) = select_at(&image, row, div_size) {
+                        eprintln!("{target}: {} {:x?}", String::from_utf8_lossy(anchor), parts);
+                        selects.push((parts.into_any, parts.size, parts.on_change, parts.adding));
+                    }
+                }
+            }
+            let mut texts = Vec::new();
+            for (anchor, side) in TEXT_ANCHORS {
+                for row in anchors.functions_loading(anchor) {
+                    if let Ok((new, into_any, size)) = text_input_at(&image, row, anchor, side) {
+                        eprintln!("{target}: {} new {new:#x} into_any {into_any:#x} size {size:#x}", String::from_utf8_lossy(anchor));
+                        texts.push((into_any, size));
+                    }
+                }
+            }
+            assert!(selects.iter().all(|parts| *parts == selects[0]), "{target}: dropdowns {selects:x?}");
+            assert!(texts.iter().all(|parts| *parts == texts[0]), "{target}: text fields {texts:x?}");
+        }
     }
 
     #[test]

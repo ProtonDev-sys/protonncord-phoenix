@@ -427,8 +427,8 @@ impl Plans {
             }
         }
         if let Ok(plan) = &self.settings {
-            for (name, present) in plan.control_checks() {
-                visit(name, available(present));
+            for (name, result) in plan.control_checks() {
+                visit(name, result);
             }
         }
         if let Ok(plan) = &self.send {
