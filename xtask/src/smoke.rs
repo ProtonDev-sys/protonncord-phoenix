@@ -140,7 +140,7 @@ fn timeline(home: &Path) -> Vec<String> {
         .unwrap_or_default()
         .lines()
         .filter_map(|line| line.split_once("[startup] ").map(|(_, said)| said))
-        .filter(|said| ["prepared ", "slowest "].iter().any(|start| said.starts_with(start)) || said.contains(" to the host"))
+        .filter(|said| ["prepared ", "slowest ", "memory "].iter().any(|start| said.starts_with(start)) || said.contains(" to the host"))
         .map(str::to_owned)
         .collect()
 }

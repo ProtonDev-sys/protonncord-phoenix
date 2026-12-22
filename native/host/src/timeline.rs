@@ -1,15 +1,17 @@
-//! Where the time ProtonnCord adds to a start goes, for the log.
+//! Where the time and memory ProtonnCord adds to a start go, for the log.
 //!
 //! Everything up to Phoenix's entry point runs on its main thread, so each
-//! millisecond here is one the window comes later.
+//! millisecond here is one the window comes later. Nothing of Phoenix runs
+//! meanwhile, so the memory is ProtonnCord's too.
 
 use std::{
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-/// The steps passed so far, in order, and when.
-static STEPS: Mutex<Vec<(&str, Instant)>> = Mutex::new(Vec::new());
+/// The steps passed so far, in order, when, and the process's private
+/// memory then, in bytes.
+static STEPS: Mutex<Vec<(&str, Instant, usize)>> = Mutex::new(Vec::new());
 /// How long each check and each install took.
 static PARTS: Mutex<Vec<(&str, &str, Duration)>> = Mutex::new(Vec::new());
 /// How many of the slowest parts of a kind the log names.
@@ -17,7 +19,22 @@ const NAMED: usize = 6;
 
 /// Notes that the start reached `step`.
 pub(crate) fn step(step: &'static str) {
-    STEPS.lock().unwrap_or_else(PoisonError::into_inner).push((step, Instant::now()));
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner).push((step, Instant::now(), private_memory()));
+}
+
+/// The memory committed for this process alone, in bytes.
+fn private_memory() -> usize {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::GetCurrentProcess,
+    };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: plain data, for which all zeroes is a value.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = size;
+    // SAFETY: the counters are writable and as large as is said.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), size) };
+    counters.PrivateUsage
 }
 
 /// Runs `work`, noting how long this part of the start took. `kind` is
@@ -58,11 +75,16 @@ pub(crate) fn lines() -> Vec<String> {
     let steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
     let parts = PARTS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut lines = Vec::new();
-    if let (Some(&(_, first)), Some(age)) = (steps.first(), age()) {
+    if let (Some(&(_, first, _)), Some(age)) = (steps.first(), age()) {
         // The process was created this long before the first step.
         let mut line = format!("{} ms from the process to the host", ms(age.saturating_sub(first.elapsed())));
         for pair in steps.windows(2) {
             line += &format!(", {} {}", pair[1].0, ms(pair[1].1.duration_since(pair[0].1)));
+        }
+        lines.push(line);
+        let mut line = String::from("memory in KB:");
+        for pair in steps.windows(2) {
+            line += &format!(" {} {:+}", pair[1].0, (pair[1].2 as i64 - pair[0].2 as i64) / 1024);
         }
         lines.push(line);
     }
