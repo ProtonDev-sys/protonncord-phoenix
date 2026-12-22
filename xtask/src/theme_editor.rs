@@ -260,17 +260,39 @@ fn press(ui: &Ui, label: &str, name: &str) -> Result {
     press_where(ui, label, name, |found| found.first().cloned())
 }
 
-/// Clicks the small button labelled `label` on the card of the theme
-/// named `theme`: the nearest one under its name.
-fn press_on_card(ui: &Ui, theme: &str, label: &str, name: &str) -> Result {
-    let title = ui.wait_for(|text| loose(text) == loose(theme), &format!("{theme}'s card"), name)?;
-    press_where(ui, label, name, |found| {
-        found
-            .iter()
-            .filter(|line| line.y > title.y && line.y - title.y < 130 && line.right > title.x - 20 && line.x - title.x < 420)
-            .min_by_key(|line| (line.y - title.y) + (line.x - title.x).abs())
-            .cloned()
-    })
+/// A zip with one file in it, stored as it is.
+fn zipped(name: &str, bytes: &[u8]) -> Vec<u8> {
+    // CRC-32, as zips have it.
+    let crc = !bytes.iter().fold(!0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 })
+    });
+    let (size, length) = (bytes.len() as u32, name.len() as u16);
+    // What both headers say alike: version 2.0, no flags, stored, a date,
+    // then the sums and lengths.
+    let mut about = Vec::new();
+    for number in [20u16, 0, 0, 0, 0x21] {
+        about.extend(number.to_le_bytes());
+    }
+    for number in [crc, size, size] {
+        about.extend(number.to_le_bytes());
+    }
+    about.extend(length.to_le_bytes());
+    about.extend(0u16.to_le_bytes());
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.extend(&about);
+    zip.extend(name.as_bytes());
+    zip.extend(bytes);
+    let directory = zip.len() as u32;
+    zip.extend(b"PK\x01\x02\x14\x00");
+    zip.extend(&about);
+    zip.extend([0; 14]);
+    zip.extend(name.as_bytes());
+    let length = zip.len() as u32 - directory;
+    zip.extend(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+    zip.extend(length.to_le_bytes());
+    zip.extend(directory.to_le_bytes());
+    zip.extend([0; 2]);
+    zip
 }
 
 /// Gives Windows' file dialog titled `title` the file `file`.
@@ -357,8 +379,9 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     }
     println!("New theme made a theme from two colours, chose it and opened its editor.");
 
-    // Its name, typed.
-    ui.type_beside("Name", "Dusk Test", "editor-name")?;
+    // Its name, typed where the page's title is.
+    let title = until("the theme's name at the page's head", || reading(&ui.read("editor-name").ok()?.1, "My theme").min_by_key(|line| line.y).cloned())?;
+    ui.type_parts(&title, &["Dusk Test"]);
     until("the name in the file", || manifest(themes, id).filter(|made| made["name"] == "Dusk Test"))?;
     ui.wait_for(is("Dusk Test"), "the name at the page's head", "editor-named")?;
 
@@ -483,40 +506,29 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     ui.read("editor-image-shown")?;
     println!("An image chosen in the dialog is copied into the theme and drawn behind Phoenix.");
 
-    // On the Themes page: a copy, which is then removed; a theme brought
-    // in; and one that names its own colours remade from three.
-    ui.open("Themes")?;
-    ui.wait_for(is("New theme"), "the Themes page", "themes-after")?;
-    press_on_card(ui, "Dusk Test", "Duplicate", "themes-after")?;
-    ui.wait_for(is("Dusk Test copy"), "the copy's card", "themes-copy")?;
+    // A copy, which is then removed; a theme brought in; and one that names
+    // its own colours remade from three.
+    ui.scroll_to("Duplicate", true, "editor-end")?;
+    press(ui, "Duplicate", "editor-end")?;
     let copy = themes.join("dusk-test-copy");
     until("the copy's folder", || (copy.join("theme.json").is_file() && copy.join("sky.bmp").is_file()).then_some(()))?;
-    press_on_card(ui, "Dusk Test copy", "Remove", "themes-copy")?;
-    let asked = ui.wait_for(|text| loose(text).starts_with(&loose("To the Recycle Bin")), "the question before a theme is removed", "themes-asked")?;
+    ui.wait_for(is("Dusk Test copy"), "the copy's own page", "editor-copied")?;
+    ui.open("Themes")?;
+    ui.wait_for(is("Dusk Test copy"), "the copy's card", "themes-copy")?;
+    ui.edit_theme("Dusk Test copy", "themes-copy")?;
+    ui.scroll_to("Move to Recycle Bin", true, "editor-copy")?;
     if !copy.exists() {
-        return Err("the theme was removed before the question was answered".into());
+        return Err("the theme was removed before it was asked for".into());
     }
-    // The Remove beside the question, not the one on another card. It is
-    // the one button in the accent on the question's row, after Keep.
-    let go = until("Remove beside the question; see themes-asked.bmp", || {
-        let capture = screen::capture(ui.window).ok()?;
-        capture.save(&ui.captures.join("themes-asked.bmp"));
-        let y = asked.center().1;
-        // Its label is drawn across the row: from the button's first
-        // pixel in the accent to its last.
-        let to = (asked.x + 900).min(capture.width - 1);
-        let left = (asked.x..to).find(|&x| orange(capture.pixel(x, y)))?;
-        let right = (left..(left + 260).min(to)).rev().find(|&x| orange(capture.pixel(x, y)))?;
-        (right - left > 30).then_some(((left + right) / 2, y))
-    })?;
-    screen::click(ui.window, go.0, go.1);
+    press(ui, "Move to Recycle Bin", "editor-copy")?;
     until("the copy gone", || (!copy.exists()).then_some(()))?;
+    ui.wait_for(is("New theme"), "the Themes page once a theme is removed", "themes-removed")?;
     let noted = fs::read_to_string(themes.join(".removed")).unwrap_or_default();
     if !noted.lines().any(|line| line == "dusk-test-copy") {
         return Err(format!("the theme removed is not noted for the installer: .removed reads {noted:?}"));
     }
     ui.gone("Dusk Test copy", "the removed theme's card is still shown", "themes-removed")?;
-    println!("A theme is copied from its card, and removed from it once the question is answered.");
+    println!("A theme is copied from its page, and moved to the Recycle Bin from it.");
 
     press(ui, "Import", "themes-removed")?;
     choose_file(ui, "Import a theme", &elsewhere.join("theme.json"))?;
@@ -526,10 +538,17 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     }
     println!("Import brings a theme in from the file chosen.");
 
-    press_on_card(ui, "Aurora", "Edit", "themes-imported")?;
+    // A theme's zip put in the folder is unpacked by itself, and gone.
+    let zip = themes.join("Zipped Theme.zip");
+    fs::write(&zip, zipped("theme.json", br##"{ "name": "Zipped Up", "palette": { "background": "#301020", "accent": "#66ccff" } }"##)).map_err(|error| error.to_string())?;
+    ui.wait_for(is("Zipped Up"), "the card of the theme in the zip", "themes-zipped")?;
+    until("the zip gone", || (!zip.exists()).then_some(()))?;
+    println!("A theme's zip dropped in the folder becomes a theme by itself.");
+
+    ui.edit_theme("Aurora", "themes-imported")?;
     ui.wait_for(is("Make it from three colours"), "the editor of a theme that names its colours", "editor-aurora")?;
     press(ui, "Remake", "editor-aurora")?;
-    ui.wait_for(is("Replace its colours?"), "the question before its colours go", "editor-remake")?;
+    ui.wait_for(|text| text.starts_with("Replace its ") && text.ends_with('?'), "the question before its colours go", "editor-remake")?;
     // The button, not the first word of the question: the one furthest right.
     press_where(ui, "Replace", "editor-remake", |found| found.iter().max_by_key(|line| line.x).cloned())?;
     until("Aurora made from three colours", || {

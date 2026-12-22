@@ -18,7 +18,7 @@
     "environment": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"],
     "run": ["claude", "codex", "grok", "agy"]
   },
-  "description": "Ask @claude, @grok, @gemini or @codex to answer or to do something for you: start a message with the keyword, such as a reply saying @claude who is this, and the answer follows as your next message, in your voice, or wherever you asked. /claude and the others ask privately. Each keyword has its own model, and Discord tools that do as much there as you let it.",
+  "description": "Start a message with @claude, @grok, @gemini or @codex to have it answered.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Fun"],
   "settings": {

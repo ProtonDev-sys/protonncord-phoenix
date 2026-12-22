@@ -330,7 +330,7 @@ impl Ui<'_> {
     /// title, level with it or its description, so the scan covers a band
     /// from the title down. Other things share that band: a button's
     /// label, and in a grid the next card's title and switch.
-    fn switch(&self, title: &str, name: &str) -> Result<(i32, i32)> {
+    fn switch(&self, title: &str, name: &str) -> Result<(i32, i32, bool)> {
         /// A run of switch-coloured pixels along one row of the capture.
         struct Run {
             first: i32,
@@ -423,16 +423,31 @@ impl Ui<'_> {
         match best {
             Some(run) => {
                 let middle = (run.first + run.last) / 2 + if run.on { 0 } else { KNOB_TO_TRACK };
-                Ok((middle, run.y))
+                Ok((middle, run.y, run.on))
             }
             None => Err(self.failure(&format!("no switch on the {title} row"), name, &lines)),
         }
     }
 
     pub(crate) fn toggle(&self, title: &str, name: &str) -> Result {
-        let (x, y) = self.switch(title, name)?;
+        let (x, y, _) = self.switch(title, name)?;
         screen::click(self.window, x, y);
         Ok(())
+    }
+
+    /// Checks the switch of the row titled `title` is `on`, or off.
+    fn switched(&self, title: &str, on: bool, name: &str) -> Result {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match self.switch(title, name) {
+                Ok((_, _, shown)) if shown == on => return Ok(()),
+                Ok(_) if Instant::now() > deadline => {
+                    return Err(format!("{title}'s switch is not {}; see {name}.bmp", if on { "on" } else { "off" }));
+                }
+                Err(error) if Instant::now() > deadline => return Err(error),
+                _ => thread::sleep(Duration::from_millis(300)),
+            }
+        }
     }
 
     /// Clicks the words `label`, once they are there: a button.
@@ -655,12 +670,42 @@ impl Ui<'_> {
         Err(self.failure(&format!("scrolling the page did not bring up {title}"), name, &last))
     }
 
-    /// Leaves a plugin's page by its Back button, at the page's top:
-    /// scrolled back to, where the page was scrolled down.
+    /// Leaves a plugin's page or a theme's by the arrow before its title, at
+    /// the page's top: scrolled back to, where the page was scrolled down.
     pub(crate) fn back(&self, name: &str) -> Result {
-        let (x, y) = self.scroll_to("Back", false, name)?.center();
-        screen::click(self.window, x, y);
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last = None;
+        loop {
+            let capture = screen::capture(self.window)?;
+            let (x, y) = (capture.width / 2 + 100, capture.height / 2);
+            screen::hover(self.window, x, y);
+            thread::sleep(Duration::from_millis(150));
+            screen::scroll(self.window, x, y, 60);
+            thread::sleep(Duration::from_millis(700));
+            let (capture, lines) = self.read(name)?;
+            // The title is the first line of the page with an icon close
+            // before it, at the page's left edge. The chat behind the page
+            // is read as well, right of it.
+            let edge = lines.iter().filter(|line| line.y < 100).find(|line| loose(&line.text) == "protonncord").map(|line| line.x);
+            let inked = |line: &Line| {
+                let ground = capture.pixel(line.x - 4, line.center().1);
+                let differs = |x: i32, y: i32| capture.pixel(x, y).iter().zip(ground).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 60;
+                (line.x - 36..line.x - 8).any(|x| (line.y..line.bottom).any(|y| differs(x, y)))
+            };
+            let title = edge.and_then(|edge| {
+                lines.iter().filter(|line| line.y > 120 && line.y < 420 && (edge + 40..edge + 420).contains(&line.x) && inked(line)).min_by_key(|line| line.y)
+            });
+            // Once the page has come to rest there.
+            let at = title.map(|title| (title.x - 24, title.center().1));
+            if let Some((x, y)) = at.filter(|_| at == last) {
+                screen::click(self.window, x, y);
+                return Ok(());
+            }
+            last = at;
+            if Instant::now() > deadline {
+                return Err(self.failure("no way back at the page's top", name, &lines));
+            }
+        }
     }
 
     /// What stands at the end of the row titled `title`, the first of
@@ -713,7 +758,12 @@ impl Ui<'_> {
 
     /// As [`Ui::type_beside`], with a second and a half between the `parts`.
     fn type_parts_beside(&self, title: &str, parts: &[&str], name: &str) -> Result {
-        let field = self.beside(title, name)?;
+        self.type_parts(&self.beside(title, name)?, parts);
+        Ok(())
+    }
+
+    /// Types `parts` in place of what `field` reads.
+    pub(crate) fn type_parts(&self, field: &Line, parts: &[&str]) {
         let (x, y) = field.center();
         screen::click(self.window, x, y);
         thread::sleep(Duration::from_millis(400));
@@ -732,7 +782,6 @@ impl Ui<'_> {
         }
         thread::sleep(Duration::from_millis(300));
         screen::press_enter(self.window);
-        Ok(())
     }
 
     /// Chooses `option` in the dropdown of the row titled `title`: opens
@@ -812,33 +861,48 @@ impl Ui<'_> {
         }
     }
 
-    /// The plugin name itself opens the detail page.
-    /// Opens the page of the plugin titled `title` by the Settings button
-    /// on its tile: the first one right of the title, level with it.
+    /// Opens the page of the plugin titled `title` by a press on its tile.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        // Both in one reading: the tiles may still move as the page opens.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let found = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
+        // The tiles may still move as the page opens: where it holds.
+        thread::sleep(Duration::from_millis(400));
+        let (capture, mut lines) = self.read(name)?;
+        lines.extend(self.read_closely(&capture)?);
+        let now = lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y).cloned();
+        let (x, y) = now.unwrap_or(found).center();
+        screen::click(self.window, x, y);
+        Ok(())
+    }
+
+    /// The middle of an icon at the end of the row that has the page's title
+    /// `title`: the last one for 0, the one before it for 1.
+    fn icon_at_end(&self, title: &str, from_end: i32, name: &str) -> Result<(i32, i32)> {
+        /// How wide a page is, an icon's button, and what is between two.
+        const PAGE: i32 = 696;
+        const BUTTON: i32 = 32;
+        const GAP: i32 = 4;
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let (capture, mut lines) = self.read(name)?;
-            lines.extend(self.read_closely(&capture)?);
-            let button = lines.iter().filter(|line| loose(&line.text) == loose(title)).find_map(|found| {
-                let level = found.center().1;
-                lines
-                    .iter()
-                    .filter(|line| loose(&line.text) == loose("Settings") && line.x > found.right && (line.center().1 - level).abs() < 16)
-                    .min_by_key(|line| line.x)
-            });
-            if let Some(button) = button {
-                let (x, y) = button.center();
-                screen::click(self.window, x, y);
-                return Ok(());
+            let (_, lines) = self.read(name)?;
+            // Not the sidebar's row of the same name, which is further down.
+            let found = lines.iter().filter(|line| loose(&line.text) == loose(title) && line.y < 420).max_by_key(|line| line.x);
+            if let Some(found) = found {
+                return Ok((found.x + PAGE - BUTTON / 2 - from_end * (BUTTON + GAP), found.center().1));
             }
             if Instant::now() > deadline {
-                return Err(self.failure(&format!("{title}'s tile has no Settings button"), name, &lines));
+                return Err(self.failure(&format!("no page titled {title}"), name, &lines));
             }
             thread::sleep(Duration::from_millis(400));
         }
+    }
+
+    /// Opens the editor of the theme named `theme` by the pencil on its card.
+    pub(crate) fn edit_theme(&self, theme: &str, name: &str) -> Result {
+        /// From where a card's name starts to the middle of its pencil.
+        const PENCIL: i32 = 342 - 2 * 10 - 16;
+        let title = self.wait_for(|text| loose(text) == loose(theme), &format!("{theme}'s card"), name)?;
+        screen::click(self.window, title.x + PENCIL, title.center().1);
+        Ok(())
     }
 
     /// Opens User Settings by clicking the gear in the user panel, at the
@@ -1024,21 +1088,29 @@ pub fn run() -> Result {
     ui.sidebar_row("Themes")?;
     println!("Sidebar shows the ProtonnCord heading with Plugins and Themes, above Log Out.");
 
-    let plugins_page = |text: &str| on_of(text).is_some() || text == "None installed";
     ui.open("Plugins")?;
     ui.expect(plugins_page, "the Plugins page", "plugins")?;
     println!("One click on Plugins rendered the Plugins page.");
-    // OCR reads the middle dot as a bullet.
-    let themes_page = |text: &str| text.starts_with("Using") && text.ends_with("own colours");
+    let themes_page = |text: &str| loose(text) == loose("New theme");
+    let active = home.join("themes").join(".active");
+    let chosen = |id: Option<&str>| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let saved = fs::read_to_string(&active).ok();
+            if saved.as_deref().map(str::trim) == id {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the theme chosen is {saved:?}, not {id:?}"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
     ui.open("Themes")?;
-    ui.expect(
-        |text| text.ends_with("Using Midnight Orchid"),
-        "the saved theme",
-        "themes",
-    )?;
-    ui.toggle("Midnight Orchid", "theme-initial-off")?;
-    ui.expect(themes_page, "Discord's own colours", "themes-initial-off")?;
-    println!("One click on Themes rendered the Themes page.");
+    ui.expect(themes_page, "the Themes page", "themes")?;
+    ui.press("Discord", "theme-initial-off")?;
+    chosen(None)?;
+    println!("One click on Themes rendered the Themes page, and one on Discord's card gave its own colours back.");
     ui.open("Plugins")?;
     ui.expect(plugins_page, "the Plugins page again", "plugins-again")?;
     println!("Switching back to Plugins rendered immediately.");
@@ -1054,16 +1126,9 @@ pub fn run() -> Result {
     ui.expect(plugins_page, "the Plugins page on first click after reopening settings", "plugins-reopened")?;
     println!("Closing and reopening settings still rendered Plugins on one click.");
 
-    // OCR may read a leading 0 as O and a 1 as l.
-    let count = |enabled: &[char]| {
-        let enabled = enabled.to_vec();
-        move |text: &str| {
-            on_of(text) == Some(1) && text.starts_with(enabled.as_slice())
-        }
-    };
     let title = "ProtonCord Diagnostics";
     ui.toggle(title, "toggle")?;
-    ui.expect(count(&['0', 'O']), "0 of 1 on", "disabled")?;
+    ui.switched(title, false, "disabled")?;
     ui.phoenix.wait_for_log(
         "[protoncord.diagnostics] unloaded",
         1,
@@ -1085,9 +1150,10 @@ pub fn run() -> Result {
         return Err("a plugin that is off was told of a switch".into());
     }
     ui.back("settings-switched")?;
-    ui.expect(count(&['0', 'O']), "0 of 1 on", "back-from-settings")?;
+    ui.expect(plugins_page, "the Plugins page again", "back-from-settings")?;
+    ui.switched(title, false, "back-from-settings")?;
     ui.toggle(title, "toggle-off")?;
-    ui.expect(count(&['1', 'l', 'I']), "1 of 1 on", "enabled")?;
+    ui.switched(title, true, "enabled")?;
     ui.phoenix.wait_for_log(
         "[protoncord.diagnostics] active",
         2,
@@ -1131,13 +1197,9 @@ pub fn run() -> Result {
     let sample = (before_theme.width / 2, before_theme.height * 2 / 3);
     let original_bg = before_theme.pixel(sample.0, sample.1);
 
-    let theme = "Midnight Orchid";
-    ui.toggle(theme, "theme-on")?;
-    ui.expect(
-        |text| text.ends_with("Using Midnight Orchid"),
-        "the example theme active",
-        "theme-active",
-    )?;
+    ui.press("Midnight Orchid", "theme-on")?;
+    chosen(Some("midnight-orchid"))?;
+    thread::sleep(Duration::from_millis(700));
     let (active_cap, _) = ui.read("theme-active-color")?;
     let active_bg = active_cap.pixel(sample.0, sample.1);
     if active_bg == original_bg {
@@ -1146,8 +1208,13 @@ pub fn run() -> Result {
         ));
     }
 
-    ui.toggle(theme, "theme-active-switch")?;
-    ui.expect(themes_page, "Discord's colours again", "theme-off")?;
+    // A second press on the card of the theme that is on leaves it on.
+    ui.press("Midnight Orchid", "theme-again")?;
+    thread::sleep(Duration::from_millis(500));
+    chosen(Some("midnight-orchid"))?;
+    ui.press("Discord", "theme-off")?;
+    chosen(None)?;
+    thread::sleep(Duration::from_millis(700));
     let (off_cap, _) = ui.read("theme-off-color")?;
     let reverted_bg = off_cap.pixel(sample.0, sample.1);
     if reverted_bg != original_bg {
@@ -1155,17 +1222,14 @@ pub fn run() -> Result {
             "turning Midnight Orchid off did not restore Discord's colours (expected {original_bg:?}, got {reverted_bg:?})"
         ));
     }
-    if fs::read_to_string(home.join("themes").join(".active")).is_ok() {
-        return Err("turning the theme off left it saved as active".into());
-    }
     println!(
-        "The theme switch recoloured Phoenix live ({original_bg:?} -> {active_bg:?}) and restored Discord's colours ({reverted_bg:?})."
+        "The theme's card recoloured Phoenix live ({original_bg:?} -> {active_bg:?}) and restored Discord's colours ({reverted_bg:?})."
     );
 
     // Folders dropped in while Phoenix runs. The plugin arrives switched on
     // and asking for the network. Nobody here approved that, so it does not
     // run and its switch shows off. The switch only shows what it asks for;
-    // "Allow and turn on" under that approves it. Its DLL belongs to
+    // "Turn on", in the switch's place there, approves it. Its DLL belongs to
     // another plugin, so it is then found and refused.
     let dropped_theme = home.join("themes").join("Dropped Theme");
     fs::create_dir_all(&dropped_theme).map_err(|error| error.to_string())?;
@@ -1213,7 +1277,7 @@ pub fn run() -> Result {
         "that the dropped plugin waits for approval",
         "dropped-asks",
     )?;
-    ui.expect(|text| on_of(text) == Some(2) && text.starts_with(['1', 'l', 'I']), "1 of 2 on", "dropped-off")?;
+    ui.switched("Dropped Example", false, "dropped-off")?;
     let approvals = home.join("data").join("protoncord-host").join("permissions.json");
     let listed = |under: &str| {
         fs::read_to_string(&approvals)
@@ -1245,7 +1309,8 @@ pub fn run() -> Result {
         return Err("allowing the dropped plugin did not record what was approved".into());
     }
     println!("A plugin dropped in switched on waited: its switch showed what it asks for, and allowing that approved it.");
-    // Each permission has a switch of its own on the plugin's page.
+    // Turned on, its page is its own, where each permission has a switch.
+    // With nothing to set, the list of them is open.
     ui.toggle("Connect to 1 site", "dropped-permission")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while approved() || !listed("denied") {
@@ -1286,10 +1351,10 @@ fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
         ui.wait_for(test, what, name)?;
     }
     println!("Theme folders that cannot be used are listed with why: bad JSON, no name, a wrong colour, a CSS theme.");
-    ui.toggle("Damaged Image", "broken-damaged")?;
-    ui.wait_for(|text| loose(text).contains(&loose("couldn'tshowthebackground")), "the damaged image's error", "broken-damaged-on")?;
+    ui.press("Damaged Image", "broken-damaged")?;
+    ui.wait_for(|text| loose(text).contains(&loose("nobackground")), "the damaged image's error", "broken-damaged-on")?;
     ui.phoenix.wait_for_log("could not load", 1, Duration::from_secs(10))?;
-    ui.toggle("Damaged Image", "broken-damaged-off")?;
+    ui.press("Discord", "broken-damaged-off")?;
     println!("A theme whose image is damaged applies without it, and its card says why.");
     for folder in ["unclosed", "nameless", "wrong-colour", "web-theme", "damaged"] {
         fs::remove_dir_all(themes.join(folder)).map_err(|error| error.to_string())?;
@@ -1302,29 +1367,10 @@ fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
     Ok(())
 }
 
-/// How many plugins the Plugins page counts, from its "2 of 5 on". OCR
-/// reads a one as an l or an I, a zero as an o, and drops the spaces.
-fn on_of(text: &str) -> Option<usize> {
-    let number = |text: &str| {
-        let digits: String = text
-            .chars()
-            .map(|c| match c {
-                'l' | 'I' | 'i' | '|' => '1',
-                'o' | 'O' => '0',
-                c => c,
-            })
-            .collect();
-        (!digits.is_empty()).then(|| digits.parse::<usize>().ok()).flatten()
-    };
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let (on, rest) = text.split_once("of")?;
-    number(on)?;
-    // OCR sometimes joins the layout selector to the count.
-    let (count, suffix) = rest.split_once("on")?;
-    // The arrow of the dropdown beside it is read as a letter or two.
-    let layout = ["1column", "2columns", "3columns"].iter().find_map(|layout| suffix.strip_prefix(layout));
-    if !suffix.is_empty() && layout.is_none_or(|arrow| arrow.chars().count() > 2) { return None; }
-    number(count)
+/// Whether a line is one the Plugins page alone has: its search with nothing
+/// in it, or the category beside it.
+fn plugins_page(text: &str) -> bool {
+    shows(text, "Search plugins") || loose(text).starts_with(&loose("All categories")) || text == "None installed"
 }
 
 /// `shots`: captures the ProtonnCord settings pages for looking at, with
@@ -1386,12 +1432,50 @@ pub fn shots() -> Result {
     ui.open_settings()?;
     ui.group_in_view("settings")?;
     ui.open("Plugins")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
-    let layout = ui.wait_for(|text| loose(text) == loose("2 columns"), "two columns", "plugins-grid")?;
-    ui.choose_from(&layout, "layout", "", "3 columns", "plugins-layout")?;
-    let three = ui.label_at(&layout, "3 columns", "plugins-three")?;
-    ui.choose_from(&three, "layout", "", "2 columns", "plugins-layout-reset")?;
-    ui.label_at(&layout, "2 columns", "plugins-two")?;
+    ui.wait_for(plugins_page, "the Plugins page", "plugins")?;
+    // The plugins that are on come first: here Translate, before every
+    // other. It has a button for what there is to set, and the ones that
+    // are off have none.
+    let grid = |name: &str, wide: bool| -> Result<Vec<Line>> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (capture, mut lines) = ui.read(name)?;
+            lines.extend(ui.read_closely(&capture)?);
+            let at = |title: &str| lines.iter().find(|line| loose(&line.text) == loose(title)).cloned();
+            // In three columns, a third plugin is level with the first.
+            if let (Some(on), Some(one), Some(two), Some(three)) = (at("Translate"), at("Agents"), at("AlwaysExpandRoles"), at("AlwaysTrust"))
+                && on.bottom < one.y
+                && (one.y - two.y).abs() < 12
+                && ((one.y - three.y).abs() < 12) == wide
+            {
+                return Ok(lines);
+            }
+            if Instant::now() > deadline {
+                return Err(ui.failure("the plugins are not listed with the ones that are on first, in the layout chosen", name, &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    };
+    let lines = grid("plugins-grid", false)?;
+    let mut buttons: Vec<i32> = lines.iter().filter(|line| loose(&line.text) == "settings").map(|line| line.y).collect();
+    buttons.sort_unstable();
+    buttons.dedup_by(|a, b| (*a - *b).abs() < 12);
+    if buttons.len() != 1 {
+        return Err(ui.failure(&format!("{} plugins have a Settings button, where one is on", buttons.len()), "plugins-grid", &lines));
+    }
+    println!("The plugins that are on come first, and only they have a Settings button.");
+    let (x, y) = ui.icon_at_end("Plugins", 1, "plugins-layout")?;
+    screen::hover(ui.window, x, y);
+    thread::sleep(Duration::from_millis(1500));
+    ui.read("plugins-layout-hover")?;
+    screen::click(ui.window, x, y);
+    grid("plugins-three", true)?;
+    screen::click(ui.window, x, y);
+    thread::sleep(Duration::from_millis(900));
+    ui.read("plugins-one")?;
+    screen::click(ui.window, x, y);
+    grid("plugins-two", false)?;
+    println!("The layout button goes through three, one and two columns.");
     // The categories are a dropdown beside the search; picking one lists
     // its plugins, and its first option lists them all again.
     let all = |text: &str| loose(text).starts_with(&loose("All categories"));
@@ -1413,31 +1497,11 @@ pub fn shots() -> Result {
     let shown = ui.label_at(&categories, "Appearance", "plugins-category")?;
     ui.choose_from(&shown, "categories", "", "All categories", "plugins-every-category")?;
     ui.wait_for(all, "every category again", "plugins-reset")?;
-    // The dropdown beside it lists the plugins that are on, or off: only
-    // Translate is on here.
-    let every = |text: &str| loose(text) == loose("All plugins");
-    let states = ui.wait_for(every, "the dropdown of plugins on and off", "plugins-reset")?;
     // An open list lights the option the mouse is on.
-    ui.hover_lights(&states, "Turned on", "Turned off", "plugins-hover")?;
+    let categories = ui.wait_for(all, "the categories dropdown", "plugins-reset")?;
+    ui.hover_lights(&categories, "Activity", "Appearance", "plugins-hover")?;
     println!("A dropdown's list lights the option under the mouse.");
-    ui.choose_from(&states, "on and off", "", "Turned on", "plugins-on")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins-on")?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (_, lines) = ui.read("plugins-on")?;
-        let has = |name: &str| lines.iter().any(|line| line.text == name);
-        if has("Translate") && !has("AlwaysTrust") && !lines.iter().any(|line| every(&line.text)) {
-            break;
-        }
-        if Instant::now() > deadline {
-            return Err(ui.failure("Turned on does not list only the plugins that are on", "plugins-on", &lines));
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    let shown = ui.label_at(&states, "Turned on", "plugins-on")?;
-    ui.choose_from(&shown, "on and off", "", "All plugins", "plugins-on-and-off")?;
-    ui.wait_for(|text| text == "AlwaysTrust", "every plugin again", "plugins-reset")?;
-    // Most plugins are further down: the search brings Translate up.
+    // The search leaves only what it finds.
     ui.search("Search plugins", "transl", "plugins-reset")?;
     ui.wait_for(|text| text == "Translate", "Translate found by the search", "plugins-search")?;
     // The search is a text field as any other: Ctrl+A selects what is in
@@ -1570,14 +1634,14 @@ pub fn shots() -> Result {
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     ui.open("Plugins")?;
-    ui.plugin_settings("Translate", "plugins")?;
+    // Its button and the rest of its tile lead to the same page.
+    ui.press("Settings", "plugins")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page", "translate-settings")?;
     screen::mouse_history(ui.window, false);
-    ui.wait_for(|text| on_of(text).is_some(), "mouse Back to Plugins", "plugins-mouse-back")?;
+    ui.wait_for(plugins_page, "mouse Back to Plugins", "plugins-mouse-back")?;
     screen::mouse_history(ui.window, true);
     ui.wait_for(|text| text == "Translate with", "mouse Forward to Translate", "plugins-mouse-forward")?;
-    ui.press("About", "translate-about-open")?;
-    ui.wait_for(|text| text.contains("Version "), "plugin information", "translate-about")?;
+    ui.wait_for(|text| text.contains("Version "), "who made the plugin", "translate-settings")?;
     ui.press("Permissions", "translate-permissions-open")?;
     ui.wait_for(|text| text == "Read 4 environment variables", "permission summary", "translate-permissions")?;
     let sites = "Connect to 6 sites";
@@ -1600,7 +1664,8 @@ pub fn shots() -> Result {
                     .count();
                 Some(ink > 40)
             };
-            let allowed = lines.iter().any(|line| loose(&line.text).replace('s', "5") == loose("5 of 5 allowed"));
+            // The title of the list says so where one of them is off.
+            let allowed = !lines.iter().any(|line| loose(&line.text).replace('s', "5").ends_with("4of5"));
             if allowed && expanded(sites) == Some(sites_open) && expanded(variables) == Some(variables_open) {
                 return Ok(());
             }
@@ -1618,8 +1683,6 @@ pub fn shots() -> Result {
     details("translate-variables", false, true)?;
     ui.press(variables, "translate-variables")?;
     details("translate-summary", false, false)?;
-    // OCR can miss the selected tab on its accent fill. Check the
-    // contents of the open Permissions page throughout the restart.
     let watched = ["Read messages you select", "Change messages before they are sent", "Read 4 environment variables"];
     ui.toggle("Read 4 environment variables", "translate-permissions")?;
     for frame in 0..8 {
@@ -1632,11 +1695,11 @@ pub fn shots() -> Result {
         }
     }
     ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
+    ui.wait_for(|text| loose(text).replace('s', "5").ends_with("4of5"), "how many permissions are left on", "translate-denied")?;
     ui.toggle("Read 4 environment variables", "translate-restarted")?;
     ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
-    let (x, y) = ui.scroll_to("Settings", false, "translate-tabs")?.center();
-    screen::click(ui.window, x, y);
-    ui.wait_for(|text| text == "Translate with", "Translate controls after restart", "translate-top")?;
+    ui.press("Permissions", "translate-permissions-close")?;
+    ui.scroll_to("Translate with", false, "translate-top")?;
     println!("Translate's settings stayed on its page while a permission change restarted it.");
     // Its settings are chosen on its page, from dropdowns: a provider's
     // key field comes with it, and a language is found by typing.
@@ -1685,7 +1748,7 @@ pub fn shots() -> Result {
     println!("Translate's provider and language are picked from dropdowns on its page.");
     ui.back("translate-settings")?;
     // Switched off, its page is the same: its settings stay where they were.
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.wait_for(plugins_page, "the Plugins page again", "plugins-back")?;
     ui.toggle("Translate", "plugins-back")?;
     ui.phoenix.wait_for_log("[protonncord.translate] unloaded", 3, Duration::from_secs(15))?;
     ui.plugin_settings("Translate", "plugins-translate-off")?;
@@ -1757,7 +1820,7 @@ pub fn shots() -> Result {
     // DiscordMCP's page: what tools may do, each a switch, and once it
     // runs how to connect one. Its Copy buttons are left alone: the
     // clipboard is the user's.
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.wait_for(plugins_page, "the Plugins page again", "plugins-back")?;
     // Not its whole name: the search box would then read as the plugin's row.
     ui.search("questif", "discordm", "plugins-back")?;
     ui.wait_for(|text| loose(text) == loose("DiscordMCP"), "DiscordMCP found by the search", "plugins-mcp")?;
@@ -1767,12 +1830,12 @@ pub fn shots() -> Result {
     ui.wait_for(|text| loose(text) == loose("What tools may do"), "DiscordMCP's switches", "discord-mcp")?;
     ui.scroll_to("Connect a tool", true, "discord-mcp-connect")?;
     ui.wait_for(|text| loose(text) == loose("No tool is connected"), "whether a tool is connected", "discord-mcp-connect")?;
-    let (x, y) = ui.scroll_to("Permissions", false, "discord-mcp-tabs")?.center();
+    let (x, y) = ui.scroll_to("Permissions", true, "discord-mcp-folded")?.center();
     screen::click(ui.window, x, y);
     // Not its last row, Clipboard: the reader takes that word for another.
     ui.scroll_to("Add to Discord's interface", true, "discord-mcp-permissions")?;
     ui.back("discord-mcp")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.wait_for(plugins_page, "the Plugins page again", "plugins-back")?;
     ui.toggle("DiscordMCP", "plugins-mcp-off")?;
     ui.phoenix.wait_for_log("[protonncord.discord-mcp] unloaded", 1, Duration::from_secs(15))?;
     // Nobody has approved Secure Messaging here: its switch asks first.
@@ -1780,26 +1843,25 @@ pub fn shots() -> Result {
     ui.wait_for(|text| text == "Secure Messaging", "Secure Messaging found by the search", "plugins-secure")?;
     ui.toggle("Secure Messaging", "plugins-secure")?;
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for", "plugin-review")?;
-    ui.press("Not now", "plugin-review")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page after declining", "plugins-declined")?;
-    // Approved, it makes this test a key of its own and shows it. What it
-    // was allowed stays open until then.
+    ui.back("plugin-review")?;
+    ui.wait_for(plugins_page, "the Plugins page after declining", "plugins-declined")?;
+    // Approved, it makes this test a key of its own and shows it: its own
+    // page takes the place of the question.
     ui.toggle("Secure Messaging", "plugins-declined")?;
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for again", "plugin-review")?;
     ui.press("Turn on", "plugin-review")?;
     ui.phoenix.wait_for_log("[protonncord.secure-messaging] active", 1, Duration::from_secs(20))?;
-    ui.press("Settings", "plugins-secure-on")?;
     ui.wait_for(|text| loose(text) == loose("Link previews"), "Secure Messaging's settings", "secure-messaging")?;
     ui.back("secure-messaging")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.wait_for(plugins_page, "the Plugins page again", "plugins-back")?;
     // The theme last: a switch is found by Phoenix's own colour for one.
     ui.open("Themes")?;
     ui.wait_for(|text| text == "Christmas Cat", "the Themes page", "themes")?;
-    ui.toggle("Christmas Cat", "themes")?;
+    ui.press("Christmas Cat", "themes")?;
     thread::sleep(Duration::from_millis(1500));
     ui.read("themes-on")?;
     ui.open("Plugins")?;
-    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page in the theme", "plugins-themed")?;
+    ui.wait_for(plugins_page, "the Plugins page in the theme", "plugins-themed")?;
     // Out of settings by its own cross, to Phoenix in the theme.
     let (settings, _) = ui.read("plugins-themed")?;
     screen::click(ui.window, settings.width - 32, 64);

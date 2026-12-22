@@ -17,9 +17,10 @@ pub(super) enum Page {
     Themes,
     /// What ProtonnCord found in this Phoenix, and its own checks.
     Developer,
+    /// The page of the plugin with this ID.
     Extension(&'static str),
-    Permissions(&'static str),
-    About(&'static str),
+    /// The same before the plugin is first on: what it asks for.
+    Review(&'static str),
     /// The editor for the theme with this ID.
     Theme(&'static str),
 }
@@ -52,6 +53,14 @@ impl History {
         }
     }
 
+    /// `next` takes the place of the page that is open: going back does not
+    /// then show it a second time.
+    fn replace(&mut self, next: Page) {
+        if self.back.last() == Some(&next) {
+            self.back.pop();
+        }
+    }
+
     fn step(&mut self, current: Page, forward: bool) -> Option<Page> {
         let (from, to) = if forward {
             (&mut self.forward, &mut self.back)
@@ -68,6 +77,11 @@ impl History {
 // sidebar callbacks are released when Phoenix discards the rendered rows.
 static LIVE_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether one of ProtonnCord's pages is on screen.
+pub(super) fn shown() -> bool {
+    LIVE_ROWS.load(Ordering::Relaxed) != 0 && selected().is_some()
+}
+
 pub(super) fn navigate(forward: bool) -> bool {
     if LIVE_ROWS.load(Ordering::Relaxed) == 0 { return false; }
     let Some(current) = REQUESTED.get().or_else(selected) else { return false };
@@ -83,10 +97,16 @@ fn history_retraces_pages_and_discards_a_branch_after_a_new_visit() {
     use Page::*;
     let mut history = History::default();
     history.visit(Plugins, Extension("one"));
-    history.visit(Extension("one"), Permissions("one"));
-    assert_eq!(history.step(Permissions("one"), false), Some(Extension("one")));
+    history.visit(Extension("one"), Review("one"));
+    assert_eq!(history.step(Review("one"), false), Some(Extension("one")));
     assert_eq!(history.step(Extension("one"), false), Some(Plugins));
     assert_eq!(history.step(Plugins, false), None);
+    assert_eq!(history.step(Plugins, true), Some(Extension("one")));
+    // Approved, it shows its own page in place of the question, which
+    // was opened from there.
+    history.visit(Extension("one"), Review("one"));
+    history.replace(Extension("one"));
+    assert_eq!(history.step(Extension("one"), false), Some(Plugins));
     assert_eq!(history.step(Plugins, true), Some(Extension("one")));
     history.visit(Extension("one"), Developer);
     assert_eq!(history.step(Developer, true), None);
@@ -101,6 +121,15 @@ pub(super) fn open(page: Page, app: *mut c_void) {
     request(page, app);
 }
 
+/// As [`open`], in place of the page that is open, which is then not one to
+/// go back to.
+pub(super) fn replace(page: Page, app: *mut c_void) {
+    HISTORY.with_borrow_mut(|history| history.replace(page));
+    request(page, app);
+}
+
+/// Shows `page` on the next frame, as [`open`] does, and leaves the pages
+/// there are to go back to as they are.
 fn request(page: Page, app: *mut c_void) {
     super::set_action_error(super::refresh_catalog_on_open(page).err());
     // A dropdown left open on the page before is not open on this one.
@@ -258,6 +287,9 @@ unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, app: *mut c_
             "INFO",
             &format!("opened ProtonnCord page {page:?}"),
         );
+        if page == Page::Plugins {
+            super::gpui::put_plugins_in_order();
+        }
         open(page, app);
     });
 }
@@ -297,7 +329,8 @@ impl RowInsert {
 struct Backend {
     insert: RowInsert,
     drop_list: DropList,
-    /// Phoenix's Developer page's: angle brackets.
+    /// Phoenix's Developer page's: angle brackets. The Developer link has
+    /// it until [`find_icons`] is done, and the Plugins link.
     plugin_icon: u16,
     /// Its Appearance page's: a palette.
     theme_icon: u16,
@@ -308,8 +341,8 @@ struct Backend {
 
 /// The Developer link's icon, a wrench, once [`find_icons`] has found it.
 /// None of Phoenix's own pages has one, so it is not in the table the
-/// other two come from. Zero until it is found: the link then has the
-/// plugins' icon.
+/// other two come from. Zero until it is found: the link then has angle
+/// brackets.
 static DEVELOPER_ICON: AtomicU16 = AtomicU16::new(0);
 
 /// The ID of the icon named `name`. Phoenix keeps a table with an entry
@@ -928,6 +961,17 @@ unsafe extern "C" fn nav_detour(
     unsafe { original(output, state, content, rows, window, cx) }
 }
 
+/// The Plugins link's icon, a puzzle piece: not Phoenix's own Developer
+/// page's, which is right under the group. `None` until the composer's
+/// icons are known.
+fn plugin_icon() -> Option<u16> {
+    static ICON: OnceLock<u16> = OnceLock::new();
+    ICON.get().copied().or_else(|| {
+        let icon = crate::composer::icon_id("PuzzlePiece")?;
+        Some(*ICON.get_or_init(|| icon))
+    })
+}
+
 unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
     // Plugin settings pages open from their plugin's card, not the sidebar.
     let links = [
@@ -935,7 +979,7 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
             id: "protonncord-sidebar-plugins",
             title: "Plugins".into(),
             page: Page::Plugins,
-            icon: backend.plugin_icon,
+            icon: plugin_icon().unwrap_or(backend.plugin_icon),
         },
         Link {
             id: "protonncord-sidebar-themes",
@@ -967,7 +1011,7 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
     for link in links {
         // A plugin's page is reached from the Plugins page and is part of it.
         let here = match selected() {
-            Some(Page::Extension(_) | Page::Permissions(_) | Page::About(_)) => link.page == Page::Plugins,
+            Some(Page::Extension(_) | Page::Review(_)) => link.page == Page::Plugins,
             // And a theme's editor from the Themes page.
             Some(Page::Theme(_)) => link.page == Page::Themes,
             page => page == Some(link.page),

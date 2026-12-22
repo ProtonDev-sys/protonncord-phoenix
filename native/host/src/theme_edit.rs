@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 /// The file a theme's settings are in.
@@ -339,16 +340,48 @@ pub(crate) fn choose_file(_: isize, _: &str, _: &[(&str, &str)]) -> Option<PathB
     None
 }
 
-/// Brings a theme in from `from`: a theme's `.zip`, or a `theme.json`,
-/// which comes with the image it names beside it. Returns its ID.
-pub(crate) fn import(root: &Path, from: &Path) -> Result<String, String> {
+/// Waits until nothing is writing `file` any more, as a copy or a download
+/// that is still going on is.
+#[cfg(windows)]
+pub(crate) fn settled(file: &Path) -> Result<(), String> {
+    use std::{
+        os::windows::fs::OpenOptionsExt,
+        time::{Duration, Instant},
+    };
+    // FILE_SHARE_READ: it opens only where nobody has it open to write.
+    const READERS_ONLY: u32 = 1;
+    const LONGEST: Duration = Duration::from_secs(600);
+    let started = Instant::now();
+    loop {
+        match fs::OpenOptions::new().read(true).share_mode(READERS_ONLY).open(file) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound || started.elapsed() > LONGEST => {
+                return Err(format!("{} cannot be read: {error}", file.display()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn settled(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Brings in what is in `from`: the themes of a `.zip`, or a `theme.json`,
+/// which comes with the image it names beside it. Returns their IDs; a
+/// theme of the zip that is here already, file for file, is that one.
+pub(crate) fn import(root: &Path, from: &Path) -> Result<Vec<String>, String> {
+    // Two at once would unpack into the same folder.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let extension = from.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase());
     let stem = from.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let size = fs::metadata(from).map_err(|error| format!("{} cannot be read: {error}", from.display()))?.len();
     if size > MAX_IMPORT {
         return Err(format!("{} is larger than a theme ({} MB)", from.display(), size >> 20));
     }
-    let id = match extension.as_deref() {
+    let ids = match extension.as_deref() {
         Some("zip") => unzip(root, from, &stem)?,
         Some("json") => {
             let source = fs::read_to_string(from).map_err(|error| format!("{} cannot be read: {error}", from.display()))?;
@@ -372,18 +405,37 @@ pub(crate) fn import(root: &Path, from: &Path) -> Result<String, String> {
                 let _ = fs::remove_dir_all(&folder);
                 return Err(error);
             }
-            id
+            vec![id]
         }
         _ => return Err("Choose a theme's .zip or its theme.json.".into()),
     };
-    forget_removed(root, &id);
-    Ok(id)
+    for id in &ids {
+        forget_removed(root, id);
+    }
+    Ok(ids)
 }
 
-/// Unpacks a theme's `.zip` into a folder of its own, with Windows' own
-/// `tar`, which reads zips and leaves out whatever would land outside the
-/// folder it unpacks into.
-fn unzip(root: &Path, zip: &Path, stem: &str) -> Result<String, String> {
+/// The theme in `root` that has the files of `folder`, each as it is there.
+fn installed(root: &Path, folder: &Path) -> Option<String> {
+    let wanted = files(folder).ok()?;
+    let same = |theme: &Path| {
+        let own = files(theme).unwrap_or_default();
+        let size = |path: &Path| fs::metadata(path).ok().map(|meta| meta.len());
+        own.len() == wanted.len()
+            && own.iter().zip(&wanted).all(|(own, file)| {
+                own.file_name() == file.file_name() && size(own) == size(file) && fs::read(own).ok() == fs::read(file).ok()
+            })
+    };
+    let themes = fs::read_dir(root).ok()?.filter_map(Result::ok);
+    let mut themes: Vec<String> = themes.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| !name.starts_with('.')).collect();
+    themes.sort();
+    themes.into_iter().find(|theme| same(&root.join(theme)))
+}
+
+/// Unpacks each theme in a `.zip` into a folder of its own, with Windows'
+/// own `tar`, which reads zips and leaves out whatever would land outside
+/// the folder it unpacks into.
+fn unzip(root: &Path, zip: &Path, stem: &str) -> Result<Vec<String>, String> {
     let unpacked = root.join(format!(".import-{}", std::process::id()));
     let _ = fs::remove_dir_all(&unpacked);
     fs::create_dir_all(&unpacked).map_err(|error| format!("The theme could not be unpacked: {error}"))?;
@@ -394,13 +446,25 @@ fn unzip(root: &Path, zip: &Path, stem: &str) -> Result<String, String> {
         if !output.status.success() {
             return Err(format!("{} is not a zip that can be unpacked", zip.display()));
         }
-        // The theme is the zip itself, or the one folder in it.
-        let inner = fs::read_dir(&unpacked).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).find(|path| path.join(MANIFEST).is_file());
-        let folder = if unpacked.join(MANIFEST).is_file() { unpacked.clone() } else { inner.ok_or_else(|| format!("{} has no theme.json in it", zip.display()))? };
-        let named = if folder == unpacked { stem.to_owned() } else { folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() };
-        let id = free_id(root, &slug(&named));
-        copy_theme(&folder, &root.join(&id))?;
-        Ok(id)
+        // The theme is the zip itself, or each folder in it is one.
+        let mut folders = vec![unpacked.clone()];
+        if !unpacked.join(MANIFEST).is_file() {
+            folders = fs::read_dir(&unpacked).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).collect();
+            folders.retain(|path| path.join(MANIFEST).is_file());
+            folders.sort();
+        }
+        if folders.is_empty() {
+            return Err(format!("{} has no theme.json in it", zip.display()));
+        }
+        let bring = |folder: PathBuf| {
+            if let Some(id) = installed(root, &folder) {
+                return Ok(id);
+            }
+            let named = if folder == unpacked { stem.to_owned() } else { folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() };
+            let id = free_id(root, &slug(&named));
+            copy_theme(&folder, &root.join(&id)).map(|()| id)
+        };
+        folders.into_iter().map(bring).collect()
     })();
     let _ = fs::remove_dir_all(&unpacked);
     result
@@ -569,8 +633,8 @@ mod tests {
         fs::write(elsewhere.join("far.jpg"), b"far").unwrap();
         fs::write(elsewhere.join("private.txt"), b"not a theme's").unwrap();
         let brought = import(&root, &elsewhere.join("anything.json")).unwrap();
-        assert_eq!(brought, "from-afar");
-        let names: Vec<String> = files(&root.join(&brought)).unwrap().iter().map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(brought, ["from-afar"]);
+        let names: Vec<String> = files(&root.join(&brought[0])).unwrap().iter().map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["far.jpg", "theme.json"]);
         // What is not a theme is not brought in, and leaves no folder.
         fs::write(elsewhere.join("nameless.json"), "{}").unwrap();
@@ -589,16 +653,33 @@ mod tests {
             let zip = elsewhere.join("Packed Theme.zip");
             pack(&root, &id, &zip).unwrap();
             assert!(pack(&root, "missing", &elsewhere.join("missing.zip")).is_err());
+            // It is here already, so there is nothing to bring in.
+            assert_eq!(import(&root, &zip).unwrap(), [id.clone()]);
+            let packed = read(&root, &id).unwrap();
+            fs::write(root.join(&id).join("sky.png"), b"other").unwrap();
             let unpacked = import(&root, &zip).unwrap();
-            assert_eq!(unpacked, "my-theme-3");
-            assert_eq!(read(&root, &unpacked).unwrap(), read(&root, &id).unwrap());
-            assert_eq!(fs::read(root.join(&unpacked).join("sky.png")).unwrap(), b"image");
+            assert_eq!(unpacked, ["my-theme-3"]);
+            assert_eq!(read(&root, "my-theme-3").unwrap(), packed);
+            assert_eq!(fs::read(root.join("my-theme-3").join("sky.png")).unwrap(), b"image");
+            fs::write(root.join(&id).join("sky.png"), b"image").unwrap();
             // A zip with the theme's files at its top is named after itself.
             let flat = elsewhere.join("Flat One.zip");
             let mut pack = tar().unwrap();
             pack.arg("-a").arg("-c").arg("-f").arg(&flat).arg("-C").arg(root.join(&id)).arg(MANIFEST);
             assert!(pack.output().unwrap().status.success());
-            assert_eq!(import(&root, &flat).unwrap(), "flat-one");
+            assert_eq!(import(&root, &flat).unwrap(), ["flat-one"]);
+            // One with several brings in each.
+            let several = elsewhere.join("several.zip");
+            for name in ["First", "Second"] {
+                fs::create_dir_all(elsewhere.join(name)).unwrap();
+                fs::write(elsewhere.join(name).join(MANIFEST), format!(r#"{{ "name": "{name}" }}"#)).unwrap();
+            }
+            let mut pack = tar().unwrap();
+            pack.arg("-a").arg("-c").arg("-f").arg(&several).arg("-C").arg(&elsewhere).args(["First", "Second", "notes.txt"]);
+            assert!(pack.output().unwrap().status.success());
+            assert_eq!(import(&root, &several).unwrap(), ["first", "second"]);
+            assert_eq!(import(&root, &several).unwrap(), ["first", "second"]);
+            assert!(settled(&several).is_ok() && settled(&elsewhere.join("missing.zip")).is_err());
             // And one with no theme in it brings nothing in.
             let empty = elsewhere.join("empty.zip");
             let mut pack = tar().unwrap();
@@ -607,7 +688,9 @@ mod tests {
             assert!(import(&root, &empty).unwrap_err().contains("no theme.json"));
             assert!(!root.join(format!(".import-{}", std::process::id())).exists());
             fs::remove_dir_all(root.join("my-theme-3")).unwrap();
-            fs::remove_dir_all(root.join("flat-one")).unwrap();
+            for brought in ["flat-one", "first", "second"] {
+                fs::remove_dir_all(root.join(brought)).unwrap();
+            }
         }
 
         // An image for a theme's background is copied into its folder.

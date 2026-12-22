@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["send", "settings", "storage", "tasks"],
   "permissions": { "messages": ["rewrite"] },
-  "description": "A button beside the message box sends your next messages without notifying anyone.",
+  "description": "A button beside the message box sends messages without notifying anyone.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Notifications"],
   "settings": {

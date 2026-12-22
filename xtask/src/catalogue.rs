@@ -5088,11 +5088,11 @@ pub(crate) fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str
                 line.text == label && line.x > title.right && (line.center().1 - title.center().1).abs() < 30
             };
             // OCR may miss a short label alone on a button ("Reset"), which
-            // it reads at twice the size.
+            // it reads at twice the size, without what is behind the page.
             let mut button = lines.iter().filter(in_row).max_by_key(|line| line.x).cloned();
             if button.is_none() {
                 let (_, y) = title.center();
-                let band = read_enlarged(&capture, (title.right, y - 40, capture.width, y + 40))?;
+                let band = read_enlarged(&capture, (title.right, y - 40, capture.width.min(title.x + 720), y + 40))?;
                 button = band.iter().filter(in_row).max_by_key(|line| line.x).cloned();
             }
             let button = button.ok_or_else(|| format!("the \"{row}\" row has no {label} button; see {name}.bmp"))?;

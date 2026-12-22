@@ -24,6 +24,7 @@ use std::{
 };
 
 mod editor;
+mod lit;
 
 /// `gpui::SharedString`: a tagged `&'static str` or `Arc<str>`.
 #[repr(C)]
@@ -410,6 +411,83 @@ impl Builders {
         true
     }
 
+    /// Has all of `card`, about `width` pixels wide, take a click as one
+    /// thing, called `name` to a screen reader. To be done before anything
+    /// is put in the card; what in it is pressed for itself is to be kept
+    /// [`Builders::apart`]. `false`, with the card as it was, where Phoenix
+    /// has nothing to do it with.
+    fn pressable(&self, card: Div, width: f32, id: &str, name: &str, action: Action) -> (Div, bool) {
+        let (Some((_, overflow)), Some(_), true) = (self.scroll, self.hitbox_behavior, crate::composer::has_areas()) else {
+            return (card, false);
+        };
+        let mut layer = self.column(0.0);
+        self.over(&layer);
+        // What of it the card has no room for is not to be pressed.
+        self.set_style(&layer, overflow, [HIDDEN; 2]);
+        let clicked = || (self.handler(action).cast::<c_void>(), (&raw const HANDLER_VTABLE).cast::<c_void>());
+        // SAFETY: the builders' buffer holds a `Div` of Phoenix's, this
+        // runs as it draws, and a clickable takes the handler a button does.
+        unsafe { crate::composer::add_area(layer.as_mut_ptr().cast(), (intern(id), name), width, clicked) };
+        (self.child(card, layer), true)
+    }
+
+    /// Keeps a press on what is in `controls` from being one on the
+    /// [`Builders::pressable`] card they are on. The wheel still turns the
+    /// page there.
+    fn apart(&self, controls: &Div) {
+        // HitboxBehavior::BlockMouseExceptScroll.
+        const BLOCK_ALL_BUT_SCROLL: u8 = 2;
+        if let (Some(offset), Some(interactivity)) = (self.hitbox_behavior, self.interactivity(controls)) {
+            // SAFETY: the locator checked the byte lies in the Interactivity.
+            unsafe { interactivity.add(offset).write(BLOCK_ALL_BUT_SCROLL) };
+        }
+    }
+
+    /// One of Phoenix's icons as a button. `name` is what a screen reader
+    /// calls it; where the icon cannot be drawn it is what the button reads.
+    fn icon(&self, id: &str, icon: &str, name: &str, action: Action) -> Div {
+        let id = intern(id);
+        self.icon_in(id, icon, name, tone::muted(), action, |slot| {
+            self.set_edges(slot, self.found.corner_radii, 8.0);
+            self.place(slot, What::Icon(id));
+            if lit::icon(id) {
+                self.paint(slot, hsla(0.0, 0.0, 0.5, 0.2));
+            }
+        })
+    }
+
+    /// The same drawn in `colour`, in a slot that `dress` makes look like
+    /// something: by itself it does not light under the mouse.
+    fn icon_in(&self, id: &'static str, icon: &str, name: &str, colour: [u32; 4], action: Action, dress: impl FnOnce(&Div)) -> Div {
+        if !crate::composer::has_icon(icon) {
+            return self.chip(id, name, false, action);
+        }
+        let mut slot = self.map(self.flex, self.div());
+        dress(&slot);
+        let button = crate::composer::IconButton { id, name, icon, side: 32.0, size: 20.0, hsla: colour.map(f32::from_bits) };
+        let clicked = || (self.handler(action).cast::<c_void>(), (&raw const HANDLER_VTABLE).cast::<c_void>());
+        // SAFETY: as in `pressable`.
+        unsafe { crate::composer::add_icon(slot.as_mut_ptr().cast(), &button, clicked) };
+        slot
+    }
+
+    /// The least height of a column's child.
+    fn at_least(&self, div: &Div, height: f32) {
+        // A `SizeRefinement`: width, then height.
+        self.set_style(div, self.found.min_size + 8, u64::from(height.to_bits()) << 32);
+    }
+
+    /// A line or more of Phoenix's small, faint text by itself. Unlike
+    /// [`Builders::small`] it wraps where there is no room for it.
+    fn note(&self, text: &str) -> Div {
+        let note = self.text("", text);
+        if let Some(margin) = self.found.margin {
+            // Up over the text block's own empty title line.
+            self.set_style(&note, margin, u64::from((-22.0f32).to_bits()) << 32);
+        }
+        note
+    }
+
     /// `div` as an element drawn after everything else in the window,
     /// outside what its parents clip to and over everything's hitboxes:
     /// GPUI's `deferred(div)`, with Phoenix's `deferred_any`.
@@ -458,25 +536,31 @@ impl Builders {
         self.set_style(div, offset, [length; 4]);
     }
 
-    /// `cells` in rows of `columns` equal-width cells, `gap` pixels apart,
-    /// each row as tall as its tallest cell. Built from flex rows: GPUI's
-    /// grid display stops some switches inside it from taking clicks.
-    fn grid(&self, columns: usize, gap: f32, cells: Vec<Div>) -> Div {
+    /// `cards` in rows of `columns` equally wide, `gap` pixels apart, each
+    /// row as tall as its tallest card. `draw` makes a card, which may be
+    /// the one the mouse is on. Built from flex rows: GPUI's grid display
+    /// stops some switches inside it from taking clicks.
+    fn grid<T>(&self, columns: usize, gap: f32, cards: impl IntoIterator<Item = T>, draw: impl Fn(T, bool) -> Div) -> Div {
         // Taffy's AlignItems::Stretch.
         const STRETCH: u8 = 6;
         let mut grid = self.column(gap);
-        let mut cells = cells.into_iter().peekable();
-        while cells.peek().is_some() {
+        let mut cards = cards.into_iter().peekable();
+        while cards.peek().is_some() {
             let row = self.row(gap);
             self.set_style(&row, self.found.align_items, STRETCH);
-            let row = (0..columns).fold(row, |row, _| {
+            let (place, lit) = lit::row(columns, gap);
+            if let Some(place) = place {
+                self.place(&row, place);
+            }
+            let row = (0..columns).fold(row, |row, column| {
                 // Each cell is a bare column holding its card: a card's own
                 // padding would come on top of its share of the row. Past
                 // the last card, an empty cell keeps the others' width.
                 let cell = self.column(0.0);
                 self.fill(&cell);
-                let cell = match cells.next() {
+                let cell = match cards.next() {
                     Some(card) => {
+                        let card = draw(card, lit == Some(column));
                         self.grow(&card);
                         self.child(cell, card)
                     }
@@ -858,12 +942,10 @@ enum Folder {
     Logs,
 }
 
-/// What the Themes page or the theme editor has asked before doing it:
-/// the answer is given in the row that asked.
+/// What the theme editor has asked before doing it: the answer is given in
+/// the row that asked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Asked {
-    /// Whether to remove the theme with this ID.
-    Remove(String),
     /// Whether to make the theme being edited from three colours.
     Remake,
 }
@@ -903,9 +985,11 @@ enum Action {
     /// A row of a plugin's page or menu that others fold away under: it
     /// opens or closes them.
     Unfold(OpenRow),
-    /// The "Discord default" switch: on clears the active theme.
-    DefaultTheme,
-    /// A theme switch: on makes it the active theme, off clears it.
+    /// A theme's card: Phoenix is drawn in it, or in Discord's own colours
+    /// for `None`.
+    UseTheme(Option<String>),
+    /// The switch on a theme's page: on makes it the active theme, off
+    /// clears it.
     ToggleTheme {
         id: String,
     },
@@ -939,8 +1023,7 @@ enum Action {
         item: String,
         index: u8,
     },
-    /// One of All, On and Off above the plugins.
-    ShowPlugins(Shown),
+    /// The Plugins page's layout: in how many columns.
     PluginColumns(usize),
     /// A dropdown, clicked: its list opens, or closes when it was open.
     /// It takes the keyboard as it opens: the arrow keys move through the
@@ -951,8 +1034,6 @@ enum Action {
         /// under the dropdown or over it.
         height: u16,
     },
-    /// Clears all active filters and search on the Plugins page.
-    ClearFilters,
     /// Expands or collapses the full Phoenix hooks list on the Developer page.
     ToggleHooks,
     /// The category picked above the plugins: only those tagged with it
@@ -969,10 +1050,6 @@ enum Action {
     NewTheme,
     /// "Import": asks for a theme's `.zip` or `theme.json`.
     ImportTheme,
-    /// "Unpack" on a `.zip` that was dropped in the themes folder.
-    UnpackTheme {
-        file: String,
-    },
     DuplicateTheme {
         id: String,
     },
@@ -984,7 +1061,7 @@ enum Action {
     Ask(Asked),
     /// "Keep": the answer that it is not to be done.
     Keep,
-    /// "Remove", once asked: the theme goes to the Recycle Bin.
+    /// "Move to Recycle Bin", which is where it can be had back from.
     RemoveTheme {
         id: String,
     },
@@ -1086,6 +1163,17 @@ static SWITCH_VTABLE: SwitchVtable = SwitchVtable {
     call: [on_switch; 3],
 };
 
+/// Has Phoenix drawn in the theme `id`, or no longer in it.
+fn use_theme(id: &str, active: bool, app: *mut c_void) {
+    let result = super::set_theme_enabled(id, active, (!app.is_null()).then_some(app));
+    match &result {
+        Ok(()) if active => crate::log("settings", "INFO", &format!("saved theme {id}")),
+        Ok(()) => crate::log("settings", "INFO", &format!("theme {id} switched off")),
+        Err(error) => crate::log("settings", "ERROR", &format!("could not change the theme: {error}")),
+    }
+    set_action_error(result.err());
+}
+
 fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
     // SAFETY: Phoenix passes the boxed value of a Handler.
     let index = unsafe { action.read() } as usize;
@@ -1099,7 +1187,13 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         Some(Action::Approve { id, shown }) => {
             let result = set_plugin_enabled(&id, true, Some(&shown));
             match &result {
-                Ok(()) => crate::log("settings", "INFO", &format!("{id} approved and enabled in settings")),
+                Ok(()) => {
+                    crate::log("settings", "INFO", &format!("{id} approved and enabled in settings"));
+                    // There is nothing left to ask: its own page, in place
+                    // of the question.
+                    sidebar::replace(Page::Extension(intern(&id)), app);
+                    return;
+                }
                 Err(error) => crate::log("settings", "ERROR", &format!("could not approve {id}: {error}")),
             }
             set_action_error(result.err());
@@ -1133,7 +1227,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             // Nothing is allowed by a switch: what the plugin asks for is
             // put in front of the user first.
             if enabled && catalog().plugins.iter().any(|plugin| plugin.id == id && asks(plugin)) {
-                sidebar::open(Page::Permissions(intern(&id)), app);
+                sidebar::open(Page::Review(intern(&id)), app);
                 return;
             }
             let result = set_plugin_enabled(&id, enabled, None);
@@ -1150,18 +1244,14 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         }
         Some(Action::ToggleTheme { id }) => {
             let Some(active) = checked else { return };
-            let cx = (!app.is_null()).then_some(app);
-            let result = super::set_theme_enabled(&id, active, cx);
-            match &result {
-                Ok(()) if active => crate::log("settings", "INFO", &format!("saved theme {id}")),
-                Ok(()) => crate::log("settings", "INFO", &format!("theme {id} switched off")),
-                Err(error) => crate::log(
-                    "settings",
-                    "ERROR",
-                    &format!("could not change the theme: {error}"),
-                ),
+            use_theme(&id, active, app);
+        }
+        Some(Action::UseTheme(theme)) => {
+            // Discord's own colours are what is left once the theme that
+            // is on is off.
+            if let Some(id) = theme.clone().or_else(|| catalog().active_theme) {
+                use_theme(&id, theme.is_some(), app);
             }
-            set_action_error(result.err());
         }
         Some(Action::PluginItem {
             plugin,
@@ -1237,40 +1327,13 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 Err(error) => set_action_error(Some(format!("Could not save the grid layout: {error}"))),
             }
         }
-        Some(Action::ShowPlugins(shown)) => {
-            close_select();
-            FILTER.lock().unwrap_or_else(PoisonError::into_inner).shown = shown;
-        }
-        Some(Action::ClearFilters) => {
-            let mut filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
-            filter.shown = Shown::All;
-            filter.tag = None;
-            drop(filter);
-            close_select();
-            super::field::blur();
-            super::field::clear(PLUGIN_SEARCH);
-        }
         Some(Action::ToggleHooks) => {
             let prev = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
             SHOW_HOOKS.store(!prev, AtomicOrdering::Relaxed);
         }
         Some(Action::Category(tag)) => {
             close_select();
-            FILTER.lock().unwrap_or_else(PoisonError::into_inner).tag = tag;
-        }
-        Some(Action::DefaultTheme) => {
-            // Switching the default off has nothing to fall back to: the
-            // redraw below shows it on again until a theme is chosen.
-            if checked == Some(true)
-                && let Some(active) = catalog().active_theme
-            {
-                let cx = (!app.is_null()).then_some(app);
-                let result = super::set_theme_enabled(&active, false, cx);
-                if result.is_ok() {
-                    crate::log("settings", "INFO", "switched back to Discord's colours");
-                }
-                set_action_error(result.err());
-            }
+            *CATEGORY.lock().unwrap_or_else(PoisonError::into_inner) = tag;
         }
         Some(Action::PermissionDetails(id, key)) => {
             let mut open = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1319,8 +1382,18 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             }
         },
         Some(Action::ImportTheme) => super::theme_editor::import(),
-        Some(Action::UnpackTheme { file }) => super::theme_editor::unpack(file),
-        Some(Action::DuplicateTheme { id }) => super::theme_editor::duplicate(id),
+        // The copy is the one to go on with.
+        Some(Action::DuplicateTheme { id }) => match super::theme_editor::duplicate(&id) {
+            Ok(copy) => {
+                super::field::blur();
+                sidebar::open(Page::Theme(intern(&copy)), app);
+                return;
+            }
+            Err(error) => {
+                crate::log("theme", "ERROR", &format!("could not copy the theme {id}: {error}"));
+                set_action_error(Some(error));
+            }
+        },
         Some(Action::ExportTheme { id }) => super::theme_editor::export(id),
         Some(Action::Ask(question)) => {
             super::field::blur();
@@ -1329,7 +1402,6 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         }
         Some(Action::Keep) => ask(None),
         Some(Action::RemoveTheme { id }) => {
-            ask(None);
             super::theme_editor::remove(id);
             if matches!(sidebar::selected(), Some(Page::Theme(_))) {
                 sidebar::open(Page::Themes, app);
@@ -1399,7 +1471,8 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             let path = match folder {
                 Folder::Plugins => super::plugins_folder(),
                 Folder::Themes => super::themes_folder(),
-                Folder::Theme(id) => super::themes_folder().map(|themes| themes.join(id)),
+                // What was dropped in the folder by itself is in no other.
+                Folder::Theme(id) => super::themes_folder().map(|themes| Some(themes.join(id)).filter(|theme| theme.is_dir()).unwrap_or(themes)),
                 Folder::Logs => crate::home_directory().ok().map(|home| home.join("logs")),
             };
             if let Some(path) = path {
@@ -1550,11 +1623,10 @@ mod tests {
             settings: None,
         };
         plugin.tags = vec!["Utilities".into(), "Café".into()];
-        let filter = Filter { shown: Shown::Off, tag: Some("Utilities") };
-        assert!(listed(&plugin, "café messages util", &filter));
-        assert!(!listed(&plugin, "unrelated", &filter));
-        assert!(!listed(&plugin, "", &Filter { shown: Shown::On, tag: None }));
-        assert!(!listed(&plugin, "", &Filter { shown: Shown::All, tag: Some("Other") }));
+        assert_eq!(found(&plugin, "trans"), Some(0));
+        assert_eq!(found(&plugin, "late"), Some(1));
+        assert_eq!(found(&plugin, "café messages util"), Some(2));
+        assert_eq!(found(&plugin, "unrelated"), None);
         assert_eq!(plugin_line(&plugin), "Translates messages.");
         assert!(needs_review(&plugin) && asks(&plugin));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Needs approval"));
@@ -1590,6 +1662,60 @@ mod tests {
         assert_eq!(plugin_line(&plugin), "It stopped.");
         assert_eq!(plugin_problem(&plugin).map(|(title, line, _)| (title, line)), Some(("Stopped", "It stopped.".to_owned())));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Stopped"));
+    }
+
+    #[test]
+    fn what_went_wrong_reads_as_a_sentence_and_names_stay_as_written() {
+        assert_eq!(sentence("background image sky.png is missing"), "Background image sky.png is missing");
+        for kept in ["theme.json ends too early", "chat-background is not a colour", "It stopped.", "", "%APPDATA% is not set"] {
+            assert_eq!(sentence(kept), kept);
+        }
+    }
+
+    #[test]
+    fn plugins_that_are_on_come_first_and_a_search_lists_the_best_match_first() {
+        let plugin = |name: &str, state, description: &str, tag: &str| PluginReport {
+            directory: Default::default(),
+            enabled: state != "disabled",
+            id: name.to_ascii_lowercase(),
+            name: Some(name.into()),
+            version: None,
+            description: description.into(),
+            authors: vec![],
+            tags: vec![tag.into()],
+            state,
+            error: None,
+            permissions: vec![],
+            requested: Default::default(),
+            approved: true,
+            settings: None,
+        };
+        let mut plugins = [
+            plugin("Agents", "disabled", "Answers.", "Chat"),
+            plugin("ClearURLs", "active", "Copies no tracking.", "Privacy"),
+            plugin("CopyUserURLs", "disabled", "", "Chat"),
+            plugin("NoCopy", "disabled", "", "Chat"),
+            plugin("Translate", "failed", "", "Chat"),
+        ];
+        let first = at_the_top(&plugins);
+        let names = |(listed, first): (Vec<&PluginReport>, usize)| (listed.iter().map(|plugin| plugin.id.clone()).collect::<Vec<_>>().join(" "), first);
+        // The ones that are on, first of them the one with something wrong.
+        assert_eq!(names(arranged(&plugins, &first, "", None)), ("translate clearurls agents copyuserurls nocopy".into(), 2));
+        assert_eq!(names(arranged(&plugins, &first, " ", Some("Chat"))), ("translate agents copyuserurls nocopy".into(), 1));
+        // Its name starts with it, holds it, or it is said of the plugin.
+        assert_eq!(names(arranged(&plugins, &first, "Cop", None)), ("copyuserurls nocopy clearurls".into(), 0));
+        assert!(arranged(&plugins, &first, "copy", Some("Voice")).0.is_empty());
+        // Flipping a switch moves nothing: `first` is from when the page
+        // was opened.
+        (plugins[4].state, plugins[4].enabled) = ("disabled", false);
+        (plugins[0].state, plugins[0].enabled) = ("failed", true);
+        assert_eq!(names(arranged(&plugins, &first, "", None)), ("translate clearurls agents copyuserurls nocopy".into(), 2));
+        // One an update keeps off until it is approved is not lost among
+        // those that are off, and is reviewed where it is opened.
+        let more = Permission { key: "net", group: "", title: "Internet", detail: "", items: vec![], entries: vec!["net".to_owned()], allowed: true };
+        (plugins[3].state, plugins[3].enabled, plugins[3].approved, plugins[3].permissions) = ("needs approval", false, false, vec![more]);
+        assert!(waits(&plugins[3]) && !waits(&plugins[2]));
+        assert_eq!(at_the_top(&plugins), ["agents", "nocopy", "clearurls"]);
     }
 
     #[test]
@@ -1763,6 +1889,8 @@ mod tests {
 
 /// Theme cards in a grid with this many columns.
 const COLUMNS: usize = 2;
+/// How tall Phoenix in small is.
+const PREVIEW_HEIGHT: f32 = 84.0;
 
 /// The space inside a tag beside its words, between two tags, and a tag's
 /// height: a line of Phoenix's small text with a little above and below.
@@ -1877,6 +2005,10 @@ mod tone {
     fn on_floating(over: &str, fallback: u32, share: f32) -> [u32; 4] {
         let solid = |name: &str, fallback: u32| crate::settings::colour(name).unwrap_or(fallback) | 0xff;
         rgba_to_hsla(super::laid(solid("background-surface-high", 0x2c2d_32ff), solid(over, fallback), share))
+    }
+    /// A card under the mouse.
+    pub(super) fn raised() -> [u32; 4] {
+        on_floating("text-default", 0xdfe0_e2ff, 0.06)
     }
     /// A menu's option under the mouse, or the one the keyboard is on.
     pub(super) fn lit() -> [u32; 4] {
@@ -2432,31 +2564,6 @@ impl Builders {
         self.child(holder, toggle)
     }
 
-    /// A card's name beside its switch, and `line` under both across the
-    /// card: beside the switch, a description was squeezed into a column
-    /// two thirds as wide.
-    fn card_head(&self, name: &str, line: &str, toggle: Div) -> Div {
-        // Taffy's AlignItems::FlexStart.
-        const START: u8 = 2;
-        // A text block's title line, which an empty title still takes.
-        const TITLE_LINE: f32 = 22.0;
-        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
-        let head = self.row(12.0);
-        self.align(&head, START);
-        let Some(margin) = self.found.margin.filter(|_| !line.is_empty()) else {
-            let text = self.text(name, line);
-            self.fill(&text);
-            return self.child(self.child(head, text), toggle);
-        };
-        let title = self.words(name, "");
-        self.fill(&title);
-        let head = self.child(self.child(head, title), self.level(toggle, TITLE_LINE));
-        // The description starts where its block's empty title line is.
-        let about = self.text("", line);
-        self.set_style(&about, margin, px(4.0 - TITLE_LINE));
-        self.child(self.child(self.column(0.0), head), about)
-    }
-
     /// A dropdown's list, while it is open: a search field over a long
     /// one, then its options, the chosen one in the accent and the one
     /// the keyboard is on outlined. `action` is what clicking each option
@@ -2820,11 +2927,10 @@ impl Builders {
     /// Phoenix in small, in a theme's colours: the server list, the sidebar
     /// with its channels, and a chat with a message and a button.
     fn preview(&self, colours: &Preview) -> Div {
-        const HEIGHT: f32 = 84.0;
         const RADIUS: f32 = 7.0;
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let frame = self.map(self.flex, self.div());
-        self.size(&frame, None, Some(HEIGHT));
+        self.size(&frame, None, Some(PREVIEW_HEIGHT));
         self.set_edges(&frame, self.found.corner_radii, RADIUS);
         self.paint(&frame, faded(colours.chat, 1.0));
         self.outline(&frame, 1.0, hsla(0.0, 0.0, 0.5, 0.22));
@@ -2904,6 +3010,12 @@ fn needs_review(plugin: &PluginReport) -> bool {
     plugin.name.is_some() && !plugin.approved
 }
 
+/// Whether it was on and is kept off until what it asks for is seen, as
+/// after an update that asks for more.
+fn waits(plugin: &PluginReport) -> bool {
+    plugin.state == "needs approval" && asks(plugin)
+}
+
 /// Whether there is something to put in front of them before it is on.
 fn asks(plugin: &PluginReport) -> bool {
     needs_review(plugin) && !plugin.permissions.is_empty()
@@ -2913,7 +3025,7 @@ fn asks(plugin: &PluginReport) -> bool {
 /// wrong, or else what it is.
 fn plugin_line(plugin: &PluginReport) -> String {
     match (&plugin.error, plugin.state) {
-        (Some(error), "failed" | "faulted") => error.clone(),
+        (Some(error), "failed" | "faulted") => sentence(error),
         _ => plugin.description.clone(),
     }
 }
@@ -3030,13 +3142,16 @@ fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Acti
 /// else as near as text comes, which is not clicked itself.
 fn with_arrow(ui: &Builders, mut row: Div, id: &str, expanded: bool, action: Action) -> Div {
     let (icon, name, text) = if expanded { ("ChevronSmallDown", "Hide", "⌄") } else { ("ChevronSmallRight", "Show", "›") };
+    if !crate::composer::has_icon(icon) {
+        return ui.child(row, ui.words(text, ""));
+    }
+    let id = intern(&format!("{id}-arrow"));
+    let arrow = crate::composer::IconButton { id, name, icon, side: 20.0, size: 20.0, hsla: tone::muted().map(f32::from_bits) };
     let clicked = || (ui.handler(action).cast::<c_void>(), (&raw const HANDLER_VTABLE).cast::<c_void>());
     // SAFETY: the builders' buffer holds a `Div` of Phoenix's, this runs as
     // it draws, and a clickable takes the handler a button does.
-    let drawn = unsafe {
-        crate::composer::add_icon(row.as_mut_ptr().cast(), (intern(&format!("{id}-arrow")), name), icon, 20.0, tone::muted().map(f32::from_bits), clicked)
-    };
-    if drawn { row } else { ui.child(row, ui.words(text, "")) }
+    unsafe { crate::composer::add_icon(row.as_mut_ptr().cast(), &arrow, clicked) };
+    row
 }
 
 /// A row's title as a button as wide as there is room, with what `more`
@@ -3054,9 +3169,8 @@ fn title_button(ui: &Builders, id: &str, title: &str, lower: f32, action: Action
     ui.over(&layer);
     ui.set_style(&layer, ui.found.padding, u64::from((2.0 * lower).to_bits()) << 32);
     ui.paint(&layer, tone::panel());
-    // Taffy's Overflow::Hidden, for each axis: a title longer than the row
-    // is cut off at its end, not drawn on under what is beside the row.
-    const HIDDEN: u8 = 2;
+    // A title longer than the row is cut off at its end, not drawn on
+    // under what is beside the row.
     let words = ui.words(title, "");
     ui.fill(&words);
     if let Some((_, overflow)) = ui.scroll {
@@ -3088,12 +3202,21 @@ fn fold_head(ui: &Builders, id: &str, title: &str, subtitle: &str, action: Actio
     ui.child(ui.child(head, title), line)
 }
 
-fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
+/// A plugin: its name and switch over what it does. All of it opens its
+/// page, but for the switch; one that is on and has something to set says
+/// so with a button.
+fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize, lit: bool) -> Div {
+    const PADDING: f32 = 10.0;
+    /// A tile's height with a line about the plugin, and with two. Side by
+    /// side, all have room for two.
+    const HEIGHTS: [f32; 2] = [80.0, 98.0];
     let name = plugin_name_str(plugin);
     let tile = ui.column(6.0);
-    ui.set_edges(&tile, ui.found.padding, 10.0);
+    ui.set_edges(&tile, ui.found.padding, PADDING);
     ui.set_edges(&tile, ui.found.corner_radii, 10.0);
-    ui.paint(&tile, tone::floating());
+    ui.at_least(&tile, HEIGHTS[usize::from(columns > 1)]);
+    // One whose plugin.json cannot be read has no page to open.
+    ui.paint(&tile, if lit && plugin.name.is_some() { tone::raised() } else { tone::floating() });
     let flag = plugin_flag(plugin);
     let edge = if plugin.name.is_none() {
         soft(tone::problem())
@@ -3109,15 +3232,19 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
         return ui.child(tile, ui.text(name, &format!("Broken plugin.json · {error}")));
     }
-    // Taffy's Overflow::Hidden, for each axis.
-    const HIDDEN: u8 = 2;
-    // Three columns leave a name no room beside the Settings button, so
-    // there the button goes under the description.
-    let below = columns == 3;
     // What the tile's padding and edge, its switch and its button leave of
     // its share of the page.
     let tile_width = (PAGE_WIDTH - TILE_GAP * (columns - 1) as f32) / columns as f32;
-    let title = fitted(name, tile_width - 22.0 - 62.0 - if below { 0.0 } else { 80.0 });
+    let id = intern(&plugin.id);
+    let page = Action::Show(if waits(plugin) { Page::Review(id) } else { Page::Extension(id) });
+    let (tile, pressed) = ui.pressable(tile, tile_width, &format!("protonncord-plugin-open-{}", plugin.id), name, page.clone());
+    // Where a tile cannot be pressed, the button is the way to the page.
+    let settings = (!pressed || plugin.enabled && has_settings(plugin))
+        .then(|| ui.chip(&format!("protonncord-plugin-settings-{}", plugin.id), "Settings", false, page));
+    // Three columns leave a name no room beside the Settings button, so
+    // there the button goes under the description.
+    let below = columns == 3;
+    let title = fitted(name, tile_width - 22.0 - 62.0 - if below || settings.is_none() { 0.0 } else { 80.0 });
     // One line: a name that would still wrap is cut off, not drawn over
     // the description.
     let heading = ui.words(&title, "");
@@ -3125,12 +3252,6 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
     if let Some((_, overflow)) = ui.scroll {
         ui.set_style(&heading, overflow, [HIDDEN; 2]);
     }
-    let open = ui.chip(
-        &format!("protonncord-plugin-settings-{}", plugin.id),
-        "Settings",
-        false,
-        Action::Show(Page::Extension(intern(&plugin.id))),
-    );
     let toggle = ui.toggle(
         &format!("protonncord-plugin-{}", plugin.id),
         plugin.enabled,
@@ -3139,12 +3260,16 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
     // Phoenix includes a 24 px lead on switches, most of which a tile
     // doesn't need.
     let switch = ui.level(toggle, 32.0);
+    ui.apart(&switch);
     if let Some(margin) = ui.found.margin {
         let left = u64::from((-18.0f32).to_bits()) << 32;
         ui.set_style(&switch, margin, [0u64, 0, 0, left]);
     }
     let top = ui.child(ui.row(6.0), heading);
-    let (top, open) = if below { (top, Some(open)) } else { (ui.child(top, open), None) };
+    let (top, settings) = match settings {
+        Some(button) if !below => (ui.child(top, button), None),
+        settings => (top, settings),
+    };
     let mut tile = ui.child(tile, ui.child(top, switch));
     let line = plugin_line(plugin);
     if !line.is_empty() {
@@ -3153,23 +3278,29 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
             2 => summary(&line, 86),
             _ => line,
         };
-        let about = ui.text("", &line);
-        if let Some(margin) = ui.found.margin {
-            ui.set_style(&about, margin, u64::from((-22.0f32).to_bits()) << 32);
-        }
-        tile = ui.child(tile, about);
+        tile = ui.child(tile, ui.note(&line));
     }
     let tag = flag.map(|(label, colour)| ui.tag(label, soft(colour)));
-    match (tag, open) {
+    match (tag, settings) {
         (Some(tag), None) => tile = ui.child(tile, ui.child(ui.row(0.0), tag)),
         // The tag at the start, the button under the switch.
-        (tag, Some(open)) => {
+        (tag, Some(button)) => {
             let start = tag.unwrap_or_else(|| ui.div());
-            tile = ui.child(tile, ui.foot(ui.child(ui.child(ui.row(8.0), start), open)));
+            tile = ui.child(tile, ui.foot(ui.child(ui.child(ui.row(8.0), start), button)));
         }
         (None, None) => {}
     }
     tile
+}
+
+/// Whether there is anything to set on the plugin's page: a heading with
+/// nothing under it is no setting.
+fn has_settings(plugin: &PluginReport) -> bool {
+    super::shown_page(&plugin.id).is_some_and(|(page, _)| sets_something(&page)) || !crate::shortcuts::listed(&plugin.id).is_empty()
+}
+
+fn sets_something(page: &super::ExtensionPage) -> bool {
+    !page.items.iter().all(|item| matches!(item, super::PageItem::Section { .. }))
 }
 
 /// `colour` as a background for words.
@@ -3383,31 +3514,25 @@ fn few_options(options: &[String]) -> bool {
     options.len() <= 3 && options.iter().map(|option| option.chars().count()).sum::<usize>() <= 24
 }
 
-/// Which plugins the Plugins page lists, by their switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Shown {
-    #[default]
-    All,
-    On,
-    Off,
-}
-
-/// What the Plugins page lists besides what is searched for.
-struct Filter {
-    shown: Shown,
-    /// Only plugins with this tag.
-    tag: Option<&'static str>,
-}
-
-static FILTER: Mutex<Filter> = Mutex::new(Filter { shown: Shown::All, tag: None });
+/// The category the Plugins page lists, or every plugin for `None`.
+static CATEGORY: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// The category dropdown's first option, which lists every plugin.
 const ALL_CATEGORIES: &str = "All categories";
-/// The first option of the dropdown beside it: on or off alike.
-const ALL_PLUGINS: &str = "All plugins";
 
-/// Approximate width of the Themes search field beside Open folder.
-const SEARCH_WIDTH: f32 = 560.0;
+/// The plugins the Plugins page lists first: those that were on when it
+/// was last opened from the sidebar. A switch flipped on the page then
+/// moves nothing under the mouse, nor does coming back from a plugin's
+/// page. `None` until the page is next drawn.
+static FIRST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// The Plugins page is opened anew: the plugins that are on come first.
+pub(super) fn put_plugins_in_order() {
+    *FIRST.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// About how wide a search field is that has its row to itself.
+const SEARCH_WIDTH: f32 = 660.0;
 const PLUGIN_SEARCH: &str = "plugins-search";
 const THEME_SEARCH: &str = "themes-search";
 
@@ -3424,32 +3549,56 @@ fn found_in(texts: &[&str], query: &str) -> bool {
         .all(|word| texts.iter().any(|text| text.contains(word)))
 }
 
-/// Whether the Plugins page lists `plugin`: it is what the filter shows,
-/// and what is searched for is in its name, its line, its ID or its tags.
-fn listed(plugin: &PluginReport, query: &str, filter: &Filter) -> bool {
-    let switch = match filter.shown {
-        Shown::All => true,
-        Shown::On => plugin.enabled,
-        Shown::Off => !plugin.enabled,
-    };
-    if !switch {
-        return false;
+/// How well `plugin` answers `query`, which is in small letters: 0 where
+/// its name starts with it, 1 where its name holds it, 2 where each of its
+/// words is in the plugin's name, line, ID or tags. `None` where it is
+/// not what is searched for.
+fn found(plugin: &PluginReport, query: &str) -> Option<u8> {
+    let name = plugin_name_str(plugin).to_lowercase();
+    if name.starts_with(query) {
+        return Some(0);
     }
-    if filter.tag.is_some_and(|tag| !plugin.tags.iter().any(|own| own == tag)) {
-        return false;
+    if name.contains(query) {
+        return Some(1);
     }
-    if query.is_empty() {
-        return true;
-    }
-    // The query is folded once per render. Spaces keep a match from
-    // crossing fields, while different words can still match different tags.
-    let mut text = format!("{} {} {}", plugin_name_str(plugin), plugin.description, plugin.id);
+    // Spaces keep a match from crossing fields, while different words can
+    // still match different tags.
+    let mut text = format!("{name} {} {}", plugin.description, plugin.id);
     for tag in &plugin.tags {
         text.push(' ');
         text.push_str(tag);
     }
     let text = text.to_lowercase();
-    query.split_whitespace().all(|word| text.contains(word))
+    query.split_whitespace().all(|word| text.contains(word)).then_some(2)
+}
+
+/// What the Plugins page has at its top: the plugins that are on or meant
+/// to be, and of them first the ones something is wrong with.
+fn at_the_top(plugins: &[PluginReport]) -> Vec<String> {
+    let mut top: Vec<_> = plugins.iter().filter(|plugin| plugin.enabled || plugin.name.is_none() || waits(plugin)).collect();
+    // Stable: they stay in order of name otherwise.
+    top.sort_by_key(|plugin| plugin.name.is_some() && plugin_flag(plugin).is_none());
+    top.into_iter().map(|plugin| plugin.id.clone()).collect()
+}
+
+/// The plugins of category `tag` as the Plugins page lists them, and how
+/// many of them stand apart at its top. What is searched for is listed by
+/// how well it is found; otherwise those in `first` come first, in the
+/// order they have there.
+fn arranged<'a>(plugins: &'a [PluginReport], first: &[String], query: &str, tag: Option<&str>) -> (Vec<&'a PluginReport>, usize) {
+    let query = query.trim().to_lowercase();
+    let of_tag = plugins.iter().filter(|plugin| tag.is_none_or(|tag| plugin.tags.iter().any(|own| own == tag)));
+    if !query.is_empty() {
+        let mut matches: Vec<_> = of_tag.filter_map(|plugin| Some((found(plugin, &query)?, plugin))).collect();
+        // Stable: those found equally well stay in order of name.
+        matches.sort_by_key(|(how, _)| *how);
+        return (matches.into_iter().map(|(_, plugin)| plugin).collect(), 0);
+    }
+    let (mut listed, rest): (Vec<_>, Vec<_>) = of_tag.partition(|plugin| first.contains(&plugin.id));
+    listed.sort_by_key(|plugin| first.iter().position(|id| *id == plugin.id));
+    let count = listed.len();
+    listed.extend(rest);
+    (listed, count)
 }
 
 /// The tags the plugins have, in Equicord's order.
@@ -3466,109 +3615,60 @@ pub(super) fn sort_plugins(plugins: &mut [PluginReport]) {
     plugins.sort_by(|a, b| cmp_ascii_ci(plugin_name_str(a), plugin_name_str(b)));
 }
 
+/// Every plugin, those that are on first.
 fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
-    let readable = plugins.iter().filter(|plugin| plugin.name.is_some());
-    let on = readable.clone().filter(|plugin| plugin.enabled).count();
-    let count = readable.count();
-
-    let heading_row = ui.child(ui.row(12.0), ui.title("Plugins"));
-    let heading_row = if plugins.is_empty() {
-        heading_row
-    } else {
-        ui.child(heading_row, ui.words(&format!("{on} of {count} on"), ""))
-    };
-    ui.fill(&heading_row);
-    let folder = ui.chip("protonncord-plugins-folder", "Open folder", false, Action::OpenFolder(Folder::Plugins));
+    let title = ui.title("Plugins");
+    ui.fill(&title);
+    let mut top = ui.child(ui.top_row(4.0), title);
     let columns = PLUGIN_COLUMNS.load(AtomicOrdering::Relaxed);
-    let layouts = ["1 column", "2 columns", "3 columns"].map(str::to_owned);
-    let layout = Select {
-        key: "plugins-columns",
-        options: &layouts,
-        chosen: Some(columns - 1),
-        width: 138.0,
-        floats: true,
-    };
-    let mut heading = ui.child(ui.top_row(12.0), heading_row);
-    if let Some((button, list)) = ui.select(&layout, |index| Action::PluginColumns(index + 1)) {
-        let mut picker = ui.child(ui.column(8.0), button);
-        if let Some(list) = list {
-            picker = ui.child(picker, list);
-        }
-        heading = ui.child(heading, picker);
+    if !plugins.is_empty() {
+        // Each press is the next layout, which is seen at once.
+        let (icon, name) = match columns {
+            1 => ("ListView", "1 column"),
+            2 => ("GridSquare", "2 columns"),
+            _ => ("GridHorizontal", "3 columns"),
+        };
+        top = ui.child(top, ui.icon("protonncord-plugins-columns", icon, name, Action::PluginColumns(columns % 3 + 1)));
     }
-    let root = root.with(ui.child(heading, folder));
+    let folder = ui.icon("protonncord-plugins-folder", "Folder", "Open folder", Action::OpenFolder(Folder::Plugins));
+    let mut root = root.with(ui.child(top, folder));
     if plugins.is_empty() {
         return root.with(ui.words("None installed", ""));
     }
 
-    let (shown, tag) = {
-        let filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
-        (filter.shown, filter.tag)
-    };
-    let filter = Filter { shown, tag };
+    let tag = *CATEGORY.lock().unwrap_or_else(PoisonError::into_inner);
     let query = super::field::text(PLUGIN_SEARCH);
-    let folded_query = query.trim().to_lowercase();
-
-    // Which plugins are listed: all of them, those on or those off, and
-    // of which category. Two dropdowns side by side, each with its list
-    // under it while it is open; the first option of each lists them all.
-    // Taffy's AlignItems::FlexStart: beside an open list, the other
-    // dropdown stays where it was.
+    let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false, 460.0);
+    ui.fill(&search);
+    let mut controls = ui.map(ui.flex, ui.div());
+    ui.gap(&controls, 8.0);
+    // Taffy's AlignItems::FlexStart: beside an open list that does not
+    // float, the search stays where it was.
     const START: u8 = 2;
-    const STATES: [(Shown, &str); 3] = [(Shown::All, ALL_PLUGINS), (Shown::On, "Turned on"), (Shown::Off, "Turned off")];
-    let states: Vec<String> = STATES.iter().map(|(_, label)| (*label).to_owned()).collect();
-    let state = Select {
-        key: "plugins-shown",
-        options: &states,
-        chosen: STATES.iter().position(|(choice, _)| *choice == shown),
-        width: 150.0,
-        floats: true,
-    };
+    ui.align(&controls, START);
+    controls = ui.child(controls, search);
     let tags = tags_in_use(plugins);
+    let pick = |index: usize| Action::Category(index.checked_sub(1).and_then(|at| tags.get(at).copied()));
     let categories: Vec<String> = std::iter::once(ALL_CATEGORIES).chain(tags.iter().copied()).map(str::to_owned).collect();
     let category = Select {
         key: "plugins-category",
         options: &categories,
         chosen: Some(tag.and_then(|tag| tags.iter().position(|own| *own == tag)).map_or(0, |at| at + 1)),
-        width: 220.0,
+        width: 200.0,
         floats: true,
     };
-    let pick_state = |index: usize| Action::ShowPlugins(STATES.get(index).map_or(Shown::All, |(choice, _)| *choice));
-    let pick_category = |index: usize| Action::Category(index.checked_sub(1).and_then(|at| tags.get(at).copied()));
-    // A dropdown over its list.
-    let stacked = |button: Div, list: Option<Div>| {
-        let stack = ui.child(ui.column(8.0), button);
-        match list {
-            Some(list) => ui.child(stack, list),
-            None => stack,
+    let dropdown = if tags.is_empty() { None } else { ui.select(&category, pick) };
+    let chips = dropdown.is_none() && !tags.is_empty();
+    if let Some((button, list)) = dropdown {
+        let mut stack = ui.child(ui.column(8.0), button);
+        if let Some(list) = list {
+            stack = ui.child(stack, list);
         }
-    };
-    let mut controls = ui.map(ui.flex, ui.div());
-    ui.gap(&controls, 8.0);
-    ui.align(&controls, START);
-    let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false, 260.0);
-    ui.fill(&search);
-    controls = ui.child(controls, search);
-    let dropdowns = ui.select(&state, &pick_state).zip(if tags.is_empty() { None } else { ui.select(&category, &pick_category) });
-    let has_dropdowns = dropdowns.is_some();
-    let mut root = root;
-    match dropdowns {
-        Some(((state_button, state_list), (category_button, category_list))) => {
-            controls = ui.child(controls, stacked(state_button, state_list));
-            controls = ui.child(controls, stacked(category_button, category_list));
-            root = root.with(controls);
-        }
-        None => {
-            // Without dropdowns (or with no category to pick), buttons.
-            for (choice, label) in STATES {
-                let id = format!("protonncord-plugins-{choice:?}");
-                controls = ui.child(controls, ui.chip(&id, label, choice == shown, Action::ShowPlugins(choice)));
-            }
-            root = root.with(controls);
-        }
+        controls = ui.child(controls, stack);
     }
-    if !has_dropdowns && !tags.is_empty() {
-        // The chosen category's button clears it.
+    root = root.with(controls);
+    if chips {
+        // Without dropdowns, buttons. The chosen category's clears it.
         let chips = tags
             .iter()
             .map(|&name| {
@@ -3579,202 +3679,138 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
         root = root.with(ui.chip_lines(chips, TAGS_WIDTH));
     }
 
-    // Keep tiles in place when a switch changes. A lone search result
-    // can use the entire width for its description.
-    let matches: Vec<_> = plugins.iter().filter(|plugin| listed(plugin, &folded_query, &filter)).collect();
-    if matches.is_empty() {
-        // What narrowed the list to nothing, and one button that undoes it.
-        let line = match (query.trim().is_empty(), tag, shown) {
-            (false, _, _) => format!("Nothing matches “{}”.", query.trim()),
-            (true, Some(tag), Shown::All) => format!("None is tagged {tag}."),
-            (true, Some(tag), Shown::On) => format!("None of those tagged {tag} is on."),
-            (true, Some(tag), Shown::Off) => format!("All of those tagged {tag} are on."),
-            (true, None, Shown::On) => "None is on.".to_owned(),
-            (true, None, _) => "All of them are on.".to_owned(),
-        };
-        let clear = ui.button("protonncord-plugins-clear", "Show all plugins", Action::ClearFilters);
-        return root.with(ui.header("No plugins", &line, clear));
+    let (listed, count) = {
+        let mut first = FIRST.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = first.get_or_insert_with(|| at_the_top(plugins));
+        arranged(plugins, first, &query, tag)
+    };
+    if listed.is_empty() {
+        return root.with(match tag {
+            // It may be in another category.
+            Some(_) => ui.header("Nothing found", "", ui.button("protonncord-plugins-everywhere", ALL_CATEGORIES, Action::Category(None))),
+            None => ui.words("Nothing found", ""),
+        });
     }
-
-    let narrowed = !folded_query.is_empty() || tag.is_some() || shown != Shown::All;
-    if narrowed {
-        let count = matches.len();
-        let line = if count == 1 { "1 match".to_owned() } else { format!("{count} matches") };
-        let reset = ui.chip("protonncord-plugins-reset", "Clear filters", false, Action::ClearFilters);
-        root = root.with(ui.child(ui.child(ui.row(8.0), ui.small(&line)), reset));
+    // A lone search result has the page's width for what it says.
+    let columns = columns.min(listed.len());
+    let (first, rest) = listed.split_at(count);
+    let tiles = |plugins: &[&PluginReport]| ui.grid(columns, TILE_GAP, plugins, |plugin, lit| plugin_tile(ui, plugin, columns, lit));
+    if !first.is_empty() {
+        root = root.with(tiles(first));
     }
-    let columns = columns.min(matches.len());
-    let tiles = matches.into_iter().map(|plugin| plugin_tile(ui, plugin, columns)).collect();
-    root.with(ui.grid(columns, TILE_GAP, tiles))
+    if !first.is_empty() && !rest.is_empty() {
+        root = root.with(ui.divider());
+    }
+    if !rest.is_empty() {
+        root = root.with(tiles(rest));
+    }
+    root
 }
 
-/// What a theme's card shows.
-struct ThemeCard<'a> {
-    /// The switch's element ID.
-    id: &'a str,
-    name: &'a str,
-    /// The line under the name.
-    line: &'a str,
-    /// A tag under it: something about the theme worth knowing that does
-    /// not stop it.
-    note: Option<&'a str>,
-    colours: Preview,
-    active: bool,
-    /// The theme could not be applied.
-    broken: bool,
-    /// What flipping the switch does.
-    action: Action,
-    /// What can be done with it, under its line: buttons, or a question.
-    below: Option<Div>,
-}
+/// How many themes the Themes page lists before it has a search.
+const FEW_THEMES: usize = 8;
 
-/// A theme: Phoenix in its colours, then its switch with a line about it.
-/// Choosing it only changes the switch and the card's edge.
-fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
-    let ThemeCard {
-        id,
-        name,
-        line,
-        note,
-        colours,
-        active,
-        broken,
-        action,
-        below,
-    } = theme;
-    let card = ui.card();
-    match (broken, active) {
-        (true, _) => ui.outline(&card, 1.0, tone::problem()),
-        (false, true) => ui.outline(&card, 1.0, tone::chosen()),
-        (false, false) => {}
+/// How wide a theme's card is, and what is inside it around the preview.
+const CARD_WIDTH: f32 = (PAGE_WIDTH - CARD_GAP) / COLUMNS as f32;
+const CARD_GAP: f32 = 12.0;
+const CARD_PADDING: f32 = 10.0;
+
+/// A theme, or Discord's own colours for `None`: Phoenix in it, in small.
+/// A press on the card puts Phoenix in it; the pencil opens its editor.
+fn theme_card(ui: &Builders, theme: Option<&crate::theme::ThemeEntry>, active: bool, lit: bool) -> Div {
+    let (id, name) = theme.map_or(("default", "Discord"), |theme| (theme.id.as_str(), theme.name.as_str()));
+    let error = theme.and_then(|theme| theme.error.as_deref());
+    let card = ui.column(8.0);
+    ui.set_edges(&card, ui.found.padding, CARD_PADDING);
+    ui.set_edges(&card, ui.found.corner_radii, 10.0);
+    ui.paint(&card, if lit { tone::raised() } else { tone::floating() });
+    match (error, active) {
+        (Some(_), _) => ui.outline(&card, 1.0, soft(tone::problem())),
+        (None, true) => ui.outline(&card, 2.0, tone::chosen()),
+        (None, false) => ui.outline(&card, 1.0, hsla(0.0, 0.0, 0.5, 0.15)),
     }
-    let card = ui.child(card, ui.preview(&colours));
-    let card = ui.child(card, ui.card_head(name, line, ui.toggle(id, active, action)));
-    let card = match note {
-        Some(note) => ui.child(card, ui.child(ui.row(8.0), ui.tag(note, soft(tone::waiting())))),
+    // One that cannot be used has its page to say more, and to be removed
+    // from.
+    let edit = theme.map(|theme| Action::Show(Page::Theme(intern(&theme.id))));
+    let press = match (&edit, error) {
+        (Some(edit), Some(_)) => edit.clone(),
+        _ => Action::UseTheme(theme.map(|theme| theme.id.clone())),
+    };
+    let (card, pressed) = ui.pressable(card, CARD_WIDTH, &format!("protonncord-theme-use-{id}"), name, press.clone());
+    let card = match error {
+        // It has no colours to show.
+        Some(error) => {
+            let why = ui.column(0.0);
+            ui.size(&why, None, Some(PREVIEW_HEIGHT));
+            ui.child(card, ui.child(why, ui.note(&sentence(error))))
+        }
+        None => ui.child(card, ui.preview(&Preview::of(theme))),
+    };
+    let words = ui.words(&fitted(name, CARD_WIDTH - 2.0 * CARD_PADDING - 80.0), "");
+    ui.fill(&words);
+    let line = ui.row(4.0);
+    ui.size(&line, None, Some(32.0));
+    let mut line = ui.child(line, words);
+    if active && error.is_none() {
+        let mark = intern(&format!("protonncord-theme-on-{id}"));
+        line = ui.child(line, ui.icon_in(mark, "CircleCheck", "In use", tone::chosen(), press, |_| {}));
+    } else if !pressed && error.is_none() {
+        line = ui.child(line, ui.chip(&format!("protonncord-theme-chip-{id}"), "Use", false, press));
+    }
+    if let Some(edit) = edit {
+        // Around the icon, whose own slot is where it is known to be.
+        let pencil = ui.child(ui.map(ui.flex, ui.div()), ui.icon(&format!("protonncord-theme-edit-{id}"), "Pencil", "Edit", edit));
+        ui.apart(&pencil);
+        line = ui.child(line, pencil);
+    }
+    let card = ui.child(card, line);
+    match theme.and_then(|theme| theme_note(theme, active)) {
+        Some(note) => ui.child(card, ui.child(ui.row(8.0), ui.tag(&note, soft(tone::waiting())))),
         None => card,
-    };
-    match below {
-        Some(below) => ui.child(card, ui.foot(below)),
-        None => card,
     }
 }
 
-/// What can be done with the theme `id` from its card: small buttons, or
-/// the question one of them asked. `whole` is a theme that could be read,
-/// which is one that can be edited, copied and passed on.
-fn theme_actions(ui: &Builders, id: &str, whole: bool) -> Div {
-    let row = ui.map(ui.flex, ui.div());
-    ui.gap(&row, 8.0);
-    // Taffy's AlignItems::Center.
-    ui.align(&row, 4);
-    if asked() == Some(Asked::Remove(id.to_owned())) {
-        let words = ui.small("To the Recycle Bin?");
-        ui.fill(&words);
-        let row = ui.child(row, words);
-        let row = ui.child(row, ui.chip(&format!("protonncord-theme-keep-{id}"), "Keep", false, Action::Keep));
-        return ui.child(row, ui.chip(&format!("protonncord-theme-go-{id}"), "Remove", true, Action::RemoveTheme { id: id.to_owned() }));
+/// What a theme that can be used is drawn without.
+fn theme_note(theme: &crate::theme::ThemeEntry, active: bool) -> Option<String> {
+    if theme.error.is_some() {
+        return None;
     }
-    let chip = |row: Div, key: &str, label: &str, action: Action| ui.child(row, ui.chip(&format!("protonncord-theme-{key}-{id}"), label, false, action));
-    let row = if whole {
-        let row = chip(row, "edit", "Edit", Action::Show(Page::Theme(intern(id))));
-        chip(row, "duplicate", "Duplicate", Action::DuplicateTheme { id: id.to_owned() })
-    } else if id.to_ascii_lowercase().ends_with(".zip") {
-        chip(row, "unpack", "Unpack", Action::UnpackTheme { file: id.to_owned() })
-    } else {
-        row
-    };
-    chip(row, "remove", "Remove", Action::Ask(Asked::Remove(id.to_owned())))
+    // An image is only tried once the theme is chosen.
+    let image = theme.background.as_ref().filter(|_| active).and_then(|background| crate::backdrop::failure(&background.path));
+    if let Some(error) = image {
+        return Some(format!("No background: {error}"));
+    }
+    match theme.missing_fonts.as_slice() {
+        [] => None,
+        [font] => Some(format!("{font} is not installed")),
+        [first, rest @ ..] => Some(format!("{first} and {} more fonts are not installed", rest.len())),
+    }
 }
 
-fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
-    let selected = catalog.selected_theme();
-    let title = match selected {
-        None => "Using Discord's own colours".to_owned(),
-        Some(theme) => match crate::startup::palette_status() {
-            Ok(()) => format!("Using {}", theme.name),
-            Err(reason) => format!("{} selected. {reason}", theme.name),
-        },
-    };
-    let heading_row = ui.child(ui.top_row(12.0), ui.title("Themes"));
-    let root = root.with(ui.child(heading_row, ui.words(&title, "")));
-    let search = ui.field(THEME_SEARCH, "Search themes", false, false, SEARCH_WIDTH);
-    ui.fill(&search);
-    let top = ui.child(ui.row(12.0), search);
-    let top = ui.child_button(top, ui.primary("protonncord-themes-new", "New theme", Action::NewTheme));
+/// Every theme, each as Phoenix looks in it.
+fn themes_page(ui: &Builders, mut root: Rows, catalog: &super::Catalog) -> Rows {
+    let title = ui.title("Themes");
+    ui.fill(&title);
+    let top = ui.child(ui.top_row(8.0), title);
+    let top = ui.child(top, ui.icon("protonncord-themes-folder", "Folder", "Open folder", Action::OpenFolder(Folder::Themes)));
     let top = ui.child_button(top, ui.button("protonncord-themes-import", "Import", Action::ImportTheme));
-    let folder = ui.button("protonncord-themes-folder", "Open folder", Action::OpenFolder(Folder::Themes));
-    let root = root.with(ui.child_button(top, folder));
+    root = root.with(ui.child_button(top, ui.primary("protonncord-themes-new", "New theme", Action::NewTheme)));
+    let selected = catalog.selected_theme().map(|theme| theme.id.as_str());
+    // One that waits for a restart is in the notice above the page.
+    if let (Some(_), false, Err(error)) = (selected, crate::startup::palette_deferred(), crate::startup::palette_status()) {
+        root = root.with(problem_card(ui, ("Themes cannot be shown", error.to_owned(), tone::problem())));
+    }
     let query = super::field::text(THEME_SEARCH);
-    let themes_folder = super::themes_folder();
-    let mut cards = Vec::new();
-    if found_in(&["Discord", "Default"], &query) {
-        cards.push(theme_card(
-        ui,
-        ThemeCard {
-            id: "protonncord-theme-default",
-            name: "Discord",
-            line: "Default",
-            note: None,
-            colours: Preview::of(None),
-            active: selected.is_none(),
-            broken: false,
-            action: Action::DefaultTheme,
-            below: None,
-        },
-    ));
+    if catalog.themes.len() > FEW_THEMES || !query.is_empty() {
+        root = root.with(ui.field(THEME_SEARCH, "Search themes", false, false, SEARCH_WIDTH));
     }
+    let own = found_in(&["Discord"], &query).then_some(None);
     let themes = catalog.themes.iter().filter(|theme| found_in(&[&theme.name, &theme.description, &theme.id], &query));
-    cards.extend(themes.map(|theme| {
-        let active = catalog.active_theme.as_deref() == Some(theme.id.as_str());
-        // A theme that says nothing about itself still gets a line, so
-        // every card has the same two.
-        let about = match (theme.description.is_empty(), theme.colors.len()) {
-            (false, _) => theme.description.clone(),
-            (true, 0) if theme.recipe.is_some() => "Made from its main colours".to_owned(),
-            (true, 1) => "1 colour".to_owned(),
-            (true, count) => format!("{count} colours"),
-        };
-        // The image is only tried once the theme is chosen.
-        let background = theme
-            .background
-            .as_ref()
-            .and_then(|background| crate::backdrop::failure(&background.path));
-        let line = match (&theme.error, background) {
-            (Some(error), _) => format!("Couldn't apply: {error}"),
-            (None, Some(error)) => format!("Couldn't show the background: {error}"),
-            (None, None) => about,
-        };
-        let unknown = crate::palette::unknown_tokens(theme.colors.keys());
-        let note = match (unknown.len(), theme.missing_fonts.as_slice()) {
-            (1, _) => Some(format!("{} is not a Phoenix colour", unknown[0])),
-            (0, []) => None,
-            (0, [font]) => Some(format!("{font} is not installed")),
-            (0, [first, ..]) => Some(format!("{first} and other fonts are not installed")),
-            (count, _) => Some(format!("{count} colours Phoenix does not have")),
-        };
-        theme_card(
-            ui,
-            ThemeCard {
-                id: &format!("protonncord-theme-{}", theme.id),
-                name: &theme.name,
-                line: &line,
-                note: note.as_deref(),
-                colours: Preview::of(Some(theme)),
-                active,
-                broken: theme.error.is_some() || line.starts_with("Couldn't"),
-                action: Action::ToggleTheme {
-                    id: theme.id.clone(),
-                },
-                // A file that is no theme has no `theme.json` to edit.
-                below: Some(theme_actions(ui, &theme.id, themes_folder.as_ref().is_some_and(|root| root.join(&theme.id).join("theme.json").is_file()))),
-            },
-        )
-    }));
+    let cards: Vec<_> = own.into_iter().chain(themes.map(Some)).collect();
     if cards.is_empty() {
-        return root.with(ui.words("No themes", &format!("Nothing matches “{}”.", query.trim())));
+        return root.with(ui.words("Nothing found", ""));
     }
-    root.with(ui.grid(COLUMNS, 12.0, cards))
+    root.with(ui.grid(COLUMNS, CARD_GAP, cards, |theme, lit| theme_card(ui, theme, selected == theme.map(|theme| theme.id.as_str()), lit)))
 }
 
 /// A plugin's rows in groups, each with the heading that starts it. Before
@@ -3832,6 +3868,9 @@ fn lined(ui: &Builders, card: Div, rows: Vec<Div>) -> Div {
     ui.stack(card, lined)
 }
 
+/// Taffy's `Overflow::Hidden`, for one axis.
+const HIDDEN: u8 = 2;
+
 type PermissionKey = (&'static str, &'static str);
 static PERMISSION_DETAILS: LazyLock<Mutex<HashSet<PermissionKey>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -3854,44 +3893,66 @@ fn permission_label(permission: &Permission) -> String {
     format!("{verb} {count} {noun}{plural}")
 }
 
-fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review: bool) -> Rows {
+/// What the plugin asks for, each with its switch. In a `review`, before
+/// it is first on, all of it is spelled out: it gets what is left on.
+/// After that the list folds away behind its title, which says when
+/// something in it is off.
+fn permissions(ui: &Builders, plugin: &PluginReport, review: bool, alone: bool) -> Div {
     let id = intern(&plugin.id);
+    let rows = |rows: Vec<Div>| lined(ui, panel(ui), rows);
+    let list = || plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission, review));
     if review {
-        root = root.with(review_card(ui, plugin));
-    } else {
-        let allowed = plugin.permissions.iter().filter(|item| item.allowed).count();
-        root = root.with(ui.small(&format!("{allowed} of {} allowed", plugin.permissions.len())));
+        return rows(list().collect());
     }
-    let rows = plugin.permissions.iter().map(|permission| {
-        let key = permission.key;
-        let title = permission_label(permission);
-        let switch_id = format!("protonncord-permission-{id}-{key}");
-        let permit = Action::Permit { id: plugin.id.clone(), key };
-        if review || permission.items.is_empty() {
-            return ui.switch(&switch_id, &title, &permission.items.join("  ·  "), permission.allowed, permit);
-        }
-        let expanded = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner).contains(&(id, key));
-        let show = disclosure(ui, &format!("{switch_id}-details"), &title, expanded, Action::PermissionDetails(id, key));
-        ui.fill(&show);
-        let toggle = ui.toggle(&switch_id, permission.allowed, permit);
-        let row = ui.child(ui.child(ui.row(8.0), show), toggle);
-        if !expanded { return row; }
-        let detail = ui.text("", &permission.items.join("  ·  "));
-        if let Some(margin) = ui.found.margin {
-            ui.set_style(&detail, margin, u64::from((-22.0f32).to_bits()) << 32);
-        }
-        ui.child(ui.child(ui.column(4.0), row), detail)
-    }).collect();
-    root.with(lined(ui, panel(ui), rows))
+    // On a page with nothing else on it the list is what is there to see.
+    let row = (id, PERMISSIONS, String::new());
+    let open = is_unfolded(&row) != alone;
+    let button = format!("protonncord-permissions-{id}");
+    let head = title_button(ui, &button, "Permissions", 0.0, Action::Unfold(row.clone()), |title| title);
+    ui.fill(&head);
+    let end = ui.row(8.0);
+    let allowed = plugin.permissions.iter().filter(|permission| permission.allowed).count();
+    let end = if allowed == plugin.permissions.len() {
+        end
+    } else {
+        ui.child(end, ui.tag(&format!("{allowed} of {}", plugin.permissions.len()), soft(tone::waiting())))
+    };
+    let head = ui.child(ui.child(ui.row(16.0), head), with_arrow(ui, end, &button, open, Action::Unfold(row)));
+    let shown = std::iter::once(head);
+    if open { rows(shown.chain(list()).collect()) } else { rows(shown.collect()) }
+}
+
+/// The "channel" of the row a plugin's permissions fold away under, which
+/// no row of the plugin's own has.
+const PERMISSIONS: u64 = u64::MAX;
+
+fn permission_row(ui: &Builders, plugin: &PluginReport, permission: &Permission, review: bool) -> Div {
+    let id = intern(&plugin.id);
+    let key = permission.key;
+    let title = permission_label(permission);
+    let switch_id = format!("protonncord-permission-{id}-{key}");
+    let permit = Action::Permit { id: plugin.id.clone(), key };
+    if review || permission.items.is_empty() {
+        return ui.switch(&switch_id, &title, &permission.items.join("  ·  "), permission.allowed, permit);
+    }
+    let expanded = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner).contains(&(id, key));
+    let show = disclosure(ui, &format!("{switch_id}-details"), &title, expanded, Action::PermissionDetails(id, key));
+    ui.fill(&show);
+    let toggle = ui.toggle(&switch_id, permission.allowed, permit);
+    let row = ui.child(ui.child(ui.row(8.0), show), toggle);
+    if !expanded {
+        return row;
+    }
+    ui.child(ui.child(ui.column(4.0), row), ui.note(&permission.items.join("  ·  ")))
 }
 
 /// The first row of a page opened from the page `from`: the way back there,
 /// then its title.
 fn page_top(ui: &Builders, id: &str, from: Page, title: &str) -> Div {
-    let back = ui.chip(id, "Back", false, Action::Show(from));
+    let back = ui.icon(id, "ArrowLargeLeft", "Back", Action::Show(from));
     let title = ui.title(title);
     ui.fill(&title);
-    ui.child(ui.child(ui.top_row(14.0), back), title)
+    ui.child(ui.child(ui.top_row(8.0), back), title)
 }
 
 /// What a plugin's rows are on.
@@ -3903,32 +3964,23 @@ fn panel(ui: &Builders) -> Div {
     panel
 }
 
-/// What turns on a plugin that is waiting for the user, above what it
-/// asks for: it gets what is left switched on there.
-fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
-    let card = ui.card();
-    ui.outline(&card, 1.0, tone::waiting());
-    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "");
-    ui.fill(&text);
-    let row = ui.child(ui.row(8.0), text);
-    let later = ui.button("protonncord-plugin-not-now", "Not now", Action::Show(Page::Plugins));
-    let row = ui.child(row, ui.child_button(ui.map(ui.flex, ui.div()), later));
-    let allow = ui.primary(
-        "protonncord-plugin-allow",
-        "Turn on",
-        Action::Approve {
-            id: plugin.id.clone(),
-            shown: plugin.requested.clone(),
-        },
-    );
-    ui.child(card, ui.child(row, ui.child_button(ui.map(ui.flex, ui.div()), allow)))
-}
-
 /// What keeps a plugin from running, in a card outlined in its colour.
 fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, colour);
-    ui.child(card, ui.words(title, &line))
+    let line = sentence(&line);
+    ui.child(card, if title.is_empty() { ui.note(&line) } else { ui.words(title, &line) })
+}
+
+/// What went wrong, starting as a sentence does. One that starts with a
+/// file's or a colour's name keeps it as it is written.
+fn sentence(text: &str) -> String {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(letter) if first.chars().all(|letter| letter.is_lowercase()) => letter.to_uppercase().chain(letters).collect(),
+        _ => text.to_owned(),
+    }
 }
 
 /// Plugin controls stay in the same place whether the plugin is running
@@ -3944,87 +3996,50 @@ fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) 
     ui.child(block, lined(ui, panel(ui), rows))
 }
 
+/// A plugin's page, all of it on one: what it is, what is set for it, and
+/// what it is allowed. One that has still to be allowed anything shows that
+/// alone, with the button that turns it on where its switch will be.
 fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog, selected: Page) -> Rows {
     let (page, running) = match super::shown_page(id) {
         Some((page, running)) => (Some(page), running),
         None => (None, false),
     };
     let plugin = catalog.plugins.iter().find(|plugin| plugin.id == id && plugin.name.is_some());
-    let name = plugin.map(plugin_name).unwrap_or_else(|| id.to_owned());
-    let about = plugin.map(|plugin| {
-        let mut parts = Vec::new();
-        if let Some(version) = &plugin.version {
-            parts.push(format!("Version {version}"));
-        }
-        if !plugin.authors.is_empty() {
-            let authors: Vec<&str> = plugin.authors.iter().map(String::as_str).collect();
-            parts.push(format!("by {}", join(&authors)));
-        }
-        parts.join(" · ")
-    });
-    let (title, description) = match (&page, plugin) {
-        (Some(page), Some(plugin)) if page.description.is_empty() => (page.title.clone(), plugin.description.clone()),
-        (Some(page), _) => (page.title.clone(), page.description.clone()),
-        (None, Some(plugin)) => (name, plugin.description.clone()),
-        (None, None) => (name, "Not installed".to_owned()),
+    let title = page.as_ref().map(|page| page.title.clone()).or_else(|| plugin.map(plugin_name)).unwrap_or_else(|| id.to_owned());
+    let top = page_top(ui, "protonncord-plugin-settings-back", Page::Plugins, &title);
+    let Some(plugin) = plugin else {
+        return root.with(top).with(ui.words("Not installed", ""));
     };
-    let mut top = page_top(ui, "protonncord-plugin-settings-back", Page::Plugins, &title);
-    if let Some(plugin) = plugin {
+    let review = matches!(selected, Page::Review(_)) && asks(plugin);
+    let top = if review {
+        let allow = ui.primary(
+            "protonncord-plugin-allow",
+            "Turn on",
+            Action::Approve {
+                id: plugin.id.clone(),
+                shown: plugin.requested.clone(),
+            },
+        );
+        ui.child(top, ui.child_button(ui.map(ui.flex, ui.div()), allow))
+    } else {
         let toggle = ui.toggle(
             &format!("protonncord-plugin-page-{}", plugin.id),
             plugin.enabled,
             Action::TogglePlugin { id: plugin.id.clone() },
         );
-        top = ui.child(top, toggle);
-    }
-    let mut root = root.with(top);
-    let Some(plugin) = plugin else {
-        return root.with(ui.words("Not installed", ""));
+        ui.child(top, toggle)
     };
-    let items = page.map(|page| page.items).unwrap_or_default();
-    let shortcuts = crate::shortcuts::listed(id);
-    // A heading with nothing under it is no setting.
-    let has_settings = !items.iter().all(|item| matches!(item, super::PageItem::Section { .. })) || !shortcuts.is_empty();
-    let review = asks(plugin);
-    let active = match selected {
-        Page::Permissions(_) if !plugin.permissions.is_empty() => Page::Permissions(id),
-        Page::About(_) => Page::About(id),
-        _ if has_settings => Page::Extension(id),
-        _ if !plugin.permissions.is_empty() => Page::Permissions(id),
-        _ => Page::About(id),
-    };
+    // What the page says of itself is how the plugin is used, where that
+    // is more than what it is.
+    let about = page.as_ref().map(|page| page.description.as_str()).filter(|about| !about.is_empty()).unwrap_or(&plugin.description);
+    let mut root = root.with(if about.is_empty() { top } else { ui.child(ui.child(ui.column(8.0), top), ui.note(about)) });
     if let Some(problem) = plugin_problem(plugin) {
         root = root.with(problem_card(ui, problem));
     }
-    if has_settings || !plugin.permissions.is_empty() {
-        let mut tabs = ui.map(ui.flex, ui.div());
-        ui.gap(&tabs, 8.0);
-        for (label, target, visible) in [
-            ("Settings", Page::Extension(id), has_settings),
-            ("Permissions", Page::Permissions(id), !plugin.permissions.is_empty()),
-            ("About", Page::About(id), true),
-        ] {
-            if visible {
-                let tab = ui.chip(&format!("plugin-{id}-{label}"), label, target == active, Action::Show(target));
-                tabs = ui.child(tabs, tab);
-            }
-        }
-        root = root.with(tabs);
-    }
-    if active == Page::Permissions(id) {
-        return permission_list(ui, root, plugin, review);
-    }
-    if active == Page::About(id) {
-        let mut info = ui.child(ui.column(8.0), ui.words(&title, &description));
-        if let Some(about) = about.filter(|text| !text.is_empty()) {
-            info = ui.child(info, ui.words("", &about));
-        }
-        if !plugin.tags.is_empty() {
-            info = ui.child(info, ui.tags(&plugin.tags, TAGS_WIDTH));
-        }
-        return root.with(info);
-    }
-    for (heading, rows) in groups(&items, true) {
+    let settings = page.filter(|page| !review && sets_something(page));
+    let shortcuts = if review { Vec::new() } else { crate::shortcuts::listed(id) };
+    let alone = settings.is_none() && shortcuts.is_empty();
+    for (heading, rows) in settings.iter().flat_map(|page| groups(&page.items, true)) {
         root = root.with(plugin_section(ui, heading, page_rows(ui, id, 0, rows, running)));
     }
     // The keys it has, while it runs: what each does beside its chord.
@@ -4039,7 +4054,21 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
             .collect();
         root = root.with(plugin_section(ui, Some(("Shortcuts", "")), rows));
     }
-    root
+    if !plugin.permissions.is_empty() {
+        root = root.with(permissions(ui, plugin, review, alone));
+    }
+    match credits(plugin) {
+        credits if credits.is_empty() => root,
+        credits => root.with(ui.note(&credits)),
+    }
+}
+
+/// The plugin's version and who made it.
+fn credits(plugin: &PluginReport) -> String {
+    let authors: Vec<&str> = plugin.authors.iter().map(String::as_str).collect();
+    let version = plugin.version.as_ref().map(|version| format!("Version {version}"));
+    let authors = (!authors.is_empty()).then(|| join(&authors));
+    [version, authors].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// What "Run checks" last found, until Discord closes.
@@ -4201,6 +4230,7 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
     let catalog = catalog();
     // Before the first click on the page, so that click is seen.
     super::field::ready();
+    lit::page();
     let mut root = Rows(Vec::new());
 
     if let Some(message) = restart_notice(&catalog, crate::startup::palette_deferred()) {
@@ -4220,16 +4250,19 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
     }
 
     if let Some(error) = action_error() {
-        root = root.with(ui.text("Settings action failed", &error));
+        root = root.with(problem_card(ui, ("", error, tone::problem())));
     }
 
     let page = sidebar::selected().unwrap_or(Page::Plugins);
+    if !matches!(page, Page::Plugins | Page::Extension(_) | Page::Review(_)) {
+        put_plugins_in_order();
+    }
     // The editor is open while its page is.
     if !matches!(page, Page::Theme(_)) && super::theme_editor::editing().is_some() {
         super::theme_editor::close();
     }
     root = match page {
-        Page::Extension(id) | Page::Permissions(id) | Page::About(id) => extension_page(ui, root, id, &catalog, page),
+        Page::Extension(id) | Page::Review(id) => extension_page(ui, root, id, &catalog, page),
         Page::Plugins => plugins_page(ui, root, &catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
         Page::Theme(id) => editor::page(ui, root, id, &catalog),
