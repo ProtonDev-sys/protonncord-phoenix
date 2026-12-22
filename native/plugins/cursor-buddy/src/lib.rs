@@ -26,14 +26,14 @@ const TITLE: &str = "CursorBuddy";
 const DESCRIPTION: &str = "A pet that follows your mouse over Phoenix's window.";
 const OPTIONS: &[Opt] = &[
     Opt::section("Buddy", ""),
-    Opt::switch("horse", "Fatass Horse", "In place of Oneko the cat", false),
-    Opt::text("speed", "Speed", "Pixels a step", "10"),
-    Opt::text("fps", "Frame rate", "Steps a second, up to 60", "24"),
+    Opt::switch("horse", "Fatass Horse, not Oneko", "", false),
+    Opt::text("speed", "Pixels a step", "", "10"),
+    Opt::number("fps", "Steps a second", 1.0, 60.0, "24"),
     Opt::section("Oneko", ""),
-    Opt::text("fur", "Fur colour", "As #rrggbb", "#FFFFFF"),
-    Opt::text("outline", "Outline colour", "As #rrggbb", "#000000"),
+    Opt::field("fur", "Fur colour", "#FFFFFF", "#FFFFFF"),
+    Opt::field("outline", "Outline colour", "#000000", "#000000"),
     Opt::section("Fatass Horse", ""),
-    Opt::text("size", "Size", "In pixels", "120"),
+    Opt::text("size", "Size (pixels)", "", "120"),
     Opt::switch("fade", "Fade near the mouse", "", true),
     Opt::switch("roam", "Roam when the mouse is still", "", true),
 ];

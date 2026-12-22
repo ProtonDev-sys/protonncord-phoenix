@@ -21,9 +21,9 @@ use std::{ffi::c_void, sync::Arc, time::Duration};
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Boom", ""),
-    Opt::text("volume", "Volume", "From 0 to 100", "50"),
-    Opt::switch("hd", "HD", "The boom as WAV, a bigger download", false),
-    Opt::switch("unfocused", "While Phoenix is behind", "Boom even when another window is in front", true),
+    Opt::number("volume", "Volume (%)", 0.0, 100.0, "50"),
+    Opt::switch("hd", "HD", "A bigger download", false),
+    Opt::switch("unfocused", "While Phoenix is behind", "", true),
     Opt::section("Leave out", ""),
     Opt::switch("bots", "Bots", "", true),
     Opt::switch("blocked", "Blocked users", "", true),

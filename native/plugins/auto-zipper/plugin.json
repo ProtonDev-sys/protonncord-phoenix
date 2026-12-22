@@ -16,7 +16,7 @@
     "description": "Sends files of the types you list inside a ZIP archive.",
     "items": [
       {"kind": "section", "title": "Files"},
-      {"kind": "input", "id": "extensions", "title": "Extensions", "subtitle": "Files of these types are sent zipped, separated by commas", "value": ".psd,.blend,.exe,.dmg,.app,.apk,.iso"}
+      {"kind": "input", "id": "extensions", "title": "Zip files ending in", "hint": ".psd, .blend", "value": ".psd,.blend,.exe,.dmg,.app,.apk,.iso"}
     ]
   }
 }

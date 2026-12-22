@@ -16,8 +16,8 @@
     "description": "A button beside the message box turns showing your Spotify activity on and off.",
     "items": [
       {"kind": "section", "title": "Spotify activity"},
-      {"kind": "switch", "id": "share", "title": "Share Spotify", "subtitle": "Others see what you listen to on Spotify", "checked": true},
-      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns sharing on and off", "checked": true}
+      {"kind": "switch", "id": "share", "title": "Share Spotify", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]
   }
 }

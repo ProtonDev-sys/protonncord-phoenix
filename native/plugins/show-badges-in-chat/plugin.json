@@ -15,10 +15,10 @@
     "title": "ShowBadgesInChat",
     "description": "Shows people's profile badges on their messages.",
     "items": [
-      {"kind": "section", "title": "Badges", "subtitle": "From the person's profile, once Phoenix has loaded it: it does when you open the profile"},
-      {"kind": "switch", "id": "nitro", "title": "Nitro", "subtitle": "Nitro subscriptions", "checked": true},
-      {"kind": "switch", "id": "boosting", "title": "Server boosting", "subtitle": "Boosting a server", "checked": true},
-      {"kind": "switch", "id": "other", "title": "Other badges", "subtitle": "HypeSquad, Active Developer, Early Supporter and the rest", "checked": true}
+      {"kind": "section", "title": "Badges", "subtitle": "Shown once you have opened the person's profile"},
+      {"kind": "switch", "id": "nitro", "title": "Nitro", "checked": true},
+      {"kind": "switch", "id": "boosting", "title": "Server boosting", "checked": true},
+      {"kind": "switch", "id": "other", "title": "Other badges", "checked": true}
     ]
   }
 }

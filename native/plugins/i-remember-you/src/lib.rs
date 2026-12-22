@@ -23,7 +23,7 @@ use std::{
 const OPTIONS: &[Opt] = &[
     Opt::section("Remember", ""),
     Opt::switch("friends", "Friends", "", true),
-    Opt::switch("dms", "People in your DMs", "And group DMs", true),
+    Opt::switch("dms", "People in your DMs", "", true),
     Opt::switch("bots", "Bots", "", false),
 ];
 

@@ -16,7 +16,7 @@
     "description": "Replaces text in the messages you send, by your own rules.",
     "items": [
       {"kind": "section", "title": "Rules"},
-      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "Apply the rules when you edit a message", "checked": true},
+      {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": true},
       {"kind": "button", "id": "edit", "title": "rules.json", "label": "Edit rules"}
     ]
   }

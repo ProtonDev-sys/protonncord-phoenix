@@ -19,8 +19,6 @@
   "settings": {
     "title": "GuildPickerDumper",
     "description": "Save a server's own emojis and stickers, from its menu, in one ZIP archive.",
-    "items": [
-      {"kind": "text", "title": "Download Emojis and Stickers", "subtitle": "On a server's menu: emojis and stickers go in folders of their own"}
-    ]
+    "items": []
   }
 }

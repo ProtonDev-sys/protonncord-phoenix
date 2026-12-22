@@ -5,7 +5,7 @@
 //! Vencord also puts it on the timeout icon of their messages; Phoenix
 //! tells plugins of timeouts only in the member list.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, TaskHandle, TimerAction, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, TaskHandle, TimerAction, export_plugin};
 use protonncord_plugin_kit::{header::Decoration, member_list};
 use std::{
     sync::{
@@ -57,7 +57,6 @@ impl Plugin for ShowTimeoutDuration {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: "Member list", subtitle: "The time left goes after a timed-out member's name" }])?;
         // Some countdown was drawn since the last tick.
         let shown = Arc::new(AtomicBool::new(false));
         let drawn = Arc::clone(&shown);
@@ -124,7 +123,6 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], "The time left goes after a timed-out member's name");
         assert_eq!(manifest["capabilities"], serde_json::json!(["member_list", "settings", "tasks"]));
     }
 }

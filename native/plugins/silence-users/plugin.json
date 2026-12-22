@@ -16,7 +16,7 @@
     "description": "Messages from these users never ping you.",
     "items": [
       {"kind": "section", "title": "Silence"},
-      {"kind": "input", "id": "users", "title": "Users", "subtitle": "User IDs, separated by commas"}
+      {"kind": "input", "id": "users", "title": "Users", "hint": "User IDs"}
     ]
   }
 }

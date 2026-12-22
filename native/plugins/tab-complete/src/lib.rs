@@ -61,9 +61,9 @@ const LOOK_KEPT: Duration = Duration::from_secs(2);
 const TITLE: &str = "TabComplete";
 const DESCRIPTION: &str = "Tab, Shift+Tab and Enter indent inside code blocks as an editor does, and suggestions complete what you type, from a language server when one is installed.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Suggestions", "In code blocks, above the message box"),
-    Opt::switch("suggest", "While typing", "Ctrl+Space shows them any time", true),
-    Opt::choice("accept", "Accept with", "Up and Down pick one, Escape closes the list", &["Tab or Enter", "Tab"], "Tab or Enter"),
+    Opt::section("Suggestions", ""),
+    Opt::switch("suggest", "While typing", "Or Ctrl+Space", true),
+    Opt::choice("accept", "Accept with", "", &["Tab or Enter", "Tab"], "Tab or Enter"),
 ];
 const STORE: &str = "tab-complete";
 const SURFACE: &str = "suggestions";

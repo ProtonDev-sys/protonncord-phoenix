@@ -14,8 +14,6 @@
   "settings": {
     "title": "AutoCodeblockLanguage",
     "description": "Highlights code blocks sent without a language.",
-    "items": [
-      {"kind": "text", "title": "Code blocks", "subtitle": "Without a language, drawn highlighted as the one they look like"}
-    ]
+    "items": []
   }
 }

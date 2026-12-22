@@ -16,8 +16,8 @@
     "description": "Hides messages holding your trigger words behind a spoiler.",
     "items": [
       {"kind": "section", "title": "Warnings"},
-      {"kind": "input", "id": "words", "title": "Trigger words", "subtitle": "Separated by commas"},
-      {"kind": "switch", "id": "name", "title": "Name the words", "subtitle": "Say under the message which words it holds", "checked": true}
+      {"kind": "input", "id": "words", "title": "Trigger words", "hint": "spider, blood"},
+      {"kind": "switch", "id": "name", "title": "Say which words it holds", "checked": true}
     ]
   }
 }

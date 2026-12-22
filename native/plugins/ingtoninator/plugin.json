@@ -16,8 +16,8 @@
     "description": "Adds -ington to a random word of each message you send.",
     "items": [
       {"kind": "section", "title": "Ingtoninator"},
-      {"kind": "switch", "id": "on", "title": "Add -ington", "subtitle": "To a random word of each message you send", "checked": true},
-      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns it on and off", "checked": true}
+      {"kind": "switch", "id": "on", "title": "Add -ington", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]
   }
 }

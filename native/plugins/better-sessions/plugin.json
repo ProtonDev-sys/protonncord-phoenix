@@ -14,8 +14,6 @@
   "settings": {
     "title": "BetterSessions",
     "description": "Notifies you when a new device signs in to your account.",
-    "items": [
-      {"kind": "text", "title": "Checks", "subtitle": "Every ten minutes while Discord is open. The first check learns the devices signed in now"}
-    ]
+    "items": []
   }
 }

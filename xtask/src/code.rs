@@ -325,9 +325,9 @@ pub fn tab_complete_installs(phoenix: &Phoenix, captures: &Path) -> Result {
         let (x, y) = ui.scroll_to("Add a language server", true, "installs-search")?.center();
         screen::scroll(window, x, y, -1);
         thread::sleep(Duration::from_millis(700));
-        // The search bar is under the heading's second line: what it holds
-        // is said by rows around it as well, and is read badly underlined.
-        let heading = ui.scroll_to("They suggest what fits your code, from its types", true, "installs-search")?;
+        // The search bar is under its heading: what it holds is said by
+        // rows around it as well, and is read badly underlined.
+        let heading = ui.scroll_to("Add a language server", true, "installs-search")?;
         screen::click(window, heading.x + 200, heading.center().1 + 50);
         thread::sleep(Duration::from_millis(400));
         screen::press_with_key_state(window, &[VK_CONTROL], 0x41, 0x1E)?;

@@ -15,8 +15,8 @@
     "title": "HideMessages",
     "description": "Hide messages from chat.",
     "items": [
-      {"kind": "section", "title": "Hidden messages", "subtitle": "Hide Message on a message's menu takes it out of chat"},
-      {"kind": "switch", "id": "keep", "title": "Keep hidden", "subtitle": "Still hidden after Phoenix restarts", "checked": false}
+      {"kind": "section", "title": "Hidden messages"},
+      {"kind": "switch", "id": "keep", "title": "Keep hidden after a restart", "checked": false}
     ]
   }
 }

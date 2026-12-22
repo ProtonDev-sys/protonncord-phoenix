@@ -12,7 +12,7 @@
 use protoncord_phoenix_api::{
     Actions, Command, CommandOption, CommandReply, Desktop, Dialog, DialogOutcome, FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST,
     FRIEND_INVITES_REVOKE, Host, Invocation, LogLevel, PcStr, Plugin, Status, export_plugin,
-    options::{Options, Row},
+    options::Options,
 };
 use protonncord_plugin_kit::serde_json::{self, Value};
 use std::{
@@ -164,9 +164,6 @@ impl Plugin for FriendInvites {
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
         shared.options.publish(TITLE, DESCRIPTION)?;
-        let mut rows = vec![Row::Section { title: "Commands".into(), subtitle: String::new() }];
-        rows.extend(COMMANDS.iter().map(|command| Row::Text { title: format!("/{}", command.name), subtitle: command.description.to_owned() }));
-        shared.options.set_extra(rows)?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.

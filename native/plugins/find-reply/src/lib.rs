@@ -15,9 +15,9 @@ const ITEM: &str = "jump-to-reply";
 const PAGES: usize = 4;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("What counts as a reply", "Besides replies to the message itself"),
-    Opt::switch("pings", "Mentions of the author", "Messages that @ the message's author", false),
-    Opt::switch("author", "Replies to the author", "Replies to any of the author's messages", false),
+    Opt::section("What counts as a reply", ""),
+    Opt::switch("pings", "Mentions of the author", "", false),
+    Opt::switch("author", "Replies to the author", "", false),
 ];
 
 /// What a reply is looked for with.

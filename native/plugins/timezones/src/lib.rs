@@ -11,13 +11,13 @@ use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Time zones", ""),
-    Opt::text(
+    Opt::field(
         "zones",
         "Users and time zones",
-        "User ID, username or display name, then = and an offset from UTC, e.g. 123456789012345678=UTC+5:30. Separate them with commas",
+        "name = UTC+5:30, …",
         "",
     ),
-    Opt::switch("twelve_hour", "12-hour clock", "Write their time as 3:04 PM", false),
+    Opt::switch("twelve_hour", "12-hour clock", "", false),
 ];
 
 /// An offset from UTC, `UTC+5:30`, `+05:30`, `-8` or `UTC`, in minutes.

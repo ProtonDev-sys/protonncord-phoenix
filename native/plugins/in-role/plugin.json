@@ -14,8 +14,6 @@
   "settings": {
     "title": "InRole",
     "description": "See who has a role from its menu.",
-    "items": [
-      {"kind": "text", "title": "View Members in Role", "subtitle": "On a role's menu: the members Phoenix knows of who have it"}
-    ]
+    "items": []
   }
 }

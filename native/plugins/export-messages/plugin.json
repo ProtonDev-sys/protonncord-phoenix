@@ -15,8 +15,8 @@
     "title": "ExportMessages",
     "description": "Save a message to a file.",
     "items": [
-      {"kind": "section", "title": "Export Message", "subtitle": "On each message's menu"},
-      {"kind": "switch", "id": "json", "title": "As JSON", "subtitle": "Saves what Phoenix knows of the message as data, not as a line of text", "checked": false}
+      {"kind": "section", "title": "Export Message"},
+      {"kind": "switch", "id": "json", "title": "As JSON", "checked": false}
     ]
   }
 }

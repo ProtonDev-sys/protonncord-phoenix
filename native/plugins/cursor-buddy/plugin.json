@@ -19,14 +19,14 @@
     "description": "A pet that follows your mouse over Phoenix's window.",
     "items": [
       {"kind": "section", "title": "Buddy"},
-      {"kind": "switch", "id": "horse", "title": "Fatass Horse", "subtitle": "In place of Oneko the cat", "checked": false},
-      {"kind": "input", "id": "speed", "title": "Speed", "subtitle": "Pixels a step", "value": "10"},
-      {"kind": "input", "id": "fps", "title": "Frame rate", "subtitle": "Steps a second, up to 60", "value": "24"},
+      {"kind": "switch", "id": "horse", "title": "Fatass Horse, not Oneko", "checked": false},
+      {"kind": "input", "id": "speed", "title": "Pixels a step", "value": "10"},
+      {"kind": "input", "id": "fps", "title": "Steps a second", "value": "24"},
       {"kind": "section", "title": "Oneko"},
-      {"kind": "input", "id": "fur", "title": "Fur colour", "subtitle": "As #rrggbb", "value": "#FFFFFF"},
-      {"kind": "input", "id": "outline", "title": "Outline colour", "subtitle": "As #rrggbb", "value": "#000000"},
+      {"kind": "input", "id": "fur", "title": "Fur colour", "hint": "#FFFFFF", "value": "#FFFFFF"},
+      {"kind": "input", "id": "outline", "title": "Outline colour", "hint": "#000000", "value": "#000000"},
       {"kind": "section", "title": "Fatass Horse"},
-      {"kind": "input", "id": "size", "title": "Size", "subtitle": "In pixels", "value": "120"},
+      {"kind": "input", "id": "size", "title": "Size (pixels)", "value": "120"},
       {"kind": "switch", "id": "fade", "title": "Fade near the mouse", "checked": true},
       {"kind": "switch", "id": "roam", "title": "Roam when the mouse is still", "checked": true}
     ]

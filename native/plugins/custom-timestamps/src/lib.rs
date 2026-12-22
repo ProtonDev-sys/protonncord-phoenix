@@ -13,7 +13,7 @@ const OPTIONS: &[Opt] = &[
     Opt::text(
         "format",
         "Author line time",
-        "YYYY year, MM month, DD day, ddd weekday, HH or hh hour, mm minute, ss second, A AM or PM; [text] is kept as it is",
+        "YYYY MM DD ddd HH hh mm ss A [text]",
         "YYYY-MM-DD HH:mm:ss",
     ),
 ];

@@ -3,7 +3,7 @@
 //! it mentions them.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_COPY, MENU_USER, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_ICON_COPY, MENU_USER, MenuClick, MenuItem, Menus, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::clicked_id;
 
@@ -38,7 +38,6 @@ impl Plugin for CopyUserMention {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyUserMention", "Adds Copy User Mention to a user's menu.")?;
-        settings.set_items(&[SettingsItem::Text { title: "Copy User Mention", subtitle: "On a user's menu: <@id>, which mentions them" }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_USER, id: ITEM, label: "Copy User Mention", flags: 0, icon: MENU_ICON_COPY }])

@@ -14,8 +14,6 @@
   "settings": {
     "title": "ServerInfo",
     "description": "Adds Server Info to a server's menu.",
-    "items": [
-      {"kind": "text", "title": "Server Info", "subtitle": "On a server's menu: when it was made, its owner, members, roles and boosts"}
-    ]
+    "items": []
   }
 }

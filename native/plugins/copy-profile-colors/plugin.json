@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyProfileColors",
     "description": "Adds Copy Profile Colors to a user's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy Profile Colors", "subtitle": "On a user's menu: their profile's two theme colours, as #rrggbb,#rrggbb"}
-    ]
+    "items": []
   }
 }

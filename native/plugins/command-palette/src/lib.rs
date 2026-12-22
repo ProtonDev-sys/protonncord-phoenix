@@ -18,8 +18,8 @@ const TITLE: &str = "CommandPalette";
 const DESCRIPTION: &str = "Search and run actions from a palette over Phoenix's window.";
 const OPTIONS: &[Opt] = &[
     Opt::section("Palette", ""),
-    Opt::text("keys", "Shortcut", "Opens the palette", "Ctrl+Shift+P"),
-    Opt::switch("themes", "Themes", "To switch to", true),
+    Opt::text("keys", "Shortcut", "", "Ctrl+Shift+P"),
+    Opt::switch("themes", "Themes", "", true),
 ];
 
 /// The actions on the open channel, by ID, with their titles.

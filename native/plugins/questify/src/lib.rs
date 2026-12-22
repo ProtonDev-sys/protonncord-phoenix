@@ -91,9 +91,9 @@ impl Pref {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::HideBar => "Above your account panel",
-            Self::Auto => "Every quest, one at a time",
-            Self::Notify => "When a quest is ready to claim",
+            Self::HideBar => "",
+            Self::Auto => "",
+            Self::Notify => "",
         }
     }
 }

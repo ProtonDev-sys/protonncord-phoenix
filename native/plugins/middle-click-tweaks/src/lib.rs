@@ -3,7 +3,7 @@
 //! image does not open it in the browser. Its paste settings are for Linux,
 //! where a middle click pastes; Windows has no such paste.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_NO_MIDDLE_CLICK_OPEN, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, TWEAK_NO_MIDDLE_CLICK_OPEN, export_plugin};
 
 struct MiddleClickTweaks {
     host: Host,
@@ -17,7 +17,6 @@ impl Plugin for MiddleClickTweaks {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("MiddleClickTweaks", "Middle-clicking a link or an image does not open it in the browser.")?;
-        settings.set_items(&[SettingsItem::Text { title: "Links and images", subtitle: "A left click still opens them" }])?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_NO_MIDDLE_CLICK_OPEN)
     }

@@ -14,8 +14,6 @@
   "settings": {
     "title": "Experiments",
     "description": "Shows Discord's Experiments, Build Overrides and Developer Options pages in User Settings.",
-    "items": [
-      {"kind": "text", "title": "Where", "subtitle": "User Settings, under Staff Only. Experiment overrides you set there change this client only"}
-    ]
+    "items": []
   }
 }

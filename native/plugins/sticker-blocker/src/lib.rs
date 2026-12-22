@@ -28,7 +28,7 @@ const UNBLOCK_ONE: &str = "unblock:";
 const REMEMBERED: usize = 2048;
 
 const OPTIONS: &[Opt] =
-    &[Opt::section("Blocked stickers", "Block Sticker on a message's menu draws messages without that sticker")];
+    &[Opt::section("Blocked stickers", "")];
 
 /// Blocked stickers by ID, with their names, as saved.
 type Blocked = BTreeMap<u64, String>;

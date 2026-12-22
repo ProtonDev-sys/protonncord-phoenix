@@ -4,7 +4,7 @@
 
 use protoncord_phoenix_api::{
     EVENT_CHANNEL_DELETE, EVENT_CHANNEL_RECIPIENT_ADD, EVENT_CHANNEL_RECIPIENT_REMOVE, EVENT_READY, Host, LogLevel,
-    NAMED_CHANNEL, Plugin, SettingsItem, Status, event_bit, export_plugin,
+    NAMED_CHANNEL, Plugin, Status, event_bit, export_plugin,
 };
 use protonncord_plugin_kit::Named;
 use serde_json::json;
@@ -64,10 +64,6 @@ impl Plugin for MutualGroupDms {
         let host = self.shared.host;
         let settings = host.settings()?;
         settings.publish_page("MutualGroupDMs", "Shows the group DMs you share with someone on their profile.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Mutual group DMs",
-            subtitle: "Under the bio of a profile you open, when you share any",
-        }])?;
         let shared = Arc::clone(&self.shared);
         let kinds = event_bit(EVENT_READY)
             | event_bit(EVENT_CHANNEL_RECIPIENT_ADD)

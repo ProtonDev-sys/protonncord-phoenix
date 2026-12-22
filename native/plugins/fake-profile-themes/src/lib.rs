@@ -18,10 +18,10 @@ const COLOURS: &str = "colours";
 const COPY: &str = "copy";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Profiles", "Colours hidden in a bio are shown as its theme"),
-    Opt::switch(NITRO_FIRST, "Nitro colours first", "When a profile has both", true),
-    Opt::section("Your colours", "Primary and accent, such as #5865f2,#eb459e"),
-    Opt::text(COLOURS, "Colours", "", "#5865f2,#eb459e"),
+    Opt::section("Profiles", ""),
+    Opt::switch(NITRO_FIRST, "Nitro colours first", "", true),
+    Opt::section("Your colours", ""),
+    Opt::field(COLOURS, "Primary and accent", "#5865f2, #eb459e", "#5865f2,#eb459e"),
 ];
 
 /// Where Unicode's tag characters start: each stands for the ASCII
@@ -119,8 +119,8 @@ impl Plugin for FakeProfileThemes {
         shared.options.publish("FakeProfileThemes", DESCRIPTION)?;
         shared.options.set_extra(vec![Row::Button {
             id: COPY.into(),
-            title: "Copy 3y3".into(),
-            subtitle: "Paste it anywhere in your bio".into(),
+            title: "Colours for your bio".into(),
+            subtitle: String::new(),
             label: "Copy".into(),
         }])?;
         let user = (&raw const self.shared).cast_mut().cast();
@@ -203,7 +203,6 @@ mod tests {
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
         let items = manifest["settings"]["items"].as_array().unwrap();
         assert_eq!(items[1]["id"], NITRO_FIRST);
-        assert_eq!(items[2]["subtitle"], "Primary and accent, such as #5865f2,#eb459e");
         assert_eq!(items[3]["id"], COLOURS);
         assert_eq!(items[3]["value"], "#5865f2,#eb459e");
         assert_eq!(items[4]["id"], COPY);

@@ -15,7 +15,7 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Units", ""),
-    Opt::switch("metric", "I use metric", "Imperial amounts are converted to metric; off, metric ones to imperial", false),
+    Opt::switch("metric", "I use metric", "", false),
 ];
 
 /// The most conversions shown under one message.

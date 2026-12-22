@@ -14,11 +14,6 @@
   "settings": {
     "title": "SendTimestamps",
     "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
-    "items": [
-      {"kind": "section", "title": "Writing a time"},
-      {"kind": "text", "title": "`18:30` or `6:30 pm`", "subtitle": "Becomes the next time it is 18:30 where you are"},
-      {"kind": "section", "title": "The time now"},
-      {"kind": "text", "title": "The calendar button beside the message box", "subtitle": "Puts the time now in the message box, as a time, a date or how long ago"}
-    ]
+    "items": []
   }
 }

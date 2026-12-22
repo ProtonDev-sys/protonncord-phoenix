@@ -15,7 +15,7 @@
     "title": "HideAttachments",
     "description": "Hide a message's attachments and embeds.",
     "items": [
-      {"kind": "section", "title": "Hidden media", "subtitle": "Hide Media on a message's menu draws it without its attachments and embeds"}
+      {"kind": "section", "title": "Hidden media"}
     ]
   }
 }

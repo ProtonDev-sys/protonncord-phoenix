@@ -184,8 +184,11 @@ impl Ui<'_> {
     /// of its button, that is read once the page is cut out and drawn
     /// twice the size.
     fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
-        // Right of the settings sidebar, as far as the page's rows reach.
-        screen::read_text_in(capture, (capture.width * 2 / 5, 0, capture.width * 3 / 4, capture.height), 2)
+        // Right of the settings sidebar, as far as the page's rows reach: in
+        // a window no wider than settings, to its edge.
+        let (left, right) =
+            if capture.width > capture.height { (capture.width * 2 / 5, capture.width * 3 / 4) } else { (capture.width / 4, capture.width) };
+        screen::read_text_in(capture, (left, 0, right, capture.height), 2)
     }
 
     pub(crate) fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {

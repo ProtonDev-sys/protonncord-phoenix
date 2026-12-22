@@ -11,8 +11,8 @@ use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Colours", ""),
-    Opt::text("lightness", "Lightness", "How light the colours are, from 10 to 90 percent", "70"),
-    Opt::switch("over_roles", "Over role colours", "Also recolour names that have a role colour", false),
+    Opt::number("lightness", "Lightness (%)", 10.0, 90.0, "70"),
+    Opt::switch("over_roles", "Over role colours", "", false),
 ];
 
 /// The 32-bit FNV-1a hash of `text`.

@@ -10,7 +10,7 @@ use protonncord_plugin_kit::ids;
 use serde_json::json;
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[Opt::section("Silence", ""), Opt::text("users", "Users", "User IDs, separated by commas", "")];
+const OPTIONS: &[Opt] = &[Opt::section("Silence", ""), Opt::field("users", "Users", "User IDs", "")];
 
 /// The rules for the users written in `text`.
 fn rules(text: &str) -> String {

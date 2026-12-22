@@ -13,8 +13,8 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "export";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Export Message", "On each message's menu"),
-    Opt::switch("json", "As JSON", "Saves what Phoenix knows of the message as data, not as a line of text", false),
+    Opt::section("Export Message", ""),
+    Opt::switch("json", "As JSON", "", false),
 ];
 
 /// `2026-12-05T02:52:13.123Z` as `2026-12-05 02:52:13 UTC`.

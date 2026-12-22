@@ -16,7 +16,7 @@
     "description": "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.",
     "items": [
       {"kind": "section", "title": "Compressing"},
-      {"kind": "switch", "id": "nitro", "title": "Nitro's limit", "subtitle": "Compress only past 4000 characters, which Discord allows with Nitro", "checked": false}
+      {"kind": "switch", "id": "nitro", "title": "I have Nitro", "checked": false}
     ]
   }
 }

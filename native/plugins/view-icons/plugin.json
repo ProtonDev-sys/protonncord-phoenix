@@ -19,9 +19,6 @@
   "settings": {
     "title": "ViewIcons",
     "description": "Shows avatars, banners and server icons large, from their menus.",
-    "items": [
-      {"kind": "text", "title": "View Avatar and View Banner", "subtitle": "On a user's menu"},
-      {"kind": "text", "title": "View Icon and View Banner", "subtitle": "On a server's menu"}
-    ]
+    "items": []
   }
 }

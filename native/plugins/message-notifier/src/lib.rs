@@ -13,7 +13,7 @@ use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Notify for", ""),
-    Opt::text("users", "Users", "User IDs, separated by commas", ""),
+    Opt::field("users", "Users", "User IDs", ""),
 ];
 
 /// Discord's message types a person writes: a message and a reply.

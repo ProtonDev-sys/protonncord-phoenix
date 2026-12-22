@@ -6,7 +6,7 @@
 
 use protoncord_phoenix_api::{
     COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, Dialog, DialogOutcome, Host, LogLevel, PcStr, Plugin, Settings,
-    SettingsItem, Status, export_plugin,
+    Status, export_plugin,
 };
 use std::ffi::c_void;
 use protonncord_plugin_kit::edit_content;
@@ -146,18 +146,6 @@ impl Plugin for SendTimestamps {
             "SendTimestamps",
             "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
         )?;
-        self.settings.set_items(&[
-            SettingsItem::Section { title: "Writing a time", subtitle: "" },
-            SettingsItem::Text {
-                title: "`18:30` or `6:30 pm`",
-                subtitle: "Becomes the next time it is 18:30 where you are",
-            },
-            SettingsItem::Section { title: "The time now", subtitle: "" },
-            SettingsItem::Text {
-                title: "The calendar button beside the message box",
-                subtitle: "Puts the time now in the message box, as a time, a date or how long ago",
-            },
-        ])?;
         let user: *mut c_void = (self as *mut Self).cast();
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.

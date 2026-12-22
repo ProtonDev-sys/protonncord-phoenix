@@ -16,8 +16,8 @@
     "description": "Draws the names of users you list in colours you pick.",
     "items": [
       {"kind": "section", "title": "Colours"},
-      {"kind": "input", "id": "colors", "title": "Users and colours", "subtitle": "User ID, username or display name, then = and a colour, e.g. 123456789012345678=#ff8800. Separate them with commas"},
-      {"kind": "switch", "id": "over_roles", "title": "Over role colours", "subtitle": "Also recolour names that have a role colour", "checked": true}
+      {"kind": "input", "id": "colors", "title": "Users and colours", "hint": "name = #ff8800, …"},
+      {"kind": "switch", "id": "over_roles", "title": "Over role colours", "checked": true}
     ]
   }
 }

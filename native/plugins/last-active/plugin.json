@@ -14,8 +14,6 @@
   "settings": {
     "title": "LastActive",
     "description": "Jump to someone's newest message in a conversation.",
-    "items": [
-      {"kind": "text", "title": "Menu items", "subtitle": "Your Last Message on a channel's menu, Author's Last Message on a message's menu"}
-    ]
+    "items": []
   }
 }

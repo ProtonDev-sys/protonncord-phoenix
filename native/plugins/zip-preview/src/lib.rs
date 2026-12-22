@@ -4,7 +4,7 @@
 
 use protoncord_phoenix_api::{
     Dialog, Host, LogLevel, MENU_ICON_DETAILS, MENU_ITEM_NEEDS_ATTACHMENT, MENU_MESSAGE, MenuClick, MenuItem, Menus,
-    Plugin, SettingsItem, Status, export_plugin,
+    Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{
     Attachment, clicked_attachments, clicked_message, id_field,
@@ -91,10 +91,6 @@ impl Plugin for ZipPreview {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("ZipPreview", "See what a ZIP archive sent in a message holds.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Show ZIP Contents",
-            subtitle: "On a message with a ZIP archive up to 64 MB: lists its files and their sizes",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem {

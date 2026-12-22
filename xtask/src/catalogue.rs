@@ -597,7 +597,7 @@ const CHECKS: &[Check] = &[Check {
     ],
     environment: &[],
     within: Duration::from_secs(90),
-    action: None,
+    action: Some(hold_a_number),
 }, Check {
     // No call is made: the check reads that the idle call end was changed
     // and changed back.
@@ -1414,12 +1414,12 @@ const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe So
 /// something.
 const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
-/// Opens BetterSessions' page once it has notified; the page says when it
-/// checks, and nothing about the devices.
+/// Opens BetterSessions' page once it has notified; the page says what it
+/// may do, and nothing about the devices.
 fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Checks", "sessions-page")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Permissions", "sessions-page")?;
     Ok(())
 }
 
@@ -4654,12 +4654,31 @@ fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, 
     // holds that, where it showed its placeholder.
     thread::sleep(Duration::from_secs(2));
     let shown = crate::e2e::shown_in_row(phoenix, window, captures, row, &format!("{name}-saved"))?;
-    if shown == "Type here" {
+    if ["Type here", "User ", "Names "].iter().any(|hint| shown.starts_with(hint)) {
         return Err(format!("the \"{row}\" field is empty after typing; see {name}-saved.bmp"));
     }
     // Back to the conversations.
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+/// Types a number past its range in CustomIdle's option, which the field
+/// then shows the end of, and a word, which leaves it.
+fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ROW: &str = "Idle after (minutes)";
+    phoenix.wait_for_log("idle after 10 minutes", 1, Duration::from_secs(90))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown.starts_with("Idle after"), "idle-page")?;
+    for (typed, wanted, name) in [("5000", "1440", "idle-most"), ("soon", "1440", "idle-word"), ("3", "10", "idle-least")] {
+        crate::e2e::type_in_row(phoenix, window, captures, ROW, typed, name)?;
+        thread::sleep(Duration::from_secs(2));
+        let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
+        if shown != wanted {
+            return Err(format!("the field shows {shown:?} after \"{typed}\" was typed, not {wanted}; see {name}.bmp"));
+        }
+    }
+    println!("CustomIdle: a number past its range becomes the end of it, and a word leaves it.");
     Ok(())
 }
 

@@ -21,9 +21,9 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Stats", ""),
-    Opt::switch("on", "Show the activity", "Others see it while Activity Privacy shares your activity", true),
-    Opt::text("title", "Title", "The activity's name", "RPCStats"),
-    Opt::switch("all_time", "All time", "Count every message sent since the plugin started, not only today's", false),
+    Opt::switch("on", "Show the activity", "While Activity Privacy shares your activity", true),
+    Opt::text("title", "Title", "", "RPCStats"),
+    Opt::switch("all_time", "Count all time, not today", "", false),
 ];
 const NAMESPACE: &str = "stats";
 

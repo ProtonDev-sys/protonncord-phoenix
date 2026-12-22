@@ -1,7 +1,7 @@
 //! PinIcon: Vencord's plugin of the same name for Phoenix. A pin goes on
 //! the author line of pinned messages.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 
 /// What a pinned message's author line shows.
@@ -23,10 +23,6 @@ impl Plugin for PinIcon {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("PinIcon", "Puts a pin on the author line of pinned messages.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Groups",
-            subtitle: "A pinned message further down a group has no author line, so it is not marked",
-        }])?;
         self.host.header()?.set(|line| decorate(&headed(line.json)?))
     }
 }

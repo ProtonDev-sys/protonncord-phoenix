@@ -15,7 +15,7 @@
     "title": "StickerBlocker",
     "description": "Block stickers you do not want to see.",
     "items": [
-      {"kind": "section", "title": "Blocked stickers", "subtitle": "Block Sticker on a message's menu draws messages without that sticker"}
+      {"kind": "section", "title": "Blocked stickers"}
     ]
   }
 }

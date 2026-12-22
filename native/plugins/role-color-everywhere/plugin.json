@@ -14,8 +14,6 @@
   "settings": {
     "title": "RoleColorEverywhere",
     "description": "Draws author names in their top role's colour wherever Phoenix draws them plain.",
-    "items": [
-      {"kind": "text", "title": "Where", "subtitle": "Author lines only. Mentions, the member list, voice, reactions and polls are not coloured yet"}
-    ]
+    "items": []
   }
 }

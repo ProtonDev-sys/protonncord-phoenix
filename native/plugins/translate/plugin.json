@@ -21,10 +21,10 @@
     "items": [
       {"kind": "section", "title": "Service"},
       {"kind": "text", "title": "Translate with", "subtitle": "Google Translate: free, no key"},
-      {"kind": "section", "title": "Messages you read", "subtitle": "Right-click a message, then Translate"},
+      {"kind": "section", "title": "Messages you read"},
       {"kind": "text", "title": "From", "subtitle": "Detect language"},
       {"kind": "text", "title": "To", "subtitle": "English"},
-      {"kind": "section", "title": "Messages you send", "subtitle": "Also on the language button beside the message box"},
+      {"kind": "section", "title": "Messages you send"},
       {"kind": "text", "title": "Translate what I send", "subtitle": "Off"}
     ]
   }

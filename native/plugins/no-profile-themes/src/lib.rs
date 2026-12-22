@@ -2,7 +2,7 @@
 //! people's profiles are shown without their Nitro theme colours; the
 //! account's own profile is never given to plugins, so it keeps them.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
 
 const DESCRIPTION: &str = "Show other people's profiles without their Nitro theme colours.";
 /// The hook's answer: no theme colours.
@@ -28,7 +28,6 @@ impl Plugin for NoProfileThemes {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("NoProfileThemes", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: "Profiles", subtitle: "Your own profile keeps its colours" }])?;
         // The host drops the hook when the plugin unloads.
         self.host.profiles()?.set(|profile| has_theme(profile.json).then(|| NO_THEME.to_owned()))?;
         self.host.log(LogLevel::INFO, "active");
@@ -68,7 +67,6 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], "Your own profile keeps its colours");
         assert_eq!(manifest["capabilities"], serde_json::json!(["profiles", "settings"]));
         assert_eq!(manifest["tags"], serde_json::json!(["Appearance"]));
     }

@@ -14,10 +14,6 @@
   "settings": {
     "title": "RepeatMessages",
     "description": "Sends a message again from its menu.",
-    "items": [
-      {"kind": "section", "title": "Message menu"},
-      {"kind": "text", "title": "Repeat", "subtitle": "Sends the message's text again"},
-      {"kind": "text", "title": "Repeat and Reply", "subtitle": "Sends it again as a reply to it"}
-    ]
+    "items": []
   }
 }

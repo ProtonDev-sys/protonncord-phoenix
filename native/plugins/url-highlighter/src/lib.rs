@@ -15,8 +15,8 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Links", ""),
-    Opt::text("patterns", "Patterns", "Separated by commas, such as *github.com/*", ""),
-    Opt::text("colour", "Highlight", "A colour such as #faa61a; its alpha, if given, sets how strong", "#faa61a"),
+    Opt::field("patterns", "Links to highlight", "*github.com/*, …", ""),
+    Opt::field("colour", "Colour", "#faa61a", "#faa61a"),
 ];
 
 /// The highlight's alpha when the colour gives none.

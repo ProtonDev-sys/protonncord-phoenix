@@ -23,7 +23,7 @@ const SHOW: &str = "show";
 /// The line drawn where the media was.
 const HIDDEN: &str = "Media hidden";
 
-const OPTIONS: &[Opt] = &[Opt::section("Hidden media", "Hide Media on a message's menu draws it without its attachments and embeds")];
+const OPTIONS: &[Opt] = &[Opt::section("Hidden media", "")];
 
 /// The IDs as saved: each as eight little-endian bytes.
 fn encode(ids: &HashSet<u64>) -> Vec<u8> {

@@ -14,9 +14,6 @@
   "settings": {
     "title": "BypassPinPrompt",
     "description": "Pins and unpins messages without asking first.",
-    "items": [
-      {"kind": "section", "title": "Message menu"},
-      {"kind": "text", "title": "Pin or Unpin", "subtitle": "Pins the message, or unpins it, at once"}
-    ]
+    "items": []
   }
 }

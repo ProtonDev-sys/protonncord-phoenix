@@ -64,7 +64,7 @@ impl QuickThemeSwitcher {
                 label: if entry.active { "In use" } else { "Use" },
             })
             .collect();
-        let _ = settings.set_composer_menu(channel, "Themes", "Switch the look of Phoenix", &items);
+        let _ = settings.set_composer_menu(channel, "Themes", "", &items);
     }
 
     fn event(&self, id: &str, channel: u64) {
@@ -87,10 +87,6 @@ impl Plugin for QuickThemeSwitcher {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("QuickThemeSwitcher", "A button beside the message box switches between your themes.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Themes",
-            subtitle: "The palette button beside the message box lists Discord's colours and your themes",
-        }])?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { settings.set_handler(Some(on_event), (self as *mut Self).cast())? };

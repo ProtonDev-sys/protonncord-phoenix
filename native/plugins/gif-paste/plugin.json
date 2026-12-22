@@ -14,8 +14,6 @@
   "settings": {
     "title": "GifPaste",
     "description": "Picking a GIF puts its link in the message box instead of sending it.",
-    "items": [
-      {"kind": "text", "title": "GIF picker", "subtitle": "Add text around the link, then send it yourself"}
-    ]
+    "items": []
   }
 }

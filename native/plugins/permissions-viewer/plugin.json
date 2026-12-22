@@ -14,9 +14,6 @@
   "settings": {
     "title": "PermissionsViewer",
     "description": "Shows what roles allow, and which roles give someone each permission.",
-    "items": [
-      {"kind": "text", "title": "Server Permissions", "subtitle": "On a server's menu: every role and what it allows"},
-      {"kind": "text", "title": "Permissions", "subtitle": "On someone's menu: what they may do in the server open now"}
-    ]
+    "items": []
   }
 }

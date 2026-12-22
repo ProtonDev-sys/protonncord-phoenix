@@ -12,8 +12,8 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "view-raw";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Window", "What View Raw shows"),
-    Opt::switch("data", "The message's data", "As JSON, below its text", true),
+    Opt::section("Window", ""),
+    Opt::switch("data", "The message's data, as JSON", "", true),
 ];
 
 /// What the window shows: the text as written, then the data, if wanted.

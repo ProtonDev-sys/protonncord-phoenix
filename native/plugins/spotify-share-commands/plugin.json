@@ -14,11 +14,6 @@
   "settings": {
     "title": "SpotifyShareCommands",
     "description": "Sends links to what you are listening to on Spotify.",
-    "items": [
-      {"kind": "section", "title": "Commands"},
-      {"kind": "text", "title": "/track", "subtitle": "Sends the Spotify link of the song you are listening to"},
-      {"kind": "text", "title": "/album", "subtitle": "Sends the Spotify link of its album"},
-      {"kind": "text", "title": "/artist", "subtitle": "Sends the Spotify link of its artist"}
-    ]
+    "items": []
   }
 }

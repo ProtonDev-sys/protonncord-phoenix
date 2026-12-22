@@ -16,8 +16,8 @@
     "description": "Removes what Discord collects from the reports it sends.",
     "items": [
       {"kind": "section", "title": "What is removed"},
-      {"kind": "switch", "id": "analytics", "title": "Analytics", "subtitle": "What you click, open and use", "checked": true},
-      {"kind": "switch", "id": "metrics", "title": "Performance metrics", "subtitle": "Timings and error counts", "checked": true}
+      {"kind": "switch", "id": "analytics", "title": "Analytics", "checked": true},
+      {"kind": "switch", "id": "metrics", "title": "Performance metrics", "checked": true}
     ]
   }
 }

@@ -3,7 +3,7 @@
 //! into a message, it links to the channel.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_CHANNEL, MENU_ICON_COPY, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_CHANNEL, MENU_ICON_COPY, MenuClick, MenuItem, Menus, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::clicked_id;
 
@@ -38,7 +38,6 @@ impl Plugin for CopyChannelMention {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyChannelMention", "Adds Copy Channel Mention to a channel's menu.")?;
-        settings.set_items(&[SettingsItem::Text { title: "Copy Channel Mention", subtitle: "On a channel's menu: <#id>, which links to it" }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_CHANNEL, id: ITEM, label: "Copy Channel Mention", flags: 0, icon: MENU_ICON_COPY }])

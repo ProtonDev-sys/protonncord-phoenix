@@ -81,10 +81,10 @@ fn kind_name(kind: u64) -> &'static str {
 fn seen_rows(seen: &[Seen]) -> Vec<Row> {
     let mut rows = vec![Row::Section {
         title: "Activities now".into(),
-        subtitle: "Give an edit the application ID, or the name".into(),
+        subtitle: String::new(),
     }];
     if seen.is_empty() {
-        rows.push(Row::Text { title: "None".into(), subtitle: "No game or other activity is shown".into() });
+        rows.push(Row::Text { title: "None".into(), subtitle: String::new() });
     }
     for activity in seen {
         let app = match &activity.app {

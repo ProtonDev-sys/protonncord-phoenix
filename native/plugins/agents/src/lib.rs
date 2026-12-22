@@ -52,11 +52,11 @@ const DESCRIPTION: &str = "Start a message with a keyword and a request, as a re
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
-    Opt::text("limit", "Longest message", "Characters, 50 to 2000", "280"),
-    Opt::text("history", "Messages read", "Recent messages it reads first, 5 to 50", "30"),
-    Opt::switch("web", "Search the web", "To look up people and claims it does not know", true),
-    Opt::switch("ping", "Ping who you reply to", "Off: the answer replies without a ping", false),
-    Opt::text("about", "About you", "Anything it should know when it writes as you", ""),
+    Opt::number("limit", "Longest message (characters)", 50.0, 2000.0, "280"),
+    Opt::number("history", "Recent messages it reads", 5.0, 50.0, "30"),
+    Opt::switch("web", "Search the web", "", true),
+    Opt::switch("ping", "Ping who you reply to", "", false),
+    Opt::field("about", "About you", "What it should know", ""),
 ];
 
 /// This plugin's ID, which names its folders.
@@ -846,7 +846,7 @@ impl State {
             rows.push(Row::Switch {
                 id: format!("a{at}.pings"),
                 title: "Ping people".into(),
-                subtitle: "Off: what it sends notifies nobody it names".into(),
+                subtitle: String::new(),
                 checked: asker.pings,
             });
         }
@@ -907,7 +907,7 @@ impl State {
         let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut lead = vec![Row::Section {
             title: "Keywords".into(),
-            subtitle: "Start a message with one and your request, or use its slash command. Each answers with its own model".into(),
+            subtitle: "Start a message with one".into(),
         }];
         let name = |asker: &Asker| if asker.keyword.is_empty() { "New keyword".to_owned() } else { asker.keyword.clone() };
         // One keyword's settings at a time, picked from a dropdown.
@@ -916,7 +916,7 @@ impl State {
             lead.push(Row::Choice {
                 id: "pick".into(),
                 title: "Keyword".into(),
-                subtitle: "Its settings are below".into(),
+                subtitle: String::new(),
                 options: askers.iter().map(name).collect(),
                 chosen: picked,
             });
@@ -980,7 +980,7 @@ impl State {
                 lead.push(Row::Choice {
                     id: format!("a{at}.effort"),
                     title: "Thinking".into(),
-                    subtitle: "Deeper answers take longer".into(),
+                    subtitle: String::new(),
                     options: levels.iter().map(|level| backends::level_name(level).to_owned()).collect(),
                     chosen: levels.iter().position(|level| *level == effort).unwrap_or(0),
                 });
@@ -993,7 +993,7 @@ impl State {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
-                    subtitle: "It may run commands and use the MCP servers you switch on, for up to half an hour, its auto mode approving each step. People in the chat can try to steer it".into(),
+                    subtitle: "Runs commands and the MCP servers you switch on, unattended, for up to half an hour. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
                 self.discord_rows(at, asker, &mut lead);
@@ -1002,8 +1002,8 @@ impl State {
                 self.server_rows(at, asker, &mut lead);
                 lead.push(Row::Switch {
                     id: format!("a{at}.t3"),
-                    title: "T3 Code".into(),
-                    subtitle: "Tell it how to start and message T3 Code's threads, when you ask for something to be done there".into(),
+                    title: "Let it use T3 Code".into(),
+                    subtitle: String::new(),
                     checked: asker.t3.unwrap_or(self.old_t3),
                 });
             }
@@ -1020,7 +1020,7 @@ impl State {
             lead.push(Row::Button {
                 id: "add".into(),
                 title: "Add a keyword".into(),
-                subtitle: "Another keyword, with its own model".into(),
+                subtitle: String::new(),
                 label: "Add".into(),
             });
         }
@@ -1032,7 +1032,7 @@ impl State {
         if !automations.is_empty() {
             extra.push(Row::Section {
                 title: "Automations".into(),
-                subtitle: "Set up by an agent when you ask for something to happen from now on. Ask it to change or stop one".into(),
+                subtitle: "Ask an agent to make, change or stop one".into(),
             });
         }
         for automation in &automations {
@@ -1053,14 +1053,15 @@ impl State {
         extra.extend([
             Row::Section {
                 title: "Try it".into(),
-                subtitle: "Asks about the conversation you have open. What it would post shows here instead".into(),
+                subtitle: "The answer shows here, not in the conversation".into(),
             },
-            Row::Input {
+            Row::Field {
                 id: "try".into(),
                 title: "Question".into(),
-                subtitle: "As you would type it, such as @grok is this true".into(),
+                subtitle: String::new(),
                 value: trial.typed.clone(),
-                secret: false,
+                hint: "@grok is this true".into(),
+                search: false,
             },
             Row::Button {
                 id: "ask".into(),

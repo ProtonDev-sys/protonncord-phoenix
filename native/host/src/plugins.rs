@@ -5403,7 +5403,9 @@ mod tests {
             validate_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(!manifest.tags.is_empty(), "{} has no tags", path.display());
             let page = manifest.settings.unwrap_or_else(|| panic!("{} declares no settings", path.display()));
-            assert!(!page.items.is_empty(), "{}", path.display());
+            // One with nothing to set lists no rows, and its page opens on
+            // its permissions or on what it is.
+            assert!(!page.title.is_empty() && !page.description.is_empty(), "{}", path.display());
             seen += 1;
         }
         assert!(seen >= 5, "found {seen} bundled plugins");

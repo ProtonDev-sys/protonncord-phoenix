@@ -16,8 +16,8 @@
     "description": "Highlights links that match your patterns.",
     "items": [
       {"kind": "section", "title": "Links"},
-      {"kind": "input", "id": "patterns", "title": "Patterns", "subtitle": "Separated by commas, such as *github.com/*"},
-      {"kind": "input", "id": "colour", "title": "Highlight", "subtitle": "A colour such as #faa61a; its alpha, if given, sets how strong", "value": "#faa61a"}
+      {"kind": "input", "id": "patterns", "title": "Links to highlight", "hint": "*github.com/*, …"},
+      {"kind": "input", "id": "colour", "title": "Colour", "hint": "#faa61a", "value": "#faa61a"}
     ]
   }
 }

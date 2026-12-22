@@ -15,8 +15,8 @@ use std::{ffi::c_void, sync::Arc};
 const OPTIONS: &[Opt] = &[
     Opt::section("Notify for", ""),
     Opt::switch("mentions", "Mentions of you", "", true),
-    Opt::switch("dms", "Direct messages", "And group DMs", true),
-    Opt::switch("friends", "Friends in servers", "Anything they send", false),
+    Opt::switch("dms", "Direct messages", "", true),
+    Opt::switch("friends", "Friends in servers", "", false),
     Opt::section("Leave out", ""),
     Opt::switch("blocked", "Blocked users", "", true),
 ];

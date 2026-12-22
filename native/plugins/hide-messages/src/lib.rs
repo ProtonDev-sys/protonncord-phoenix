@@ -21,8 +21,8 @@ const KEY: &[u8] = b"messages";
 const ITEM: &str = "hide";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Hidden messages", "Hide Message on a message's menu takes it out of chat"),
-    Opt::switch("keep", "Keep hidden", "Still hidden after Phoenix restarts", false),
+    Opt::section("Hidden messages", ""),
+    Opt::switch("keep", "Keep hidden after a restart", "", false),
 ];
 
 /// The IDs as saved: each as eight little-endian bytes.

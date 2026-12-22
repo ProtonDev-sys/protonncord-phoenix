@@ -23,8 +23,8 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Ingtoninator", ""),
-    Opt::switch("on", "Add -ington", "To a random word of each message you send", true),
-    Opt::switch("button", "Composer button", "A button beside the message box turns it on and off", true),
+    Opt::switch("on", "Add -ington", "", true),
+    Opt::switch("button", "Button beside the message box", "", true),
 ];
 
 /// The byte ranges of the words in `text` that may be changed.

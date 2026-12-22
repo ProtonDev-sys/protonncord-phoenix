@@ -3485,7 +3485,7 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     }
     let root = root.with(ui.child(heading, folder));
     if plugins.is_empty() {
-        return root.with(ui.words("None installed", "Plugins dropped in their folder show up here."));
+        return root.with(ui.words("None installed", ""));
     }
 
     let (shown, tag) = {
@@ -3896,7 +3896,7 @@ fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, tone::waiting());
     // What saying yes allows is said, not left to be found out.
-    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "Only the access you leave on will be granted.");
+    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "");
     ui.fill(&text);
     let row = ui.child(ui.row(8.0), text);
     let later = ui.button("protonncord-plugin-not-now", "Not now", Action::Show(Page::Plugins));
@@ -4024,7 +4024,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
                 ui.child(ui.child(ui.row(16.0), words), ui.tag(keys, hsla(0.0, 0.0, 0.5, 0.16)))
             })
             .collect();
-        root = root.with(plugin_section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
+        root = root.with(plugin_section(ui, Some(("Shortcuts", "")), rows));
     }
     root
 }
@@ -4061,12 +4061,12 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
     let version = format!("ProtonnCord {}", env!("CARGO_PKG_VERSION"));
     let status = update::status();
     let detail = match status {
-        Status::Portable => "Updates are available in installed copies.",
-        Status::Idle => "Automatic updates are on.",
+        Status::Portable => "This copy does not update itself",
+        Status::Idle => "",
         Status::Checking => "Checking for updates…",
         Status::Current => "You’re up to date.",
-        Status::InstallFailed => "The last update could not install. Retry when you’re ready.",
-        Status::Failed => "Couldn’t check for updates. We’ll retry automatically.",
+        Status::InstallFailed => "The last update did not install",
+        Status::Failed => "Couldn’t check for updates",
     };
     let update = if let Some(ready) = update::ready() {
         ui.words(&version, &format!("Version {ready} is ready to install."))
@@ -4079,7 +4079,7 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
     };
     let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
-    let mut rows = vec![update, ui.header("Health check", "Storage, encryption and plugin isolation", run)];
+    let mut rows = vec![update, ui.header("Health check", "", run)];
     for check in checks.iter().flatten() {
         rows.push(match &check.result {
             Ok(_) => outcome_row(ui, check.name, "", "Passed", false),

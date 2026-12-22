@@ -18,8 +18,8 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Sounds", ""),
-    Opt::text("volume", "Volume", "From 0 to 100", "100"),
-    Opt::switch("osu", "osu! sounds", "In place of Opera GX's", false),
+    Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
+    Opt::switch("osu", "osu!, not Opera GX", "", false),
 ];
 
 /// Each pack's clips under Equibored's sounds, by the keys they play for.

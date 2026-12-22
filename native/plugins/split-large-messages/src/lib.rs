@@ -22,9 +22,9 @@ const LONGEST_WAIT: f64 = 10.0;
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Splitting", ""),
-    Opt::switch("lines", "At line ends first", "Off, at spaces first; either way a part may end mid-word only when it has to", true),
-    Opt::switch("nitro", "Nitro's limit", "Parts of up to 4000 characters, which Discord allows with Nitro", false),
-    Opt::text("wait", "Seconds between parts", "From 0.5 to 10", "1"),
+    Opt::switch("lines", "At line ends first", "", true),
+    Opt::switch("nitro", "I have Nitro", "", false),
+    Opt::number("wait", "Seconds between parts", 0.5, 10.0, "1"),
 ];
 
 /// Where `text`'s first part ends, as a byte index: within `limit` UTF-16

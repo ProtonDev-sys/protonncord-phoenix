@@ -14,9 +14,6 @@
   "settings": {
     "title": "CopyAttachmentLinks",
     "description": "Copy the links of a message's attachments.",
-    "items": [
-      {"kind": "text", "title": "Copy Attachment Links", "subtitle": "On a message with attachments: their links, one per line"},
-      {"kind": "text", "title": "Copy as Markdown Links", "subtitle": "Each as [name](link), one per line"}
-    ]
+    "items": []
   }
 }

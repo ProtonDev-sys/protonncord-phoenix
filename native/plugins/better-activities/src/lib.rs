@@ -28,10 +28,10 @@ const TITLE: &str = "BetterActivities";
 const DESCRIPTION: &str = "Shows everything people are doing in the member list.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("icons", "Icons", "🎮 🎧 📺 🏆 📡 after the name, one for each kind of activity", true),
-    Opt::switch("all", "All activities", "The line under the name lists every activity", true),
-    Opt::switch("special_first", "Special first", "Spotify and Twitch before other activities", true),
-    Opt::switch("no_games", "No games", "Leave out what people are playing", false),
+    Opt::switch("icons", "Icons", "🎮 🎧 📺 🏆 📡", true),
+    Opt::switch("all", "List every activity", "", true),
+    Opt::switch("special_first", "Spotify and Twitch first", "", true),
+    Opt::switch("no_games", "Leave out games", "", false),
 ];
 
 /// Discord's activity types.
@@ -258,7 +258,8 @@ mod tests {
         let items = manifest["settings"]["items"].as_array().unwrap();
         for (item, option) in items.iter().zip(OPTIONS) {
             let Opt::Switch { id, title, subtitle, default } = *option else { panic!() };
-            assert_eq!((&item["id"], &item["title"], &item["subtitle"], &item["checked"]), (&id.into(), &title.into(), &subtitle.into(), &default.into()));
+            assert_eq!((&item["id"], &item["title"], &item["checked"]), (&id.into(), &title.into(), &default.into()));
+            assert_eq!(item["subtitle"].as_str().unwrap_or(""), subtitle);
         }
         assert_eq!(items.len(), OPTIONS.len());
         assert_eq!(manifest["capabilities"], json!(["member_list", "settings", "storage"]));

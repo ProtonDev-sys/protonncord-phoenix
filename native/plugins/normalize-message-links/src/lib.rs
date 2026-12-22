@@ -18,8 +18,8 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Links", ""),
-    Opt::switch("shown", "In messages shown", "Canary and PTB links in chat are drawn as discord.com links", true),
-    Opt::switch("sent", "In messages you send", "And in messages you edit", true),
+    Opt::switch("shown", "In messages shown", "", true),
+    Opt::switch("sent", "In messages you send", "", true),
 ];
 
 /// A link's start into Canary or PTB: the scheme, then the host.

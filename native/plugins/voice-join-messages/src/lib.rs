@@ -30,8 +30,8 @@ const OPTIONS: &[Opt] = &[
     Opt::switch("same", "When you are there too", "", false),
     Opt::switch("leaves", "When they leave", "", true),
     Opt::section("Friends", ""),
-    Opt::text("allowed", "Only these", "User IDs, separated by commas; empty for all friends", ""),
-    Opt::text("ignored", "Never these", "User IDs, separated by commas", ""),
+    Opt::field("allowed", "Only these", "User IDs, or all friends", ""),
+    Opt::field("ignored", "Never these", "User IDs", ""),
 ];
 
 /// The most joins listed on the settings page.

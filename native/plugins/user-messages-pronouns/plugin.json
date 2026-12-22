@@ -14,8 +14,6 @@
   "settings": {
     "title": "UserMessagesPronouns",
     "description": "Shows people's pronouns on their messages.",
-    "items": [
-      {"kind": "text", "title": "Pronouns", "subtitle": "From the person's profile, once Phoenix has loaded it: it does when you open the profile"}
-    ]
+    "items": []
   }
 }

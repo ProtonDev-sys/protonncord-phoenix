@@ -14,9 +14,9 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Blocking", ""),
-    Opt::text("words", "Blocked words", "Separated by commas", ""),
-    Opt::switch("regex", "Patterns", "Each entry is a regular expression", false),
-    Opt::switch("case", "Match case", "Upper and lower case count as different", false),
+    Opt::field("words", "Blocked words", "spoiler, the ending", ""),
+    Opt::switch("regex", "Regular expressions", "", false),
+    Opt::switch("case", "Match case", "", false),
 ];
 
 /// The entries of a comma-separated list. Commas inside `[...]` and

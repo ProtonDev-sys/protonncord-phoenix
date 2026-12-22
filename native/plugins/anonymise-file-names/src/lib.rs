@@ -18,9 +18,9 @@ const TITLE: &str = "AnonymiseFileNames";
 const DESCRIPTION: &str = "Gives the files you send random names.";
 const OPTIONS: &[Opt] = &[
     Opt::section("Names", ""),
-    Opt::text("length", "Length", "How many random letters and digits a name has", "7"),
-    Opt::text("fixed", "Same name", "Every file gets this name instead, such as image", ""),
-    Opt::switch("time", "Name by the time", "The time it is sent, in milliseconds, instead of random letters", false),
+    Opt::number("length", "Random letters", 1.0, 64.0, "7"),
+    Opt::field("fixed", "One name for every file", "image", ""),
+    Opt::switch("time", "The time instead of letters", "", false),
 ];
 const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 /// The most random letters a name gets.

@@ -21,14 +21,14 @@ const APPS: &[(&str, &str)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Apps", "Their links open in the app"),
-    Opt::switch("spotify", "Spotify", "open.spotify.com", true),
-    Opt::switch("steam", "Steam", "Steam store and community", true),
-    Opt::switch("epic", "Epic Games Launcher", "store.epicgames.com", true),
-    Opt::switch("tidal", "TIDAL", "tidal.com", true),
-    Opt::switch("apple-music", "iTunes", "music.apple.com", true),
-    Opt::switch("vrchat", "VRCX", "vrchat.com", true),
-    Opt::switch("telegram", "Telegram", "t.me", true),
+    Opt::section("Apps", ""),
+    Opt::switch("spotify", "Spotify", "", true),
+    Opt::switch("steam", "Steam", "", true),
+    Opt::switch("epic", "Epic Games Launcher", "", true),
+    Opt::switch("tidal", "TIDAL", "", true),
+    Opt::switch("apple-music", "iTunes", "", true),
+    Opt::switch("vrchat", "VRCX", "", true),
+    Opt::switch("telegram", "Telegram", "", true),
 ];
 
 /// The value for the host: the chosen apps, or `None` for none.

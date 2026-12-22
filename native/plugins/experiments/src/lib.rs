@@ -3,7 +3,7 @@
 //! and Developer Options. The account is not made staff; the pages show
 //! what they hold for anyone.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_EXPERIMENTS, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, TWEAK_EXPERIMENTS, export_plugin};
 
 const DESCRIPTION: &str = "Shows Discord's Experiments, Build Overrides and Developer Options pages in User Settings.";
 
@@ -19,10 +19,6 @@ impl Plugin for Experiments {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("Experiments", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Where",
-            subtitle: "User Settings, under Staff Only. Experiment overrides you set there change this client only",
-        }])?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_EXPERIMENTS)
     }

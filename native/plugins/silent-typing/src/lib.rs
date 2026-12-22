@@ -49,13 +49,13 @@ impl SilentTyping {
             SettingsItem::Switch {
                 id: "hide",
                 title: "Hide that you are typing",
-                subtitle: "Nobody sees you typing",
+                subtitle: "",
                 checked: state.hide,
             },
             SettingsItem::Switch {
                 id: "button",
-                title: "Composer button",
-                subtitle: "A button beside the message box turns hiding on and off",
+                title: "Button beside the message box",
+                subtitle: "",
                 checked: state.button,
             },
         ])

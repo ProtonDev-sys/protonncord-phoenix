@@ -18,9 +18,6 @@
   "settings": {
     "title": "CopyUserMediaUrls",
     "description": "Adds Copy Avatar URL and Copy Banner URL to a user's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy Avatar URL", "subtitle": "On a user's menu: their avatar at full size"},
-      {"kind": "text", "title": "Copy Banner URL", "subtitle": "Their profile banner, once their profile was opened"}
-    ]
+    "items": []
   }
 }
