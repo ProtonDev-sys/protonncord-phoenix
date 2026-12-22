@@ -354,19 +354,21 @@ fn part_length(size: usize) -> Option<usize> {
 
 /// Downloads attachment `attachment_id` of `channel` from Discord's CDN,
 /// which must be exactly `size` bytes. A large one is fetched in parts at
-/// once. Never sends account credentials.
+/// once. Ends soon after `going` says that nobody waits for it. Never sends
+/// account credentials.
 pub(crate) fn download_cdn_exact(
     url: &str,
     channel: u64,
     attachment_id: u64,
     size: usize,
+    going: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, String> {
     let (host, path_and_query) = parse_cdn_url(url, channel, attachment_id)?;
     if size == 0 || size > MAX_DOWNLOAD {
         return Err("attachment download limit is out of bounds".into());
     }
     if let Some(each) = part_length(size) {
-        match download_parts(host, path_and_query, size, each) {
+        match download_parts(host, path_and_query, size, each, going) {
             Ok(bytes) => return Ok(bytes),
             // A CDN that answers a part with the whole file does not do
             // parts: fetch it whole.
@@ -374,7 +376,11 @@ pub(crate) fn download_cdn_exact(
             Err(PartError::Failed(error)) => return Err(error),
         }
     }
-    let (status, body) = request_host(host, "GET", path_and_query, None, "", AGENT, size, 30_000)?;
+    let (status, body) = exchange(
+        host, "GET", path_and_query, &[], 0, "", AGENT, size, 30_000, None, Instant::now(), &mut None, false, None,
+        going,
+    )
+    .map_err(|failed| failed.text)?;
     if status != 200 {
         return Err(format!("Discord CDN refused the attachment download (HTTP {status})"));
     }
@@ -384,14 +390,40 @@ pub(crate) fn download_cdn_exact(
     Ok(body)
 }
 
+/// Why a download ended whose `going` said that nobody waits for it.
+const UNWANTED: &str = "the plugin was unloaded";
+
 enum PartError {
     /// The server sent the whole file for a part.
     Whole,
     Failed(String),
 }
 
+/// Fills `part` with what `read` gives, which must be exactly that long.
+fn fill_part(mut part: &mut [u8], mut read: impl FnMut(&mut [u8]) -> Result<usize, Failed>) -> Result<(), Failed> {
+    const WRONG: &str = "a part of the attachment is not the size asked for";
+    while !part.is_empty() {
+        let most = part.len().min(64 << 10);
+        let got = read(&mut part[..most])?;
+        if got == 0 || got > most {
+            return Err(WRONG.into());
+        }
+        part = &mut part[got..];
+    }
+    if read(&mut [0])? != 0 {
+        return Err(WRONG.into());
+    }
+    Ok(())
+}
+
 /// Fetches `size` bytes in parts of `each` bytes at once.
-fn download_parts(host: &str, path: &str, size: usize, each: usize) -> Result<Vec<u8>, PartError> {
+fn download_parts(
+    host: &str,
+    path: &str,
+    size: usize,
+    each: usize,
+    going: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, PartError> {
     let mut buffer = vec![0u8; size];
     let results: Vec<Result<(), PartError>> = std::thread::scope(|scope| {
         let workers: Vec<_> = buffer
@@ -402,16 +434,16 @@ fn download_parts(host: &str, path: &str, size: usize, each: usize) -> Result<Ve
                 scope.spawn(move || {
                     let end = start + slice.len() - 1;
                     let range = format!("Range: bytes={start}-{end}\r\n");
-                    let (status, body) = send(host, "GET", path, None, &range, PARTS_AGENT, slice.len(), 30_000, None)
-                        .map_err(|failed| {
-                            if failed.code == TOO_LARGE { PartError::Whole } else { PartError::Failed(failed.text) }
-                        })?;
+                    // Read into its place in the file, so a file of
+                    // hundreds of megabytes is not held twice.
+                    let (length, started) = (slice.len(), Instant::now());
+                    let (status, _) = exchange(
+                        host, "GET", path, &[], 0, &range, PARTS_AGENT, length, 30_000, None, started, &mut None,
+                        false, Some(slice), going,
+                    )
+                    .map_err(|failed| PartError::Failed(failed.text))?;
                     match status {
-                        206 if body.len() == slice.len() => {
-                            slice.copy_from_slice(&body);
-                            Ok(())
-                        }
-                        206 => Err(PartError::Failed("a part of the attachment is not the size asked for".into())),
+                        206 => Ok(()),
                         200 => Err(PartError::Whole),
                         status => Err(PartError::Failed(format!(
                             "Discord CDN refused the attachment download (HTTP {status})"
@@ -690,7 +722,7 @@ fn send_as(
     let mut revocable = None;
     let result = exchange(
         host_name, method, path, body, body_len, header_text, agent, max_response, receive_timeout_ms, plugin,
-        started, &mut revocable, public,
+        started, &mut revocable, public, None, &|| true,
     );
     // Whatever a closed handle made WinHTTP say, this is why.
     if result.is_err()
@@ -717,6 +749,8 @@ fn exchange(
     started: Instant,
     revocable: &mut Option<Revocable>,
     public: bool,
+    part: Option<&mut [u8]>,
+    going: &(dyn Fn() -> bool + Sync),
 ) -> Result<(u32, Vec<u8>), Failed> {
     // SAFETY: every pointer passed is a live, NUL-terminated wide string or
     // null where WinHTTP allows it; temporary handles are closed by `Handle`.
@@ -832,6 +866,27 @@ fn exchange(
         {
             return Err(last_error("no status"));
         }
+        if let Some(part) = part {
+            // Any other answer than the part asked for, such as the whole
+            // file, is not read.
+            if status == 206 {
+                let allowed = Duration::from_secs(180 + (max_response / (128 << 10)) as u64);
+                fill_part(part, |into| {
+                    if started.elapsed() >= allowed {
+                        return Err("attachment transfer took too long".into());
+                    }
+                    if !going() {
+                        return Err(UNWANTED.into());
+                    }
+                    let mut read = 0u32;
+                    if WinHttpReadData(request, into.as_mut_ptr().cast(), into.len() as u32, &mut read) == 0 {
+                        return Err(last_error("cannot read the response"));
+                    }
+                    Ok(read as usize)
+                })?;
+            }
+            return Ok((status, Vec::new()));
+        }
         if plugin.is_some() && (300..400).contains(&status) {
             // Where it points, for `plugin_request` to follow.
             let mut wide_location = vec![0u16; 4096];
@@ -872,6 +927,9 @@ fn exchange(
             if plugin.is_some() && started.elapsed() >= Duration::from_millis(receive_timeout_ms as u64) {
                 return Err(Failed { code: ERROR_WINHTTP_TIMEOUT, text: "the answer took too long".to_owned() });
             }
+            if !going() {
+                return Err(UNWANTED.into());
+            }
             let mut available = 0u32;
             if WinHttpQueryDataAvailable(request, &mut available) == 0 {
                 return Err(last_error("cannot query the response length"));
@@ -908,6 +966,25 @@ fn exchange(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_part_is_read_into_its_place_and_must_be_exactly_as_long() {
+        let mut file = vec![0xcc; 131_077];
+        let sent = vec![42; file.len() - 2];
+        let mut left = sent.as_slice();
+        // Short reads are normal; the bytes around the part stay.
+        let filled = fill_part(&mut file[1..131_076], |into| {
+            let most = into.len().min(1537);
+            Ok(std::io::Read::read(&mut left, &mut into[..most]).unwrap())
+        });
+        assert!(filled.is_ok());
+        assert_eq!((file[0], file[131_076]), (0xcc, 0xcc));
+        assert_eq!(&file[1..131_076], sent.as_slice());
+        for mut wrong in [b"abc".as_slice(), b"abcde".as_slice()] {
+            assert!(fill_part(&mut [0; 4], |into| Ok(std::io::Read::read(&mut wrong, into).unwrap())).is_err());
+        }
+        assert!(fill_part(&mut [0; 4], |_| Err("connection lost".into())).is_err());
+    }
+
     #[test]
     fn a_large_download_is_split_into_at_most_eight_parts_of_at_least_four_mib() {
         use super::{MAX_DOWNLOAD, MOST_PARTS, PART, part_length};

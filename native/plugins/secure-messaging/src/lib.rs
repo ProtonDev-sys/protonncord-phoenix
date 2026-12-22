@@ -6,7 +6,9 @@ mod chat;
 mod files;
 mod forward;
 mod keycard;
+mod menu;
 mod onekey;
+mod page;
 mod previews;
 mod reader;
 mod state;
@@ -14,10 +16,12 @@ mod vault;
 mod webauthn;
 
 use protoncord_phoenix_api::{
-    COMPOSER_ACTIVE, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, COMPOSER_WARNING,
+    COMPOSER_ACTIVE, COMPOSER_CLOSED_EVENT_ID, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_EVENT_ID,
+    COMPOSER_HIDDEN, COMPOSER_NEUTRAL, COMPOSER_NOTIFY_CLOSE, COMPOSER_WARNING,
     Desktop, Devices, FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, SealedFiles, Settings, SettingsItem,
     Status, TaskHandle, TimerAction, export_plugin,
 };
+use page::{OPENING, SIGNING_IN};
 use protonncord_pcem as pcem;
 use serde::Deserialize;
 use state::{ChannelStatus, Incoming, Kind, Review, Snapshot, State};
@@ -27,16 +31,23 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
 use vault::{LegacyVaultStatus, Vault};
 
-const POLL: Duration = Duration::from_secs(6);
-const MEMBERS_PER_PAGE: usize = 4;
-/// What a send or Resume says when it finds a group's members changed.
-const MEMBERS_CHANGED: &str = "The group membership changed. Review the participants before sending";
+/// How often an open lock menu asks Discord for the conversation's members
+/// and latest messages. Without one, every other turn sees that the account
+/// is still the one signed in, and nothing is asked of Discord.
+const POLL: Duration = Duration::from_secs(3);
+/// How many outgoing counters the vault file counts as used ahead of the
+/// sends that use them, so a send need not write it: this many, or for an
+/// identity shared with the old client, whose counters are the time in
+/// microseconds, a minute's worth.
+const COUNTERS_AHEAD: u64 = 64;
+const COUNTERS_AHEAD_BY_CLOCK: u64 = 60 * 1_000_000;
+const NO_MEMBERS: &str = "Discord did not say who is in this conversation. Try again";
 const ATTACHMENT_CACHE_TTL: Duration = Duration::from_secs(600);
 const ATTACHMENT_CACHE_MAX_ENTRIES: usize = 2048;
 const CHANNEL_LATEST_TTL: Duration = Duration::from_secs(10);
@@ -50,6 +61,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 /// projection workers. Coalesces concurrent fetches for the same channel.
 #[derive(Default)]
 struct AttachmentMetaCache {
+    epoch: u64,
     entries: HashMap<(u64, u64), (Vec<reader::RemoteFile>, Instant)>,
     order: VecDeque<(u64, u64)>,
     latest_fetched: HashMap<u64, Instant>,
@@ -105,6 +117,8 @@ impl AttachmentMetaCache {
     }
 
     fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.in_flight.clear();
         self.entries.clear();
         self.order.clear();
         self.latest_fetched.clear();
@@ -242,13 +256,39 @@ impl Keys {
     }
 }
 
+/// A send must still have the selection it started with after slow work
+/// such as fetching a group roster or preparing an encrypted attachment.
+struct Destination {
+    user: u64,
+    channel: u64,
+    chat: state::Conversation,
+}
+
+impl Destination {
+    fn check(&self, account: &Account) -> Result<()> {
+        if account.user != self.user {
+            return Err("The signed-in account changed");
+        }
+        let id = self.channel.to_string();
+        if account.write_failed || account.state.channel_status(&id) != ChannelStatus::On {
+            return Err(account.blocked_reason(&id));
+        }
+        if account.state.conversations.get(&id) != Some(&self.chat) {
+            return Err("The conversation changed while this was prepared. Send it again");
+        }
+        Ok(())
+    }
+}
+
 struct Account {
     user: u64,
     vault: Vault,
     state: State,
     keys: Arc<Keys>,
     write_failed: bool,
-    revision: u64,
+    /// The highest outgoing counter the vault file counts as used. Sends up
+    /// to it write nothing.
+    reserved: u64,
     history: Option<(u64, Vec<DiscordMessage>)>,
     pending_history: HistoryRequests,
     legacy_status: LegacyVaultStatus,
@@ -257,40 +297,20 @@ struct Account {
 #[derive(Default)]
 struct HistoryRequests {
     pending: BTreeMap<u64, Arc<()>>,
-    last_polled: String,
+    // Hash the complete fetched page, not just accepted messages. Normal
+    // chat and announcements are deliberately absent from accepted rows.
+    verified: Option<(u64, [u8; 32], Vec<String>, Instant)>,
 }
 
 impl HistoryRequests {
-    /// Resume after the previous batch, even if its last chat has since
-    /// disappeared or been verified. Visit each key at most once per poll.
-    fn poll_channels<T>(
-        &mut self,
-        chats: &BTreeMap<String, T>,
-        focus: Option<u64>,
-        needs_review: impl Fn(&str) -> bool,
-    ) -> BTreeSet<String> {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let focus = focus.map(|id| id.to_string());
-        let cursor = self.last_polled.as_str();
-        let ordered = chats
-            .range::<str, _>((Excluded(cursor), Unbounded))
-            .chain(chats.range::<str, _>((Unbounded, Included(cursor))));
-        let mut batch = BTreeSet::new();
-        for (id, _) in ordered {
-            if Some(id) != focus.as_ref() && needs_review(id) {
-                self.last_polled.clone_from(id);
-                batch.insert(id.clone());
-                if batch.len() == 3 {
-                    break;
-                }
-            }
-        }
-        batch.extend(focus);
-        batch
+    fn unchanged(&self, channel: u64, digest: &[u8; 32], members: &[String]) -> bool {
+        self.verified.as_ref().is_some_and(|(id, saved, roster, at)| {
+            *id == channel && digest == saved && roster == members && at.elapsed() < Duration::from_secs(60)
+        })
     }
 
-    fn start(&mut self, channel: u64, background: bool) -> Option<Arc<()>> {
-        if background && self.pending.contains_key(&channel) {
+    fn start(&mut self, channel: u64) -> Option<Arc<()>> {
+        if self.pending.contains_key(&channel) {
             return None;
         }
         let ticket = Arc::new(());
@@ -309,6 +329,21 @@ impl HistoryRequests {
 }
 
 impl Account {
+    /// `user`'s account as its vault holds it.
+    fn new(user: u64, vault: Vault, state: State, keys: Arc<Keys>, legacy_status: LegacyVaultStatus) -> Self {
+        Self {
+            user,
+            vault,
+            reserved: state.send_counter,
+            state,
+            keys,
+            write_failed: false,
+            history: None,
+            pending_history: HistoryRequests::default(),
+            legacy_status,
+        }
+    }
+
     fn seal_composer_text(
         &mut self,
         channel: &str,
@@ -319,7 +354,7 @@ impl Account {
         self.seal_text(channel, text)
     }
 
-    /// Before a group send, the live membership must still be the pinned one.
+    /// A group send goes to the recipients who are in the group now.
     fn check_membership(
         &mut self,
         channel: &str,
@@ -334,26 +369,71 @@ impl Account {
                 return Ok(());
             }
             let mut next = self.state.clone();
-            next.review_membership(channel, snapshot);
-            self.save(next)?;
-            return Err(MEMBERS_CHANGED);
+            next.follow_members(channel, snapshot);
+            self.save_restrictions(next)?;
+            if self.state.channel_status(channel) != ChannelStatus::On {
+                return Err(self.blocked_reason(channel));
+            }
         }
         Ok(())
     }
 
-    fn save(&mut self, mut next: State) -> Result<()> {
-        let result = self.vault.save(&next);
-        // Failed writes still publish the state so sends stay blocked. Never
-        // enable plaintext notifications on a failed write, but honor Off.
-        if result.is_err() {
-            next.notification_previews &= self.state.notification_previews;
+    /// Writes `next` to the vault file, which never goes back on a counter
+    /// it counts as used.
+    fn persist(&mut self, next: &State) -> Result<()> {
+        let result = if next.send_counter < self.reserved {
+            let mut stored = next.clone();
+            stored.send_counter = self.reserved;
+            self.vault.save(&stored)
+        } else {
+            self.vault.save(next)
+        };
+        if result.is_ok() {
+            self.reserved = self.reserved.max(next.send_counter);
         }
-        self.revision = self.revision.wrapping_add(1);
         self.history = None;
+        self.pending_history.verified = None;
         self.write_failed = result.is_err();
+        result
+    }
+
+    fn publish_state(&mut self, next: State) {
         self.state = next;
         self.keys.set(self.user, Arc::new(self.state.clone()));
+    }
+
+    /// Saves a change that grants something. One that could not be written
+    /// (an approval, an import, a Resume, a setting) does not take effect in
+    /// memory, and is not committed later by an unrelated write.
+    fn save(&mut self, next: State) -> Result<()> {
+        self.persist(&next)?;
+        self.publish_state(next);
+        Ok(())
+    }
+
+    /// Saves a change that only restricts: a pause, a key change, a replay
+    /// record, members who left. It takes effect at once even while it
+    /// cannot be written.
+    fn save_restrictions(&mut self, next: State) -> Result<()> {
+        let result = self.persist(&next);
+        self.publish_state(next);
         result
+    }
+
+    /// Counts `counter` as used, before the envelope sealed with it leaves.
+    /// The file already does for most sends. A restart goes on after the
+    /// ones it does, so none is ever used twice.
+    fn spend(&mut self, counter: u64) -> Result<()> {
+        if counter > self.reserved {
+            let ahead = if self.state.shared_identity { COUNTERS_AHEAD_BY_CLOCK } else { COUNTERS_AHEAD };
+            let mut stored = self.state.clone();
+            stored.send_counter = counter.saturating_add(ahead).min(pcem::MAX_COUNTER);
+            self.persist(&stored)?;
+        }
+        let mut next = self.state.clone();
+        next.send_counter = counter;
+        self.publish_state(next);
+        Ok(())
     }
 
     fn seal_text(&mut self, id: &str, text: &str) -> Result<String> {
@@ -365,9 +445,14 @@ impl Account {
         self.seal_body(id, &pcem::attachment::escape_text(text), &mentioned)
     }
 
+    /// Whether the vault says that conversation `id` is encrypted.
+    fn protects(&self, id: &str) -> bool {
+        self.state.conversations.get(id).is_some_and(state::Conversation::protected)
+    }
+
     fn blocked_reason(&self, id: &str) -> &'static str {
         if self.write_failed {
-            "Sending blocked. Secure Messaging could not save your settings"
+            "Your last change could not be saved. Is the disk full?"
         } else {
             self.state.blocked_reason(id)
         }
@@ -388,7 +473,7 @@ impl Account {
         let recipients = self
             .state
             .selected(id)
-            .ok_or("Secure Messaging recipients need verification")?;
+            .ok_or("Verify a member's key")?;
         // A reader keeps the newest counter of a message and refuses to go
         // back, so an edit needs a higher one. Check the exact counter we
         // will seal before spending it: the editor's earlier preview may be
@@ -403,9 +488,7 @@ impl Account {
             } else {
                 "Secure Messaging could not encrypt this message"
             })?;
-        let mut next = self.state.clone();
-        next.send_counter = counter;
-        self.save(next)?;
+        self.spend(counter)?;
         Ok(envelope)
     }
 
@@ -426,7 +509,9 @@ impl Account {
         }
         let mut input = original.incoming(channel).ok_or(UNREADABLE)?;
         let envelope = pcem::Envelope::parse(&original.content, channel, &local).map_err(|_| UNREADABLE)?;
-        if !self.state.check_row(&mut input, &envelope) {
+        if self.state.live_conflict(original.id.parse().map_err(|_| UNREADABLE)?, &envelope, &original.content)
+            || !self.state.check_row(&mut input, &envelope)
+        {
             return Err(UNREADABLE);
         }
         let plain = zeroize::Zeroizing::new(
@@ -453,6 +538,9 @@ impl Account {
             }
         })?;
         self.check_membership(channel, group_membership)?;
+        if !already_readable(&self.state, channel, &envelope) {
+            return Err("Not everyone here could read this message before. Send a new one instead");
+        }
         let mentioned = self
             .state
             .selected(channel)
@@ -477,7 +565,15 @@ struct Shared {
     account: Mutex<Option<Account>>,
     /// Published copy of the open account's state; see `Keys`.
     keys: Arc<Keys>,
-    feedback: Mutex<String>,
+    /// What there is to say in a lock menu or on the settings page.
+    notices: Mutex<menu::Notices>,
+    /// The locks as the host was last told to show them.
+    locks: Mutex<BTreeMap<u64, (u32, String)>>,
+    open_menu: Mutex<menu::Open>,
+    /// Whether someone in a conversation may lack the account's key, as far
+    /// as its latest messages show.
+    lacking: Mutex<BTreeMap<u64, bool>>,
+    polls: AtomicU32,
     /// Last account readiness reported by the background poller.
     settings_readiness: Mutex<Option<Result<u64>>>,
     hardware_pending: AtomicBool,
@@ -485,10 +581,6 @@ struct Shared {
     projector_status: AtomicI32,
     /// How registering the notification preview went: OK, or why not.
     preview_status: AtomicI32,
-    /// The conversation whose lock menu was opened last.
-    focus: Mutex<Option<u64>>,
-    /// Current pagination page per channel for large group DMs.
-    member_page: Mutex<BTreeMap<u64, usize>>,
     /// Cached Discord channel names and participant display names.
     channels: Mutex<BTreeMap<u64, ChannelMeta>>,
     /// Per-channel cache of Discord message attachment metadata + in-flight fetch coalescing.
@@ -501,102 +593,23 @@ struct Shared {
     files_ready: Condvar,
     /// Key announcements whose rows offer Verify key.
     announced: Mutex<keycard::Announcements>,
+    /// Rows drawn lately that say why no account could open them: another
+    /// account signed in here may.
+    closed: Mutex<BTreeSet<(u64, u64)>>,
     /// This `Shared`, for events that queue work needing an `Arc`.
     this: Mutex<std::sync::Weak<Shared>>,
-}
-
-/// Keep display failures separate from the vault and per-conversation
-/// sending status. They persist across account changes and settings refreshes.
-fn add_display_warning(status: Status, items: &mut Vec<SettingsItem<'_>>) {
-    let subtitle = match status {
-        protoncord_phoenix_api::OK => return,
-        protoncord_phoenix_api::DENIED => "Check Read messages and Message display in Secure Messaging permissions.",
-        protoncord_phoenix_api::UNSUPPORTED => {
-            "Check for updates in ProtonnCord → Diagnostics, then restart Discord. Keep your existing keys."
-        }
-        protoncord_phoenix_api::CONFLICT => {
-            "Another plugin is displaying encrypted messages. Turn it off in ProtonnCord → Plugins, then restart Discord."
-        }
-        _ => "Restart Discord. If this continues, open the logs in ProtonnCord → Diagnostics.",
-    };
-    items.insert(0, SettingsItem::Text {
-        title: "Encrypted messages and files can’t be displayed in chat",
-        subtitle,
-    });
-}
-
-// Owned row buffers so `SettingsItem` can borrow them cleanly.
-enum OwnedItem {
-    Text {
-        title: String,
-        subtitle: String,
-    },
-    Section {
-        title: String,
-    },
-    Button {
-        id: String,
-        title: String,
-        subtitle: String,
-        label: String,
-    },
-    Switch {
-        id: String,
-        title: String,
-        subtitle: String,
-        checked: bool,
-    },
 }
 
 /// Shows the lock in `channel` (0: every DM and group DM without a state of
 /// its own), never in a server's channels, where there is nothing to
 /// encrypt. A host from before `COMPOSER_DMS_ONLY` takes the state alone.
 fn set_lock(settings: Settings, channel: u64, state: u32, tooltip: &str) {
-    if settings.set_composer(channel, state | COMPOSER_DMS_ONLY, tooltip) == Err(protoncord_phoenix_api::UNSUPPORTED) {
+    if settings.set_composer(channel, state | COMPOSER_DMS_ONLY | COMPOSER_NOTIFY_CLOSE, tooltip)
+        == Err(protoncord_phoenix_api::UNSUPPORTED)
+        && settings.set_composer(channel, state | COMPOSER_DMS_ONLY, tooltip)
+            == Err(protoncord_phoenix_api::UNSUPPORTED)
+    {
         let _ = settings.set_composer(channel, state, tooltip);
-    }
-}
-
-/// What the lock shows for each conversation status.
-fn composer_state(status: ChannelStatus) -> (u32, &'static str) {
-    match status {
-        ChannelStatus::Off => (
-            COMPOSER_NEUTRAL,
-            "Secure Messaging is off · Click to open menu",
-        ),
-        ChannelStatus::On => (COMPOSER_ACTIVE, "Secure Messaging is on · Click to manage"),
-        ChannelStatus::NeedsReview => (
-            COMPOSER_WARNING,
-            "Sending blocked · Review this conversation in the lock menu",
-        ),
-        ChannelStatus::Unverified => (
-            COMPOSER_WARNING,
-            "Sending blocked · Open the lock to check recipient keys",
-        ),
-        ChannelStatus::Paused => (
-            COMPOSER_WARNING,
-            "Secure Messaging is paused · Click to resume",
-        ),
-        ChannelStatus::Locked => (
-            COMPOSER_DANGER,
-            "Secure Messaging is locked · Click for details",
-        ),
-        ChannelStatus::Failed => (
-            COMPOSER_DANGER,
-            "Secure Messaging error · Click for details",
-        ),
-    }
-}
-
-/// What the switch row says beneath "Encrypt"; nothing when all is well.
-fn status_text(status: ChannelStatus) -> &'static str {
-    match status {
-        ChannelStatus::Off | ChannelStatus::On => "",
-        ChannelStatus::NeedsReview => "Review recipients to send",
-        ChannelStatus::Unverified => "Verify recipients to send",
-        ChannelStatus::Paused => "Paused",
-        ChannelStatus::Locked => "Waiting for Discord sign-in",
-        ChannelStatus::Failed => "Vault unavailable",
     }
 }
 
@@ -623,130 +636,118 @@ impl Shared {
     }
 
     fn event(&self, id: &str, channel: u64, value: u8) {
-        if channel != 0 && let Some(message) = files::retry_target(id) {
+        if channel == 0 {
+            return self.page_event(id, value);
+        }
+        if let Some(message) = files::retry_target(id) {
             // Reopen the row as it is now. The regular projector checks the
             // envelope again and coalesces requests for the same bundle.
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).forget(channel, message);
             let _ = self.messaging.reproject(channel, message);
             return;
         }
-        if id == COMPOSER_EVENT_ID && channel != 0 {
-            // What an earlier visit left is not said again on opening.
-            self.feedback
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            // Give the open menu content while participant details load.
-            if let Ok(settings) = self.host.settings() {
-                let _ = settings.set_composer_menu(channel, "Secure Messaging", "", &[
-                    SettingsItem::Text { title: "Loading conversation…", subtitle: "" }
-                ]);
-            }
-            if let Ok(user) = self.user() {
-                // Open before assigning focus. Account changes clear the previous focus.
-                let _ = self.open(&mut self.lock(), user);
-                *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
-                if let Err(reason) = self.refresh_channel_meta(user, channel) {
-                    self.channels.lock().unwrap_or_else(PoisonError::into_inner).remove(&channel);
-                    *self.feedback.lock().unwrap_or_else(PoisonError::into_inner) = reason.into();
-                }
-            }
-            self.publish_composer_menu(channel);
-            self.publish();
+        match id {
+            COMPOSER_EVENT_ID => return self.open_menu(channel),
+            COMPOSER_CLOSED_EVENT_ID => return self.close_menu(channel),
+            _ if id.starts_with("verify:") => return self.verify_clicked(id, channel),
+            _ => {}
+        }
+        // A click handled late may come after its menu was closed or the
+        // account changed: it then does nothing.
+        let Some(opened_by) = self.with_menu(channel, |open| open.user) else { return };
+        let Ok(user) = self.user() else { return };
+        if user != opened_by {
             return;
         }
-        if channel != 0 && id == "page:next" {
-            // Past the last page is the first: the menu puts it in range.
-            let mut pages = self
-                .member_page
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let page = pages.entry(channel).or_insert(0);
-            *page = page.saturating_add(1);
-            drop(pages);
-            self.publish_composer_menu(channel);
-            return;
+        if id == "encrypt" {
+            self.with_menu(channel, |open| open.off = value == 0);
         }
         let result = match id {
-            _ if channel == 0 && id.starts_with("link_previews:") => self.set_link_previews(id, value != 0).map(|()| String::new()),
-            _ if channel == 0 && id.starts_with("previews:") => self.set_previews(id, value != 0),
-            "pause" if channel != 0 => self.pause_chat(channel),
-            "setup" if channel != 0 => self.set_enabled(channel, true).map(|()| String::new()),
-            _ if channel != 0 && id.starts_with("resume:") => self.resume_chat(channel, id),
-            "encrypt" if channel != 0 => self.set_enabled(channel, value != 0).map(|()| String::new()),
-            "announce" if channel != 0 => self
-                .post_announcement(channel)
-                .map(|()| "Public key shared in this conversation.".to_owned()),
-            // Arc-free entry points: the hardware queue needs an Arc.
-            "onekey" | "import" => match self
-                .this
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .upgrade()
-            {
-                Some(shared) if id == "onekey" => shared
-                    .onekey_setup()
-                    .map(|()| "Confirm on your OneKey…".to_owned()),
-                Some(shared) => shared
-                    .import_old_vault()
-                    .map(|()| "Migrating saved keys from old Discord…".to_owned()),
-                None => Err("Secure Messaging is stopping"),
-            },
-            _ if channel != 0 && id.starts_with("verify:") => {
-                let Some((peer_id, shown)) = verify_target(id) else {
-                    return;
-                };
-                let result = self.verify_peer(channel, peer_id, shown);
-                // A key card's row says why its key was not trusted.
-                let row = self
-                    .announced
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .note(channel, peer_id, shown, result.err());
-                if let Some(message) = row {
-                    let _ = self.messaging.reproject(channel, message);
+            "encrypt" if value == 0 => self.disable(user, channel),
+            "encrypt" => self.enable(user, channel).inspect_err(|reason| {
+                // Closed before that, the menu cannot say it: the lock does.
+                if self.focus() != Some(channel) {
+                    self.notices.lock().unwrap_or_else(PoisonError::into_inner).set(user, channel, reason, true);
                 }
-                result.map(|()| String::new())
+            }),
+            // Its row goes with the click, so it is posted once however fast
+            // the button is pressed: every click has a thread of its own.
+            "announce" if self.with_menu(channel, |open| std::mem::replace(&mut open.shared, true)) == Some(false) => {
+                self.post_announcement(channel).inspect_err(|_| {
+                    self.with_menu(channel, |open| open.shared = false);
+                })
             }
-            _ if channel != 0 && id.starts_with("recipient:") => {
-                let peer_id = &id["recipient:".len()..];
-                self.toggle_recipient(channel, peer_id, value != 0).map(|()| String::new())
+            "announce" => Ok(()),
+            _ if id.starts_with("resume:") => self.resume_chat(channel, id),
+            _ => {
+                if let Some(peer) = id.strip_prefix("recipient:") {
+                    self.toggle_recipient(channel, peer, value != 0)
+                } else if let Some(peer) = id.strip_prefix("leave:") {
+                    self.toggle_recipient(channel, peer, false)
+                } else {
+                    return;
+                }
             }
-            _ if channel != 0 && id.starts_with("leave:") => {
-                self.toggle_recipient(channel, &id["leave:".len()..], false).map(|()| String::new())
+        };
+        self.done(user, channel, result);
+    }
+
+    /// A click on the settings page.
+    fn page_event(&self, id: &str, value: u8) {
+        let result = match id {
+            _ if id.starts_with("link_previews:") => self.set_link_previews(id, value != 0),
+            _ if id.starts_with("previews:") => self.set_previews(id, value != 0),
+            "onekey" | "import" => {
+                let Some(shared) = self.this.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else { return };
+                let queued = if id == "onekey" {
+                    shared.queue_hardware(Self::setup_onekey, "Confirm on your OneKey")
+                } else {
+                    shared.queue_hardware(Self::import, "Importing your keys…")
+                };
+                // The worker says how it went.
+                if queued.is_ok() {
+                    return;
+                }
+                queued
             }
             _ => return,
         };
-        self.report(result);
-        if channel != 0 {
-            self.publish_composer_menu(channel);
+        if let Err(reason) = result {
+            self.host.log(LogLevel::WARN, reason);
         }
+        self.say(self.user().unwrap_or_default(), result.err().unwrap_or_default());
     }
 
-    /// The lock's state in each known conversation, and the default for the
-    /// rest.
-    fn publish_composer(&self) {
-        let Ok(settings) = self.host.settings() else {
-            return;
-        };
-        set_lock(settings, 0, COMPOSER_NEUTRAL, "Secure Messaging is off · Click to open menu");
-        let channels: Vec<u64> = {
-            let slot = self.lock();
-            slot.as_ref()
-                .map(|account| {
-                    account
-                        .state
-                        .conversations
-                        .keys()
-                        .filter_map(|id| id.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for channel in channels {
-            let (state, tooltip) = composer_state(self.status(channel));
-            set_lock(settings, channel, state, tooltip);
+    /// A Verify button, in a lock menu or in a key card's message menu.
+    fn verify_clicked(&self, id: &str, channel: u64) {
+        let (Some((peer, shown)), Ok(user)) = (verify_target(id), self.user()) else { return };
+        let result = self.verify_peer(channel, peer, shown);
+        // A key card's row says why its key was not trusted.
+        let row = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(channel, peer, shown, result.err());
+        if let Some(message) = row {
+            let _ = self.messaging.reproject(channel, message);
         }
+        self.done(user, channel, result);
+    }
+
+    /// Follows a click in the lock menu of `channel`: the menu, if it is
+    /// open, says why it did nothing.
+    fn done(&self, user: u64, channel: u64, result: Result<()>) {
+        if let Err(reason) = result {
+            self.host.log(LogLevel::WARN, reason);
+        }
+        if self.with_menu(channel, menu::Open::touch).is_some() {
+            self.notices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set(user, channel, result.err().unwrap_or_default(), false);
+        }
+        self.publish_composer();
+        self.publish_composer_menu(channel);
     }
 
     fn user(&self) -> Result<u64> {
@@ -754,9 +755,9 @@ impl Shared {
             .account()
             .map_err(|status| {
                 if status == protoncord_phoenix_api::UNSUPPORTED {
-                    "This host has no authorized Discord history or group membership connection"
+                    "This version of ProtonnCord cannot reach Discord for Secure Messaging"
                 } else {
-                    "Waiting for Discord sign-in"
+                    SIGNING_IN
                 }
             })
     }
@@ -771,11 +772,24 @@ impl Shared {
             *slot = None;
             self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            self.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            let opening = self.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            for (channel, message) in opening {
+                let _ = self.messaging.reproject(channel, message);
+            }
             self.announced.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.channels.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            self.member_page.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.lacking.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            let menu = {
+                let mut open = self.open_menu.lock().unwrap_or_else(PoisonError::into_inner);
+                // One that is only just opening is nobody's yet.
+                if open.user == 0 { menu::Open::default() } else { std::mem::take(&mut *open) }
+            };
+            if menu.channel != 0
+                && let Ok(settings) = self.host.settings()
+            {
+                // What it shows is the other account's.
+                let _ = settings.set_composer_menu(menu.channel, "", "", &[]);
+            }
         }
         if slot.is_none() {
             let user_id = user.to_string();
@@ -819,7 +833,7 @@ impl Shared {
                         None => {
                             let state = State::new(
                                 pcem::Identity::generate(pcem::now())
-                                    .map_err(|_| "Cannot create PCEM identity")?,
+                                    .map_err(|_| "A key could not be made for this account")?,
                             );
                             vault.save(&state)?;
                             state
@@ -829,17 +843,11 @@ impl Shared {
             };
             self.protect(user, &state)?;
             self.keys.set(user, Arc::new(state.clone()));
-            *slot = Some(Account {
-                user,
-                vault,
-                state,
-                keys: self.keys.clone(),
-                write_failed: false,
-                revision: 0,
-                history: None,
-                pending_history: HistoryRequests::default(),
-                legacy_status,
-            });
+            *slot = Some(Account::new(user, vault, state, self.keys.clone(), legacy_status));
+            // Messages no account could open may be this one's.
+            for (channel, message) in std::mem::take(&mut *self.closed.lock().unwrap_or_else(PoisonError::into_inner)) {
+                let _ = self.messaging.reproject(channel, message);
+            }
         }
         Ok(slot.as_mut().expect("account opened"))
     }
@@ -853,7 +861,7 @@ impl Shared {
                 .map_err(|_| "Invalid protected Discord channel")?;
             self.messaging
                 .set_protected(user, channel, true)
-                .map_err(|_| "Cannot install the host send gate")?;
+                .map_err(|_| "ProtonnCord could not protect your encrypted conversations")?;
         }
         Ok(())
     }
@@ -862,7 +870,7 @@ impl Shared {
         let (group, members) = self
             .messaging
             .recipients(channel)
-            .map_err(|_| "Cannot confirm the members of this DM")?;
+            .map_err(|_| NO_MEMBERS)?;
         let local = user.to_string();
         let mut members: Vec<_> = members
             .into_iter()
@@ -875,7 +883,7 @@ impl Shared {
             participant_user_ids: members,
         };
         if !snapshot.valid(&local) {
-            return Err("Invalid Discord DM membership");
+            return Err(NO_MEMBERS);
         }
         Ok(snapshot)
     }
@@ -886,18 +894,10 @@ impl Shared {
         };
         let mut slot = self.lock();
         match self.open(&mut slot, user) {
-            Ok(account) if !account.write_failed => {
-                let status = account.state.channel_status(&channel.to_string());
-                if status == ChannelStatus::Off
-                    && self.messaging.is_protected(user, channel).unwrap_or(true)
-                {
-                    ChannelStatus::NeedsReview
-                } else {
-                    status
-                }
-            }
-            Ok(_) => ChannelStatus::Failed,
-            Err(vault::VAULT_IN_USE | vault::VAULT_UNAVAILABLE) => ChannelStatus::Locked,
+            Ok(account) if !account.write_failed => account.state.channel_status(&channel.to_string()),
+            Ok(_) => ChannelStatus::Unsaved,
+            Err(vault::VAULT_IN_USE) => ChannelStatus::Busy,
+            Err(vault::VAULT_UNAVAILABLE) => ChannelStatus::Unavailable,
             Err(_) => ChannelStatus::Failed,
         }
     }
@@ -917,41 +917,78 @@ impl Shared {
         if account.state.link_previews != on {
             let mut next = account.state.clone();
             next.link_previews = on;
-            account.save(next)?;
+            // Off holds even if it could not be written.
+            if on { account.save(next)? } else { account.save_restrictions(next)? }
         }
         drop(slot);
         let _ = self.messaging.invalidate_projections();
         Ok(())
     }
 
-    pub(crate) fn set_enabled(&self, channel: u64, enabled: bool) -> Result<()> {
-        let user = self.user()?;
-        if enabled {
-            // Turning encryption on posts nothing in the conversation: the
-            // key is shared only with Share in the lock menu.
-            self.enable(user, channel)?;
-        } else {
-            self.disable(user, channel)?;
+    fn enable(&self, user: u64, channel: u64) -> Result<()> {
+        if self.user()? != user { return Err("The signed-in account changed"); }
+        let id = channel.to_string();
+        let protect = || {
+            self.messaging
+                .set_protected(user, channel, true)
+                .map_err(|_| "ProtonnCord could not protect this conversation, so encryption stays off")
+        };
+        // From the click on: nothing is sent plain while Discord says who is
+        // in the conversation.
+        let protected = self.messaging.is_protected(user, channel) == Ok(true);
+        protect()?;
+        let result = (|| {
+            let snapshot = self.snapshot(user, channel)?;
+            if self.user()? != user { return Err("The signed-in account changed"); }
+            let mut slot = self.lock();
+            let account = self.open(&mut slot, user)?;
+            if self.with_menu(channel, |open| open.off) == Some(true) {
+                // Switched off again meanwhile.
+                return Ok(false);
+            }
+            let mut next = account.state.clone();
+            next.enable_chat(&id, snapshot)?;
+            // Again, now that nothing can turn it off before it is saved.
+            protect()?;
+            account.save(next).map(|()| true)
+        })();
+        if result != Ok(true) && !protected {
+            let slot = self.lock();
+            if !slot.as_ref().is_some_and(|account| account.user == user && account.protects(&id)) {
+                let _ = self.messaging.set_protected(user, channel, false);
+            }
         }
-        self.publish();
-        Ok(())
+        result.map(drop)
     }
 
-    fn enable(&self, user: u64, channel: u64) -> Result<()> {
-        let snapshot = self.snapshot(user, channel)?;
+    /// Turns encryption on in a conversation the host protects and the vault
+    /// says is off, as a crash or a full disk between the two leaves it:
+    /// nothing could be sent there, with nothing to say why.
+    fn settle(&self, user: u64, channel: u64) -> Result<()> {
         let id = channel.to_string();
+        let apart = |account: &Account| {
+            !account.write_failed
+                && !account.protects(&id)
+                && self.messaging.is_protected(user, channel) == Ok(true)
+        };
+        let found = apart(self.open(&mut self.lock(), user)?);
+        if !found {
+            return Ok(());
+        }
+        let snapshot = self.snapshot(user, channel)?;
+        if self.user()? != user { return Err("The signed-in account changed"); }
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
+        if !apart(account) {
+            return Ok(());
+        }
         let mut next = account.state.clone();
         next.enable_chat(&id, snapshot)?;
-        self.messaging
-            .set_protected(user, channel, true)
-            .map_err(|_| "Cannot install the host send gate")?;
-        account.save(next)?;
-        Ok(())
+        account.save(next)
     }
 
     fn disable(&self, user: u64, channel: u64) -> Result<()> {
+        if self.user()? != user { return Err("The signed-in account changed"); }
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
@@ -964,7 +1001,7 @@ impl Shared {
         }
         self.messaging
             .set_protected(user, channel, false)
-            .map_err(|_| "Cannot update the host send gate")
+            .map_err(|_| "ProtonnCord could not turn this conversation's protection off")
     }
 
     pub(crate) fn fingerprint(&self) -> Result<String> {
@@ -975,19 +1012,20 @@ impl Shared {
             .state
             .identity
             .public(&user.to_string())
-            .map_err(|_| "Cannot read the PCEM identity")?;
-        pcem::display_fingerprint(&public.fingerprint).map_err(|_| "Invalid PCEM fingerprint")
+            .map_err(|_| "Your key could not be read")?;
+        pcem::display_fingerprint(&public.fingerprint).map_err(|_| "Your key could not be read")
     }
 
     /// Trusts the key whose fingerprint the clicked Verify button showed.
     fn verify_peer(&self, channel: u64, peer_id: &str, shown: &str) -> Result<()> {
         let user = self.user()?;
         let snapshot = self.snapshot(user, channel)?;
+        if self.user()? != user { return Err("The signed-in account changed"); }
         if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
             return Err("That user is not in this conversation");
         }
-        // A key card's row: its announcement counts as just seen, however
-        // long ago it was posted, since the user is looking at it.
+        // A key card's row: its announcement may be older than what the
+        // conversation's menu looks at.
         let row = self
             .announced
             .lock()
@@ -1002,58 +1040,62 @@ impl Shared {
             next.observe_announcement(identity, announced_at, keycard::posted_at(message), pcem::now());
         }
         verify_shown(&mut next, peer_id, shown)?;
+        next.key_verified(peer_id);
         account.save(next)?;
         drop(slot);
         let _ = self.messaging.invalidate_projections();
-        self.publish_composer();
         Ok(())
     }
 
     fn toggle_recipient(&self, channel: u64, peer_id: &str, include: bool) -> Result<()> {
         let user = self.user()?;
         let snapshot = self.snapshot(user, channel)?;
+        if self.user()? != user { return Err("The signed-in account changed"); }
         if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
             return Err("That user is not in this conversation");
         }
         let cid = channel.to_string();
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
-        let members_changed = account.state.conversations.get(&cid).is_some_and(|c| c.snapshot != snapshot);
         let mut next = account.state.clone();
         next.change_recipient(&cid, snapshot, peer_id, include)?;
         account.save(next)?;
-        drop(slot);
-        if members_changed {
-            // The menu lists the members the selection was kept against.
-            let _ = self.refresh_channel_meta(user, channel);
-        }
-        let _ = self.messaging.invalidate_projections();
-        self.publish_composer();
         Ok(())
     }
 
     fn post_announcement(&self, channel: u64) -> Result<()> {
         let user = self.user()?;
         let local = user.to_string();
-        let announcement = {
+        let key = |account: &Account| account.state.identity.public(&local).map(|own| own.fingerprint).ok();
+        let (announcement, posted) = {
             let mut slot = self.lock();
             let account = self.open(&mut slot, user)?;
-            pcem::announce(&account.state.identity, &local)
-                .map_err(|_| "Cannot create a PCEM key announcement")?
+            let announcement =
+                pcem::announce(&account.state.identity, &local).map_err(|_| "Your key could not be read")?;
+            (announcement, key(account))
         };
         self.messaging
             .post(channel, &announcement)
-            .map_err(|_| "Posting the key announcement failed")?;
+            .map_err(|_| "Discord did not take your key. Try again")?;
+        let mut slot = self.lock();
+        // A key that replaced this one meanwhile is still to be shared.
+        if let Some(account) = slot.as_mut().filter(|account| account.user == user && key(account) == posted) {
+            self.set_lacking(channel, false);
+            let mut next = account.state.clone();
+            if next.own_key_shared(&channel.to_string()) {
+                account.save(next)?;
+            }
+        }
         Ok(())
     }
 
-    fn refresh_channel_meta(&self, user: u64, channel: u64) -> Result<ChannelMeta> {
+    fn refresh_channel_meta(&self, user: u64, channel: u64) -> Result<()> {
         let json = self
             .messaging
             .channel_info(channel)
-            .map_err(|_| "Cannot load conversation details")?;
+            .map_err(|_| NO_MEMBERS)?;
         let info: DiscordChannel =
-            serde_json::from_str(&json).map_err(|_| "Cannot parse conversation details")?;
+            serde_json::from_str(&json).map_err(|_| NO_MEMBERS)?;
         let group = match info.kind {
             1 => false,
             3 => true,
@@ -1082,72 +1124,26 @@ impl Shared {
             participant_user_ids: participants.iter().map(|p| p.id.clone()).collect(),
         };
         if !snapshot.valid(&local) || self.user()? != user {
-            return Err("Cannot confirm the current members of this conversation");
+            return Err(NO_MEMBERS);
         }
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let id = channel.to_string();
         if account.state.conversations.get(&id).is_some_and(|c| c.protected() && c.snapshot != snapshot) {
             let mut next = account.state.clone();
-            if next.review_membership(&id, snapshot) {
-                account.save(next)?;
+            if next.follow_members(&id, snapshot) {
+                account.save_restrictions(next)?;
             }
         }
-        drop(slot);
-        let meta = ChannelMeta {
+        // Publish under the same account lock as the roster update. An
+        // account switch must not inherit a late response's participant names.
+        let mut channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+        channels.insert(channel, ChannelMeta {
             name: info.name.filter(|n| !n.trim().is_empty()),
             group,
             participants,
-        };
-        self.channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(channel, meta.clone());
-        Ok(meta)
-    }
-
-    /// Queue hardware work without retaining the account lock across the
-    /// Windows dialog or device confirmation.
-    pub(crate) fn onekey_setup(self: &Arc<Self>) -> Result<()> {
-        self.queue_hardware(Self::setup_onekey)
-    }
-
-    pub(crate) fn import_old_vault(self: &Arc<Self>) -> Result<()> {
-        self.queue_hardware(Self::import)
-    }
-
-    fn queue_hardware(self: &Arc<Self>, operation: fn(&Self, u64) -> Result<()>) -> Result<()> {
-        let user = self.user()?;
-        let tasks = self
-            .host
-            .tasks()
-            .map_err(|_| "Secure Messaging worker is unavailable")?;
-        if self.hardware_pending.swap(true, Ordering::AcqRel) {
-            return Err("Secure Messaging identity setup is already running");
-        }
-        let shared = self.clone();
-        let task = tasks.spawn(move || {
-            struct Clear<'a>(&'a AtomicBool);
-            impl Drop for Clear<'_> {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let pending = Clear(&shared.hardware_pending);
-            let result = operation(&shared, user);
-            drop(pending);
-            shared.report(result.map(|()| "Secure Messaging identity is ready".to_owned()));
         });
-        match task {
-            Ok(task) => {
-                task.detach();
-                Ok(())
-            }
-            Err(_) => {
-                self.hardware_pending.store(false, Ordering::Release);
-                Err("Cannot schedule Secure Messaging identity setup")
-            }
-        }
+        Ok(())
     }
 
     fn setup_onekey(&self, user: u64) -> Result<()> {
@@ -1156,7 +1152,7 @@ impl Shared {
         let now = pcem::now();
         let local = user.to_string();
         let replacement = pcem::Identity::from_onekey(&root, &local, now)
-            .map_err(|_| "Cannot derive the OneKey identity")?;
+            .map_err(|_| "The OneKey gave no key for this account")?;
         if self.user()? != user {
             return Err("The signed-in account changed during OneKey setup");
         }
@@ -1164,10 +1160,11 @@ impl Shared {
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
         next.replace_identity(replacement, &local, now)
-            .map_err(|_| "Cannot install the OneKey identity")?;
+            .map_err(|_| "The OneKey's key could not be used")?;
         next.shared_identity = true;
         account.save(next)?;
         drop(slot);
+        self.lacking.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let _ = self.messaging.invalidate_projections();
         Ok(())
     }
@@ -1183,41 +1180,52 @@ impl Shared {
         let mut next = account.state.clone();
         next.merge_import(imported, &local)?;
         self.protect(user, &next)?;
-        account.legacy_status = LegacyVaultStatus::NotFound;
         account.save(next)?;
+        account.legacy_status = LegacyVaultStatus::NotFound;
         drop(slot);
+        self.lacking.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let _ = self.messaging.invalidate_projections();
         Ok(())
     }
 
-    fn seal(&self, user: u64, channel: u64, text: &str) -> Result<String> {
-        // Check the live membership immediately before a group send. The
-        // account lock serializes the check with a concurrent trust change.
-        let sealed = {
-            let mut slot = self.lock();
-            let account = self.open(&mut slot, user)?;
-            account.seal_composer_text(&channel.to_string(), text, || self.snapshot(user, channel))
+    fn finish_send(
+        &self,
+        destination: Destination,
+        seal: impl FnOnce(&mut Account, Option<Snapshot>) -> Result<String>,
+    ) -> Result<String> {
+        let Destination { user, channel, .. } = destination;
+        // A slow Discord request must not prevent a key change from
+        // being recorded. Recheck the selection under the send lock.
+        let members = if destination.chat.snapshot.kind == Kind::GroupDm {
+            Some(self.snapshot(user, channel)?)
+        } else {
+            None
         };
-        self.members_checked(user, channel, sealed)
+        if self.user()? != user {
+            return Err("The signed-in account changed");
+        }
+        let mut slot = self.lock();
+        let account = slot.as_mut().ok_or("The signed-in account changed")?;
+        destination.check(account)?;
+        seal(account, members)
+    }
+
+    fn seal(&self, destination: Destination, text: &str) -> Result<String> {
+        let id = destination.channel.to_string();
+        self.finish_send(destination, |account, members| {
+            account.seal_composer_text(&id, text, || members.ok_or(NO_MEMBERS))
+        })
     }
 
     /// Fetches Discord attachment metadata for `(channel, message_id)` using
     /// the per-channel metadata cache and coalescing concurrent workers.
     fn fetch_attachments_cached(
         &self,
+        epoch: u64,
         channel: u64,
         message_id: u64,
         force_refresh: bool,
     ) -> Option<Vec<reader::RemoteFile>> {
-        if !force_refresh
-            && let Some(cached) = self
-                .attachment_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(channel, message_id)
-        {
-            return Some(cached);
-        }
         // Coalesce concurrent projection workers hitting the same channel so
         // opening a conversation with N encrypted attachments makes a single
         // Discord API request instead of N.
@@ -1226,6 +1234,7 @@ impl Shared {
                 .attachment_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if cache.epoch != epoch { return None; }
             if !force_refresh && let Some(cached) = cache.get(channel, message_id) {
                 return Some(cached);
             }
@@ -1243,16 +1252,14 @@ impl Shared {
             while !*done {
                 done = cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
             }
-            if !force_refresh
-                && let Some(cached) = self
-                    .attachment_cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(channel, message_id)
-            {
+            drop(done);
+            let cache = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.epoch != epoch { return None; }
+            if !force_refresh && let Some(cached) = cache.get(channel, message_id) {
                 return Some(cached);
             }
-            return self.fetch_attachments_targeted(channel, message_id);
+            drop(cache);
+            return self.fetch_attachments_targeted(epoch, channel, message_id);
         }
 
         struct FlightGuard<'a> {
@@ -1262,17 +1269,17 @@ impl Shared {
         }
         impl Drop for FlightGuard<'_> {
             fn drop(&mut self) {
-                self.cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .in_flight
-                    .remove(&self.channel);
+                let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if cache.in_flight.get(&self.channel).is_some_and(|gate| Arc::ptr_eq(gate, &self.gate)) {
+                    cache.in_flight.remove(&self.channel);
+                }
+                drop(cache);
                 let (done_lock, cvar) = &*self.gate;
                 *done_lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
                 cvar.notify_all();
             }
         }
-        let _guard = FlightGuard {
+        let guard = FlightGuard {
             cache: &self.attachment_cache,
             channel,
             gate,
@@ -1292,16 +1299,21 @@ impl Shared {
                 .attachment_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if cache.epoch != epoch { return None; }
             cache.insert_messages(channel, &rows, true);
             if let Some(found) = cache.get(channel, message_id) {
                 return Some(found);
             }
         }
-        self.fetch_attachments_targeted(channel, message_id)
+        // The page others wait for is in: this message's own lookup is not
+        // theirs to wait for.
+        drop(guard);
+        self.fetch_attachments_targeted(epoch, channel, message_id)
     }
 
     fn fetch_attachments_targeted(
         &self,
+        epoch: u64,
         channel: u64,
         message_id: u64,
     ) -> Option<Vec<reader::RemoteFile>> {
@@ -1314,6 +1326,7 @@ impl Shared {
             .attachment_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if cache.epoch != epoch { return None; }
         cache.insert_messages(channel, &rows, false);
         let mid = message_id.to_string();
         rows.into_iter()
@@ -1351,7 +1364,7 @@ impl Shared {
         }
         let Some((user, plain)) = open_as_any(&self.keys, shown, channel, &author, message_id, envelope_str)
         else {
-            return None;
+            return self.project_closed(shown?, channel, message_id, &author, envelope_str);
         };
         let plain = match plain {
             Row::Opened(plain) => plain,
@@ -1360,6 +1373,21 @@ impl Shared {
         let row = self.project_opened(channel, message_id, &author, user, &plain)?;
         let previews = self.keys.get(user).is_some_and(|state| state.link_previews);
         Some(if previews { with_link_previews(row) } else { row })
+    }
+
+    /// The row of an envelope no account here can open: what it is, and why
+    /// `shown` cannot read it. The host then need not ask about it again;
+    /// None while the account's keys are not open, so it does.
+    fn project_closed(&self, shown: u64, channel: u64, message_id: u64, author: &str, wire: &str) -> Option<String> {
+        const MOST: usize = 256;
+        let state = self.keys.get(shown)?;
+        let row = closed_row(state.closed(&shown.to_string(), &channel.to_string(), author, wire));
+        let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        closed.insert((channel, message_id));
+        while closed.len() > MOST {
+            closed.pop_first();
+        }
+        Some(row)
     }
 
     /// The row of a message `user` opened as `plain`.
@@ -1454,24 +1482,25 @@ impl Shared {
 
     /// Avoid downloading or sealing a file for a known blocked chat. seal_body
     /// checks again after the work, under the same lock as the counter write.
-    fn check_destination(&self, user: u64, channel: u64) -> Result<()> {
+    fn check_destination(&self, user: u64, channel: u64) -> Result<Destination> {
+        if self.user()? != user {
+            return Err("The signed-in account changed");
+        }
+        self.settle(user, channel)?;
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let id = channel.to_string();
         if account.write_failed || account.state.channel_status(&id) != ChannelStatus::On {
             return Err(account.blocked_reason(&id));
         }
-        Ok(())
+        Ok(Destination { user, channel, chat: account.state.conversations[&id].clone() })
     }
 
     /// Seals a message the user sends with attachments from Phoenix's
     /// composer: its text and files become one PCAF bundle whose descriptor
     /// is the PCEM body, as the old client sends them.
-    fn seal_files(&self, user: u64, channel: u64, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
-        if self.user()? != user {
-            return Err("The signed-in account changed");
-        }
-        self.check_destination(user, channel)?;
+    fn seal_files(&self, destination: Destination, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
+        let Destination { user, channel, .. } = destination;
         if files.iter().any(|file| !pcem::attachment::safe_filename(file.name)) {
             return Err("A file name cannot be sent. Rename the file and try again");
         }
@@ -1498,20 +1527,15 @@ impl Shared {
         let parsed = pcem::attachment::parse(&descriptor)
             .map_err(|_| "Cannot encrypt these files")?;
         let bundle = parsed.bundle.ok_or("Cannot encrypt these files")?;
-        let envelope = {
-            let mut slot = self.lock();
-            let account = self.open(&mut slot, user)?;
-            if let Err(error) = account.check_membership(&id, || self.snapshot(user, channel)) {
-                drop(slot);
-                return self.members_checked(user, channel, Err(error));
-            }
+        let envelope = self.finish_send(destination, |account, members| {
+            account.check_membership(&id, || members.ok_or(NO_MEMBERS))?;
             let mentioned = account
                 .state
                 .selected(&id)
                 .map(|recipients| mentions(text, &local, &recipients))
                 .unwrap_or_default();
-            account.seal_body(&id, &descriptor, &mentioned)?
-        };
+            account.seal_body(&id, &descriptor, &mentioned)
+        })?;
         // Skip the plaintext copy entirely when the cache would reject it.
         if parsed.detached.is_none()
             && pcem_files.len() == bundle.count()
@@ -1550,13 +1574,7 @@ impl Shared {
     }
 
     fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
-        match self.seal(user, channel, message) {
-            Ok(envelope) => Some(envelope),
-            Err(error) => {
-                self.report(Err(error));
-                None
-            }
-        }
+        self.sent(user, channel, self.check_destination(user, channel).and_then(|target| self.seal(target, message)))
     }
 
     /// The text Phoenix's message editor starts with for `envelope`, which
@@ -1571,13 +1589,7 @@ impl Shared {
     /// The envelope that replaces message `message` of `channel` when the user
     /// saves `text` in Phoenix's message editor.
     fn edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Option<String> {
-        match self.seal_edit(user, channel, message, text) {
-            Ok(envelope) => Some(envelope),
-            Err(error) => {
-                self.report(Err(error));
-                None
-            }
-        }
+        self.sent(user, channel, self.seal_edit(user, channel, message, text))
     }
 
     fn seal_edit(
@@ -1588,7 +1600,7 @@ impl Shared {
         text: &str,
     ) -> Result<String> {
         const MISSING: &str = "The message being edited could not be loaded";
-        self.check_destination(user, channel)?;
+        let destination = self.check_destination(user, channel)?;
         // The server's copy decides what is being edited: the files it holds
         // and the counter a peer has already seen for this message.
         let page = self
@@ -1598,120 +1610,83 @@ impl Shared {
         let rows: Vec<DiscordMessage> = serde_json::from_str(&page).map_err(|_| MISSING)?;
         let id = message.to_string();
         let original = rows.into_iter().find(|row| row.id == id).ok_or(MISSING)?;
-        let sealed = {
+        self.finish_send(destination, |account, members| {
+            account.seal_edit(&channel.to_string(), &original, text, || members.ok_or(NO_MEMBERS))
+        })
+    }
+
+    /// Follows the account that is signed in, and the open lock menu's
+    /// conversation: a key that is shared or members that change show in the
+    /// menu by themselves. Nothing is asked of Discord while none is open.
+    fn poll(&self) {
+        let focus = self.focus();
+        if self.polls.fetch_add(1, Ordering::Relaxed) % 2 == 1 && focus.is_none() {
+            return;
+        }
+        let ready = self.user().and_then(|user| {
             let mut slot = self.lock();
             let account = self.open(&mut slot, user)?;
-            account.seal_edit(&channel.to_string(), &original, text, || self.snapshot(user, channel))
-        };
-        self.members_checked(user, channel, sealed)
-    }
-
-    fn poll(&self) {
-        let user = match self.user() {
-            Ok(user) => user,
-            Err(reason) => {
-                self.publish_readiness(Err(reason));
-                return;
+            if account.write_failed {
+                // Written as soon as the disk takes it, which lets sending
+                // go on.
+                let _ = account.save_restrictions(account.state.clone());
             }
-        };
-        let local = user.to_string();
-        // Only poll the focused conversation plus up to 3 unverified/review
-        // channels so large migrated vaults never hit Discord's rate limit.
-        let (channels, group, focus) = {
-            let mut slot = self.lock();
-            let account = match self.open(&mut slot, user) {
-                Ok(account) => account,
-                Err(reason) => {
-                    drop(slot);
-                    self.publish_readiness(Err(reason));
-                    return;
-                }
-            };
-            // Read after `open`: an account switch clears the previous
-            // account's focus, whose chat this account must not fetch.
-            let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = &account.state;
-            // A paused chat waits for Resume, not for keys: it takes no slot.
-            let channels = account.pending_history.poll_channels(&state.conversations, focus, |cid| {
-                matches!(state.channel_status(cid), ChannelStatus::Unverified | ChannelStatus::NeedsReview)
-            });
-            let group = focus.filter(|channel| match state.conversations.get(&channel.to_string()) {
-                Some(chat) => chat.snapshot.kind == Kind::GroupDm,
-                None => self
-                    .channels
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(channel)
-                    .is_some_and(|meta| meta.group),
-            });
-            (channels, group, focus)
-        };
-        self.publish_readiness(Ok(user));
-        for channel in channels {
-            if let Ok(numeric) = channel.parse() {
-                // The open group's members, as a send would check them, so its
-                // menu shows a change without one: one request a poll.
-                if group == Some(numeric) {
-                    let _ = self.refresh_channel_meta(user, numeric);
-                }
-                self.refresh_channel_history(user, numeric, &channel, &local, true);
-            }
-        }
-        self.publish_composer();
-        if let Some(channel) = focus {
-            self.publish_composer_menu(channel);
+            Ok(user)
+        });
+        self.publish_readiness(ready);
+        match (ready, self.focus()) {
+            (Ok(user), Some(channel)) => self.refresh_menu(user, channel),
+            (Err(_), Some(channel)) => self.publish_composer_menu(channel),
+            (_, None) => self.publish_composer(),
         }
     }
 
-    fn refresh_channel_history(&self, user: u64, channel: u64, channel_id: &str, local: &str, background: bool) -> bool {
+    fn refresh_channel_history(&self, user: u64, channel: u64, channel_id: &str, local: &str) {
         let ticket = {
             let mut slot = self.lock();
-            let Some(account) = slot.as_mut().filter(|account| account.user == user) else {
-                return false;
-            };
-            let Some(ticket) = account.pending_history.start(channel, background) else {
-                return false;
-            };
+            let Some(account) = slot.as_mut().filter(|account| account.user == user) else { return };
+            let Some(ticket) = account.pending_history.start(channel) else { return };
             ticket
         };
-        let messages = reader::fetch_page(|after| self.messaging.fetch(channel, after).ok());
-        let same_user = self.user() == Ok(user);
-        if same_user && let Some(ref fetched) = messages {
-            self.attachment_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert_messages(channel, fetched, true);
-        }
-        let focused = *self.focus.lock().unwrap_or_else(PoisonError::into_inner) == Some(channel);
-        let mut slot = self.lock();
-        let Some(account) = slot.as_mut().filter(|account| account.user == user) else {
-            return false;
+        // Until Discord says otherwise, they may lack the account's key.
+        let unknown = || {
+            if self.lacking(channel).is_none() {
+                self.set_lacking(channel, true);
+            }
         };
+        use sha2::{Digest, Sha256};
+        let raw = self.messaging.fetch(channel, 0).ok();
+        let digest: [u8; 32] = Sha256::digest(raw.as_deref().unwrap_or_default().as_bytes()).into();
+        let messages = reader::fetch_page(|_| raw);
+        let same_user = self.user() == Ok(user);
+        let focused = self.focus() == Some(channel);
+        let mut slot = self.lock();
+        let Some(account) = slot.as_mut().filter(|account| account.user == user) else { return };
         if !account.pending_history.finish(channel, &ticket) || !same_user {
-            return false;
+            return;
         }
         let Some(messages) = messages else {
+            account.pending_history.verified = None;
             if account.history.as_ref().is_some_and(|(cached, _)| *cached == channel) {
                 account.history = None;
             }
-            return false;
+            return unknown();
         };
-        // Only a complete, identical page of previously accepted records can
-        // reuse verification. Account::save clears it on every state change.
-        // The reader still authenticates the individual row before display.
-        if focused && !account.write_failed
-            && account.history.as_ref().is_some_and(|(cached_channel, accepted)|
-                *cached_channel == channel && accepted == &messages)
-        {
-            return true;
-        }
         let known_participants = {
             let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
             account.state.history_participants(channel_id, channels.get(&channel))
         };
-        let Some(known_participants) = known_participants else {
-            return false;
-        };
+        let Some(known_participants) = known_participants else { return unknown() };
+        if focused
+            && !account.write_failed
+            && self.lacking(channel).is_some()
+            && account.pending_history.unchanged(channel, &digest, &known_participants)
+        {
+            return;
+        }
+        let posted = own_key_posted(&account.state, local, &messages);
+        self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner)
+            .insert_messages(channel, &messages, true);
         let mut next = account.state.clone();
         let (changed, accepted) =
             reader::accept_history(&mut next, local, channel_id, &known_participants, messages);
@@ -1720,390 +1695,48 @@ impl Shared {
         let trust_changed = next.trusted_peers.iter().any(|(id, peer)| {
             peer.key_changed && account.state.trusted_peers.get(id).is_some_and(|old| !old.key_changed)
         });
-        let saved = !(changed || account.write_failed) || account.save(next).is_ok();
+        let saved = !(changed || account.write_failed) || account.save_restrictions(next).is_ok();
+        if focused {
+            let current = &account.state;
+            self.set_lacking(channel, !posted && !all_have_key(current, local, channel_id, &known_participants, &accepted));
+        }
         if focused && saved {
             account.history = Some((channel, accepted));
+            account.pending_history.verified = Some((channel, digest, known_participants, Instant::now()));
         }
         drop(slot);
         if trust_changed {
             let _ = self.messaging.invalidate_projections();
         }
-        saved
     }
 
-    fn report(&self, result: Result<String>) {
-        let message = match result {
-            Ok(message) => message,
-            Err(error) => {
-                self.host.log(LogLevel::WARN, error);
-                error.to_owned()
-            }
-        };
-        *self.feedback.lock().unwrap_or_else(PoisonError::into_inner) = message;
-        self.publish();
-        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(channel) = focus {
-            self.publish_composer_menu(channel);
-        }
-    }
-
-    fn publish_composer_menu(&self, channel: u64) {
-        let Ok(settings) = self.host.settings() else {
-            return;
-        };
-        let status = self.status(channel);
-        let feedback = self
-            .feedback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let meta = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&channel)
-            .cloned();
-        let user = self.user().ok();
-        let slot = self.lock();
-        // Only the public recipient rows are needed here. Copying the whole
-        // vault also duplicated private keys and the entire replay history.
-        let account = slot.as_ref().filter(|account| Some(account.user) == user)
-            .map(|account| (account.user, &account.state));
-        let name = menu_conversation_name(meta.as_ref(), channel);
-        let total = meta.as_ref().map_or(0, |m| m.participants.len());
-        let page = {
-            let mut pages = self.member_page.lock().unwrap_or_else(PoisonError::into_inner);
-            let entry = pages.entry(channel).or_insert(0);
-            *entry %= total.div_ceil(MEMBERS_PER_PAGE).max(1);
-            *entry
-        };
-        let owned = Self::composer_rows(account, &channel.to_string(), meta.as_ref(), status, feedback, page);
-        drop(slot);
-        let mut items: Vec<SettingsItem<'_>> = owned
-            .iter()
-            .map(|item| match item {
-                OwnedItem::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
-                OwnedItem::Section { title } => SettingsItem::Section { title, subtitle: "" },
-                OwnedItem::Button {
-                    id,
-                    title,
-                    subtitle,
-                    label,
-                } => SettingsItem::Button {
-                    id,
-                    title,
-                    subtitle,
-                    label,
-                },
-                OwnedItem::Switch {
-                    id,
-                    title,
-                    subtitle,
-                    checked,
-                } => SettingsItem::Switch {
-                    id,
-                    title,
-                    subtitle,
-                    checked: *checked,
-                },
+    /// What a message of `user`'s in `channel` came to. Why it was not sent
+    /// is said on the lock and in its menu until one is, or it was read.
+    fn sent<T>(&self, user: u64, channel: u64, result: Result<T>) -> Option<T> {
+        // What the conversation itself waits for is on the lock and in the
+        // menu for as long as it does, and no longer.
+        let waits = result.as_ref().err().is_some_and(|reason| {
+            let id = channel.to_string();
+            self.lock().as_ref().filter(|account| account.user == user).is_some_and(|account| {
+                account.protects(&id)
+                    && account.state.channel_status(&id) != ChannelStatus::On
+                    && account.state.blocked_reason(&id) == *reason
             })
-            .collect();
-
-        add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
-        let _ = settings.set_composer_menu(channel, "Secure Messaging", &name, &items);
-    }
-
-    fn composer_rows(
-        account: Option<(u64, &State)>,
-        cid: &str,
-        meta: Option<&ChannelMeta>,
-        status: ChannelStatus,
-        feedback: String,
-        page: usize,
-    ) -> Vec<OwnedItem> {
-        let mut owned = Vec::new();
-        if !feedback.is_empty() {
-            owned.push(OwnedItem::Text { title: feedback, subtitle: String::new() });
-        }
-        let Some((user, state)) = account.filter(|_| !matches!(status, ChannelStatus::Locked | ChannelStatus::Failed)) else {
-            owned.push(OwnedItem::Text { title: status_text(status).into(), subtitle: String::new() });
-            return owned;
-        };
-        let shown = |fingerprint: &str| {
-            pcem::display_fingerprint(fingerprint).unwrap_or_else(|_| fingerprint.to_owned())
-        };
-        let chat = state.conversations.get(cid);
-        let blocked = matches!(status, ChannelStatus::NeedsReview | ChannelStatus::Unverified | ChannelStatus::Paused);
-        let checking = chat.is_some_and(|c| {
-            c.snapshot.kind == Kind::GroupDm && !meta.is_some_and(|m| m.matches(&c.snapshot))
         });
-        let resume = if blocked && !checking { state.resume_id(user, cid) } else { None };
-        let subtitle = if status == ChannelStatus::Unverified && resume.is_some() {
-            "Review recipients, then resume"
-        } else {
-            status_text(status)
-        };
-        owned.push(OwnedItem::Switch {
-            id: "encrypt".into(),
-            title: "Encrypt".into(),
-            subtitle: subtitle.into(),
-            // On while protected, even if sending is blocked.
-            checked: status != ChannelStatus::Off,
-        });
-        if status == ChannelStatus::On {
-            owned.push(OwnedItem::Button {
-                id: "pause".into(),
-                title: "Pause sending".into(),
-                subtitle: "Protection stays on".into(),
-                label: "Pause".into(),
-            });
-        } else if blocked {
-            if !chat.is_some_and(|c| c.protected()) {
-                // The host still protects a chat this vault has no setup for.
-                owned.push(OwnedItem::Button {
-                    id: "setup".into(),
-                    title: "Set up encryption".into(),
-                    subtitle: String::new(),
-                    label: "Set up".into(),
-                });
-            } else if checking {
-                owned.push(OwnedItem::Text {
-                    title: "Checking members…".into(),
-                    subtitle: String::new(),
-                });
-            } else if let Some(id) = resume {
-                owned.push(OwnedItem::Button {
-                    id,
-                    title: "Resume sending".into(),
-                    subtitle: state.resume_tag(cid).into(),
-                    label: "Resume".into(),
-                });
-            } else {
-                owned.push(OwnedItem::Text {
-                    title: state.blocked_reason(cid).into(),
-                    subtitle: String::new(),
-                });
-            }
-        }
-
-        if let Some(meta) = meta {
-            let group = meta.group && chat.is_some();
-            let selected = |p: &Participant| {
-                chat.is_some_and(|c| c.selected_recipients.iter().any(|r| r.user_id == p.id))
-            };
-            // Only members still here count when deciding whether someone
-            // can be left out. An off group's saved list may include leavers.
-            let count = meta.participants.iter().filter(|p| selected(p)).count();
-            let total = meta.participants.len();
-            if total > 0 {
-                let title = if group {
-                    format!("Recipients · {count} of {total} selected")
-                } else {
-                    "Recipients".into()
-                };
-                owned.push(OwnedItem::Section { title });
-            }
-            // Page people, not controls. Verify and Leave out stay together.
-            let range = member_range(page, total);
-            for p in &meta.participants[range.clone()] {
-                let name = menu_name(&p.name);
-                let chosen = group && selected(p);
-                let last = chosen && count == 1;
-                let unusable = |title: String, subtitle: String| {
-                    if chosen && !last {
-                        OwnedItem::Switch { id: format!("recipient:{}", p.id), title, subtitle, checked: true }
-                    } else {
-                        OwnedItem::Text { title, subtitle }
-                    }
-                };
-                if let Some(candidate) = state.candidate(&p.id) {
-                    let changed = state.trusted_peers.contains_key(&p.id);
-                    owned.push(OwnedItem::Button {
-                        id: verify_id(&p.id, &candidate.identity.fingerprint),
-                        title: format!("{name} · {}", if changed { "new key" } else { "not verified" }),
-                        subtitle: shown(&candidate.identity.fingerprint),
-                        label: "Verify".into(),
-                    });
-                    if chosen && !last {
-                        owned.push(OwnedItem::Button {
-                            id: format!("leave:{}", p.id),
-                            title: format!("{name} · selected"),
-                            subtitle: String::new(),
-                            label: "Leave out".into(),
-                        });
-                    }
-                } else if let Some(peer) = state.trusted_peers.get(&p.id) {
-                    if peer.key_changed {
-                        owned.push(unusable(format!("{name} · key changed"), "Waiting for their new key".into()));
-                    } else if group && !last {
-                        owned.push(OwnedItem::Switch {
-                            id: format!("recipient:{}", p.id),
-                            title: name,
-                            subtitle: shown(&peer.identity.fingerprint),
-                            checked: chosen,
-                        });
-                    } else {
-                        // The last chosen stays until another is: no switch.
-                        owned.push(OwnedItem::Text {
-                            title: format!("{name} · {}", if last { "only recipient" } else { "verified" }),
-                            subtitle: shown(&peer.identity.fingerprint),
-                        });
-                    }
-                } else {
-                    owned.push(unusable(format!("{name} · no key yet"), String::new()));
-                }
-            }
-            if let Some(label) = member_more(page, total) {
-                owned.push(OwnedItem::Button {
-                    id: "page:next".into(),
-                    title: format!("{}–{} of {total}", range.start + 1, range.end),
-                    subtitle: String::new(),
-                    label: label.into(),
-                });
-            }
-        }
-
-        if let Ok(public) = state.identity.public(&user.to_string()) {
-            owned.push(OwnedItem::Section { title: "Your key".into() });
-            owned.push(OwnedItem::Button {
-                id: "announce".into(),
-                title: "Fingerprint".into(),
-                subtitle: shown(&public.fingerprint),
-                label: "Share".into(),
-            });
-        }
-        owned
-    }
-
-    fn publish_readiness(&self, readiness: Result<u64>) {
-        {
-            let mut last = self.settings_readiness.lock().unwrap_or_else(PoisonError::into_inner);
-            if *last == Some(readiness) {
-                return;
-            }
-            *last = Some(readiness);
-        }
-        match readiness {
-            Ok(_) => self.publish(),
+        let mut notices = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = notices.get(user, channel).is_some_and(|notice| notice.refused);
+        match &result {
+            Ok(_) if !said => return result.ok(),
+            Ok(_) => notices.set(user, channel, "", false),
             Err(reason) => {
-                // Said once for each reason: without it nothing but the
-                // settings page tells why the lock is missing.
-                self.host.log(LogLevel::INFO, reason);
-                if let Ok(settings) = self.host.settings() {
-                    let _ = settings.publish_page("Secure Messaging", "End-to-end encrypted conversations");
-                    let mut items = vec![SettingsItem::Text {
-                        title: "Waiting for the secure reader",
-                        subtitle: reason,
-                    }];
-                    add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
-                    let _ = settings.set_items(&items);
-                }
+                self.host.log(LogLevel::WARN, reason);
+                notices.set(user, channel, if waits { "" } else { *reason }, true);
             }
         }
-    }
-
-    fn publish(&self) {
-        let Ok(settings) = self.host.settings() else {
-            return;
-        };
-        let feedback = self
-            .feedback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let _ = settings.publish_page(
-            "Secure Messaging",
-            "Use the lock in a DM or group DM to encrypt outgoing messages and attachments and verify recipients.",
-        );
-        let fingerprint = self.fingerprint().unwrap_or_else(|error| error.to_owned());
-        let slot = self.lock();
-        let links = slot.as_ref().map(|account| (format!("link_previews:{}", account.user), account.state.link_previews));
-        let import_hint = match slot.as_ref().map(|account| &account.legacy_status) {
-            Some(LegacyVaultStatus::NeedsHardware(provider)) if provider == "onekey" => {
-                "Connect your OneKey to import"
-            }
-            Some(LegacyVaultStatus::NeedsHardware(_)) => {
-                "Confirm with your security key to import"
-            }
-            _ => {
-                "Identity, trusted keys and conversation settings"
-            }
-        };
-        let previews = slot.as_ref().map(|a| (format!("previews:{}", a.user), a.state.notification_previews));
-        drop(slot);
-        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
-        let conversation = focus.map(|channel| {
-            let status = self.status(channel);
-            let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
-            let name = menu_conversation_name(channels.get(&channel), channel);
-            (status, format!("Last conversation · {name}"))
-        });
-        let mut items = vec![
-            SettingsItem::Section {
-                title: "Identity",
-                subtitle: "",
-            },
-            SettingsItem::Text {
-                title: "Your fingerprint",
-                subtitle: &fingerprint,
-            },
-            SettingsItem::Button {
-                id: "onekey",
-                title: "OneKey identity",
-                subtitle: "Quit OneKey Desktop, then confirm on the device",
-                label: "Set up OneKey",
-            },
-            SettingsItem::Button {
-                id: "import",
-                title: "Previous ProtonnCord vault",
-                subtitle: import_hint,
-                label: "Import keys",
-            },
-            SettingsItem::Section {
-                title: "Links",
-                subtitle: "",
-            },
-            match &links {
-                Some((id, checked)) => SettingsItem::Switch {
-                    id,
-                    title: "Link previews",
-                    subtitle: LINK_PREVIEWS_NOTE,
-                    checked: *checked,
-                },
-                None => SettingsItem::Text {
-                    title: "Link previews",
-                    subtitle: "Waiting for this account's vault",
-                },
-            },
-            SettingsItem::Section {
-                title: "Windows notifications",
-                subtitle: "",
-            },
-            self.preview_setting(previews.as_ref()),
-        ];
-        if conversation.is_some() || !feedback.is_empty() {
-            items.push(SettingsItem::Section {
-                title: "Activity",
-                subtitle: "",
-            });
-        }
-        if let Some((status, name)) = &conversation {
-            // Settings has no channel-bound events. Change protection from the
-            // lock in the intended DM, where the action carries the channel ID.
-            items.push(SettingsItem::Text {
-                title: name,
-                subtitle: status_text(*status),
-            });
-        }
-        if !feedback.is_empty() {
-            items.push(SettingsItem::Text {
-                title: "Last action",
-                subtitle: &feedback,
-            });
-        }
-        add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
-        let _ = settings.set_items(&items);
+        drop(notices);
         self.publish_composer();
+        self.publish_composer_menu(channel);
+        result.ok()
     }
 }
 
@@ -2174,6 +1807,15 @@ impl DiscordMessage {
     }
 }
 
+/// Whether everyone an edit of `envelope` would be sealed for could read it
+/// already. An edit carries the message's attachment keys, so it must never
+/// reach someone who was selected only later.
+fn already_readable(state: &State, channel: &str, envelope: &pcem::Envelope) -> bool {
+    state.conversations.get(channel).is_some_and(|chat| {
+        chat.selected_recipients.iter().all(|peer| envelope.recipient_ids().any(|id| id == peer.user_id))
+    })
+}
+
 /// The text of `local`'s own message `message` of `channel`, which holds
 /// envelope `wire`, as the user wrote it: without the placeholders its files
 /// and stickers are drawn with. None for a message `Account::seal_edit` would
@@ -2192,7 +1834,7 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
         created: (message >> 22) + 1_420_070_400_000,
         edited: None,
     };
-    if !state.check_row(&mut input, &envelope) {
+    if state.live_conflict(message, &envelope, wire) || !state.check_row(&mut input, &envelope) {
         return None;
     }
     let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
@@ -2224,15 +1866,11 @@ fn inline_label(wire: &str) -> Option<String> {
         return None;
     }
     Some(if wire.starts_with(pcem::ANNOUNCEMENT) {
-        "🔑 Shared a Secure Messaging key"
+        "🔑 Shared a key"
     } else {
         "🔒 Encrypted message"
     }.to_owned())
 }
-
-/// What the link previews switch does, as the old client's "Link and GIF
-/// previews" says it.
-const LINK_PREVIEWS_NOTE: &str = "Sends the links in messages you open to Discord, which makes their previews";
 
 /// `row` with its links' previews asked for: the host sends the links in
 /// its text to Discord's link preview service.
@@ -2276,6 +1914,41 @@ fn toned_row(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32, tone
     })
 }
 
+/// Whether the key `local` uses now is among `messages`.
+fn own_key_posted(state: &State, local: &str, messages: &[DiscordMessage]) -> bool {
+    let Ok(own) = state.identity.public(local) else { return false };
+    messages
+        .iter()
+        .filter(|message| message.author.id == local && message.content.starts_with(pcem::ANNOUNCEMENT))
+        .any(|message| {
+            pcem::verify_announcement(&message.content, local).is_ok_and(|(key, _)| key.fingerprint == own.fingerprint)
+        })
+}
+
+/// Whether each of `members` encrypted one of `opened`, messages of
+/// `channel`, to the key the account uses now: they have it.
+fn all_have_key(state: &State, local: &str, channel: &str, members: &[String], opened: &[DiscordMessage]) -> bool {
+    members.iter().all(|id| {
+        opened.iter().any(|message| {
+            message.author.id == *id && state.sealed_to_current_key(local, channel, id, &message.content)
+        })
+    })
+}
+
+/// The row of an envelope that cannot be read, and why.
+fn closed_row(why: state::Closed) -> String {
+    use state::Closed;
+    let why = match why {
+        Closed::Damaged => "altered",
+        Closed::OwnOtherKey => "sent with another key of yours",
+        Closed::Unverified => "their key is not verified",
+        Closed::UnknownKey => "their new key is not verified",
+        Closed::NotForYou => "not for you",
+        Closed::OtherKeyOfYours => "for another key of yours",
+    };
+    serde_json::json!({ "text": format!("🔒 Encrypted message · *{why}*"), "row_only": true }).to_string()
+}
+
 /// What a message row's envelope is to the account.
 enum Row {
     /// The plaintext of the message the row's author posted there.
@@ -2288,7 +1961,7 @@ enum Row {
 
 /// Shown on the row of a `Row::Misplaced` envelope, whose plaintext is not.
 const MISPLACED: &str =
-    "⚠️ Not shown: this encrypted message was not written here by this person. It may be a copy of someone else's message.";
+    "⚠️ An encrypted message copied from somewhere else";
 
 /// Opens `wire` as message `message` posted by `author` in `channel` with
 /// the keys of the account Phoenix shows, `shown`, or else of another
@@ -2321,7 +1994,8 @@ fn open_as_any(
 /// if the account cannot open it as anything.
 fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64, wire: &str) -> Option<Row> {
     match open_exact_row(state, local, channel, author, message, wire) {
-        Some(plain) => Some(Row::Opened(plain)),
+        Some((envelope, plain)) if state.claim_row(message, &envelope, wire) => Some(Row::Opened(plain)),
+        Some(_) => Some(Row::Misplaced),
         None => opens_elsewhere(state, local, channel, wire).then_some(Row::Misplaced),
     }
 }
@@ -2335,7 +2009,7 @@ fn open_exact_row(
     author: &str,
     message: u64,
     wire: &str,
-) -> Option<zeroize::Zeroizing<String>> {
+) -> Option<(pcem::Envelope, zeroize::Zeroizing<String>)> {
     let cid = channel.to_string();
     let id = message.to_string();
     let envelope = pcem::Envelope::parse(wire, &cid, author).ok()?;
@@ -2351,25 +2025,34 @@ fn open_exact_row(
     if !state.check_row(&mut input, &envelope) {
         return None;
     }
-    state.open_message(local, &input, &envelope).ok().map(zeroize::Zeroizing::new)
+    let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
+    Some((envelope, plain))
 }
 
 /// Distinguish a misplaced copy from unknown ciphertext for the warning.
 /// Never return plaintext found under a different author or channel.
 fn opens_elsewhere(state: &State, local: &str, hint: u64, text: &str) -> bool {
-    let hint = (hint != 0).then(|| hint.to_string());
-    let channels = hint
-        .iter()
-        .chain(state.conversations.keys().filter(|c| Some(*c) != hint.as_ref()));
-    for channel in channels {
-        // PCEM2/3 omit the author from the wire, so the signing key picks
-        // who to try; PCEM1 names its author.
-        let senders = match pcem::Envelope::parse(text, channel, local) {
-            Ok(probe) => state.senders(local, probe.fingerprint()),
-            Err(_) => std::iter::once(local.to_owned())
-                .chain(state.trusted_peers.keys().cloned())
-                .collect(),
-        };
+    if !pcem::is_wire(text) || text.starts_with(pcem::ANNOUNCEMENT) { return false; }
+    let hint = hint.to_string();
+    // Legacy messages name their original context. Compact messages omit
+    // it, but we only need to look up the signing fingerprint once.
+    let legacy = text.strip_prefix("PCEM1:");
+    let (senders, original) = if let Some(json) = legacy {
+        #[derive(Deserialize)]
+        struct Context { c: String, s: String }
+        let Ok(ctx) = serde_json::from_str::<Context>(json) else { return false };
+        if ctx.c != hint && !state.conversations.contains_key(&ctx.c) { return false; }
+        (vec![ctx.s], Some(ctx.c))
+    } else {
+        let Ok(probe) = pcem::Envelope::parse(text, &hint, local) else { return false };
+        let senders = state.senders(local, probe.fingerprint());
+        if senders.is_empty() {
+            return false;
+        }
+        (senders, None)
+    };
+    let channels = std::iter::once(&hint).chain(state.conversations.keys().filter(|c| **c != hint));
+    for channel in channels.filter(|c| original.as_ref().is_none_or(|id| id == *c)) {
         for author in &senders {
             let Ok(envelope) = pcem::Envelope::parse(text, channel, author) else {
                 continue;
@@ -2508,15 +2191,19 @@ fn menu_name(name: &str) -> String {
     name
 }
 
-fn menu_conversation_name(meta: Option<&ChannelMeta>, channel: u64) -> String {
-    match meta {
-        Some(m) if m.group => m
-            .name
-            .as_deref()
-            .map(menu_name)
-            .unwrap_or_else(|| format!("Group DM {channel}")),
-        Some(m) if m.participants.len() == 1 => menu_name(&m.participants[0].name),
-        _ => format!("Conversation {channel}"),
+/// The name under the menu's title: the other person's, or the group's. A
+/// group without one goes by its members, as Discord shows it.
+fn menu_conversation_name(meta: &ChannelMeta) -> String {
+    if !meta.group {
+        return meta.participants.first().map(|peer| menu_name(&peer.name)).unwrap_or_default();
+    }
+    match &meta.name {
+        Some(name) => menu_name(name),
+        None => {
+            // Without the handles, which tell two members apart in the list.
+            let names: Vec<_> = meta.participants.iter().map(|p| p.name.split(" (@").next().unwrap_or(&p.name)).collect();
+            menu_name(&names.join(", "))
+        }
     }
 }
 
@@ -2540,51 +2227,24 @@ fn verify_target(id: &str) -> Option<(&str, &str)> {
 /// the clicked button showed. A newer announcement can replace the candidate
 /// between the menu being drawn and the click; that key was never reviewed.
 fn verify_shown(state: &mut State, peer: &str, shown: &str) -> Result<()> {
+    let is_shown = |key: &str| shown.len() == VERIFY_TAG && key.starts_with(shown);
+    if state.trusted_peers.get(peer).is_some_and(|known| !known.key_changed && is_shown(&known.identity.fingerprint)) {
+        // The first of two clicks did it.
+        return Ok(());
+    }
     let expected = state
         .candidate(peer)
         .map(|c| c.identity.fingerprint.clone())
-        .ok_or("No recent key announcement from that user")?;
-    if shown.len() != VERIFY_TAG || !expected.starts_with(shown) {
-        return Err("That key changed. Check the new fingerprint, then verify again");
+        .ok_or("Ask them to share their key again")?;
+    if !is_shown(&expected) {
+        return Err("They shared a newer key. Check that one");
     }
     state.verify(peer, &expected)
-}
-
-/// The members a menu's page `page` lists, of `total`.
-fn member_range(page: usize, total: usize) -> std::ops::Range<usize> {
-    let start = page.saturating_mul(MEMBERS_PER_PAGE).min(total);
-    start..start.saturating_add(MEMBERS_PER_PAGE).min(total)
-}
-
-/// What the button that turns the page says, where there is more than one
-/// page: the last page's goes back to the first.
-fn member_more(page: usize, total: usize) -> Option<&'static str> {
-    let pages = total.div_ceil(MEMBERS_PER_PAGE);
-    (pages > 1).then(|| if page + 1 < pages { "Next" } else { "First" })
 }
 
 #[cfg(test)]
 mod inline_tests {
     use super::*;
-
-    #[test]
-    fn display_failures_preserve_vault_status_and_explain_what_to_check() {
-        use protoncord_phoenix_api::{CONFLICT, DENIED, ERROR, OK, UNSUPPORTED};
-
-        let cases = [(UNSUPPORTED, "Check for updates"), (DENIED, "Message display"), (CONFLICT, "Plugins"), (ERROR, "logs")];
-        for (status, action) in cases {
-            let mut items = vec![SettingsItem::Text { title: "Waiting", subtitle: "Opening vault" }];
-            add_display_warning(status, &mut items);
-            assert!(matches!(items.as_slice(), [
-                SettingsItem::Text { title, subtitle },
-                SettingsItem::Text { title: "Waiting", subtitle: "Opening vault" },
-            ] if title.contains("Encrypted messages") && subtitle.contains(action)));
-        }
-
-        let mut ready = vec![SettingsItem::Section { title: "Identity", subtitle: "" }];
-        add_display_warning(OK, &mut ready);
-        assert!(matches!(ready.as_slice(), [SettingsItem::Section { title: "Identity", .. }]));
-    }
 
     #[test]
     fn a_row_asks_for_link_previews_only_when_its_account_wants_them() {
@@ -2615,7 +2275,7 @@ mod inline_tests {
         let wire = pcem::encrypt(&alice, ALICE, CHANNEL, &[bob], secret, &[], pcem::now(), 1).unwrap();
         assert_eq!(inline_label(&wire).as_deref(), Some("🔒 Encrypted message"));
         assert_eq!(inline_label(&pcem::announce(&alice, ALICE).unwrap()).as_deref(),
-            Some("🔑 Shared a Secure Messaging key"));
+            Some("🔑 Shared a key"));
         assert_eq!(inline_label("PCEK1:ordinary text"), None);
         assert_eq!(inline_label("PCEM3:ordinary text"), None);
         for files in [None, Some(vec![serde_json::json!({"filename": "a.txt"})])] {
@@ -2661,6 +2321,46 @@ mod inline_tests {
         let mallory = identity();
         let forged = pcem::encrypt(&mallory, MALLORY, CHANNEL, &[alice], "trust me", &[], now, 1).unwrap();
         assert!(row(channel, MALLORY, &forged).is_none());
+    }
+
+    #[test]
+    fn concurrent_rows_claim_one_message_even_before_history() {
+        let now = pcem::now();
+        let mut state = State::new(identity());
+        let peer = identity().public(BOB).unwrap();
+        state.observe_announcement(peer.clone(), now, now, now);
+        state.verify(BOB, &peer.fingerprint).unwrap();
+        state.enable_chat(CHANNEL, Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] }).unwrap();
+        let wire = pcem::encrypt(&state.identity, ALICE, CHANNEL, &[peer], "test", &[], now, 1).unwrap();
+        state.send_counter = 1;
+        let channel = CHANNEL.parse().unwrap();
+        let first = ((now - 1_420_070_400_000) << 22) | 1;
+        let second = first + 1;
+        let copy = state.clone();
+        let opened = |s: &State, id| matches!(open_row(s, ALICE, channel, ALICE, id, &wire), Some(Row::Opened(_)));
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| opened(&state, first));
+            let b = scope.spawn(|| opened(&copy, second));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(opened(&state, first), a);
+        assert_eq!(opened(&state, second), b);
+        assert_eq!(editable_text(&state, ALICE, CHANNEL, first, &wire).is_some(), a);
+        assert_eq!(editable_text(&state, ALICE, CHANNEL, second, &wire).is_some(), b);
+    }
+
+    #[test]
+    fn identical_page_cache_is_scoped_by_roster_channel_and_time() {
+        let mut requests = HistoryRequests::default();
+        let peers = vec![BOB.to_owned()];
+        requests.verified = Some((1, [3; 32], peers.clone(), Instant::now()));
+        assert!(requests.unchanged(1, &[3; 32], &peers));
+        assert!(!requests.unchanged(1, &[4; 32], &peers));
+        assert!(!requests.unchanged(2, &[3; 32], &peers));
+        assert!(!requests.unchanged(1, &[3; 32], &[]));
+        requests.verified.as_mut().unwrap().3 -= Duration::from_secs(61);
+        assert!(!requests.unchanged(1, &[3; 32], &peers));
     }
 
     #[test]
@@ -2736,31 +2436,15 @@ mod menu_tests {
     use super::*;
 
     #[test]
-    fn history_polls_rotate_without_spending_a_review_slot_on_focus() {
+    fn a_conversations_page_is_asked_for_once_at_a_time() {
         let mut requests = HistoryRequests::default();
-        let mut chats: BTreeMap<_, _> = (1..=8).map(|id| (id.to_string(), ())).collect();
-        let ids = |values: &[u64]| values.iter().map(u64::to_string).collect::<BTreeSet<_>>();
-        let review = |id: &str| id != "4";
-        assert_eq!(requests.poll_channels(&chats, Some(2), review), ids(&[1, 2, 3, 5]));
-        chats.remove("5");
-        assert_eq!(requests.poll_channels(&chats, Some(2), review), ids(&[2, 6, 7, 8]));
-        assert_eq!(requests.poll_channels(&chats, None, review), ids(&[1, 2, 3]));
-        assert_eq!(requests.poll_channels(&chats, Some(9), |_| false), ids(&[9]));
-        assert_eq!(requests.poll_channels(&chats, None, |id| id == "1"), ids(&[1]));
-    }
-
-    #[test]
-    fn late_history_reply_cannot_replace_or_clear_the_readers_page() {
-        let mut requests = HistoryRequests::default();
-        let poll = requests.start(17, true).unwrap();
-        let reader = requests.start(17, false).unwrap();
-        let other_chat = requests.start(18, true).unwrap();
-        assert!(!requests.finish(17, &poll));
-        assert!(requests.start(17, true).is_none());
+        let first = requests.start(17).unwrap();
+        let other_chat = requests.start(18).unwrap();
+        assert!(requests.start(17).is_none());
         assert!(requests.finish(18, &other_chat));
-        assert!(requests.finish(17, &reader));
-        let next = requests.start(17, true).unwrap();
-        assert!(!requests.finish(17, &reader));
+        assert!(requests.finish(17, &first));
+        let next = requests.start(17).unwrap();
+        assert!(!requests.finish(17, &first), "a late reply counts for no other request");
         assert!(requests.finish(17, &next));
     }
 
@@ -2792,15 +2476,8 @@ mod menu_tests {
         let (peer, shown) = verify_target(&id).unwrap();
         verify_shown(&mut state, peer, shown).unwrap();
         assert_eq!(state.trusted_peers[BOB].identity.fingerprint, second.fingerprint);
-    }
-
-    #[test]
-    fn member_pages_go_round() {
-        assert_eq!((member_range(0, 0), member_more(0, 0)), (0..0, None));
-        assert_eq!((member_range(0, 4), member_more(0, 4)), (0..4, None));
-        assert_eq!((member_range(0, 9), member_more(0, 9)), (0..4, Some("Next")));
-        assert_eq!((member_range(1, 9), member_more(1, 9)), (4..8, Some("Next")));
-        assert_eq!((member_range(2, 9), member_more(2, 9)), (8..9, Some("First")));
+        verify_shown(&mut state, peer, shown).expect("a second click asks for what is so already");
+        assert!(verify_shown(&mut state, BOB, &first.fingerprint[..VERIFY_TAG]).is_err());
     }
 
     #[test]
@@ -2896,7 +2573,11 @@ mod menu_tests {
         assert!(cache.get(43, 999999999999999999).is_some());
         assert_eq!(cache.order.len(), 1);
         assert!(!cache.needs_latest(42));
+        let before = cache.epoch;
+        cache.in_flight.insert(42, Default::default());
         cache.clear();
+        assert_ne!(cache.epoch, before);
+        assert!(cache.in_flight.is_empty());
         assert!(cache.get(42, 999999999999999999).is_none());
         assert!(cache.needs_latest(42));
     }
@@ -2953,19 +2634,22 @@ impl Plugin for SecureMessaging {
                 data: host.data_dir()?,
                 account: Mutex::new(None),
                 keys: Arc::default(),
-                feedback: Mutex::new(String::new()),
+                notices: Default::default(),
+                locks: Default::default(),
+                open_menu: Default::default(),
+                lacking: Default::default(),
+                polls: AtomicU32::new(0),
                 settings_readiness: Mutex::new(None),
                 hardware_pending: AtomicBool::new(false),
                 projector_status: AtomicI32::new(protoncord_phoenix_api::UNSUPPORTED),
                 preview_status: AtomicI32::new(protoncord_phoenix_api::UNSUPPORTED),
-                focus: Mutex::new(None),
-                member_page: Mutex::new(BTreeMap::new()),
                 channels: Mutex::new(BTreeMap::new()),
                 attachment_cache: Mutex::new(AttachmentMetaCache::default()),
                 recent_sent: Mutex::new(RecentSentBundles::default()),
                 files: Mutex::new(files::FileJobs::default()),
                 files_ready: Condvar::new(),
                 announced: Mutex::new(keycard::Announcements::default()),
+                closed: Default::default(),
                 this: Mutex::new(std::sync::Weak::new()),
             }),
             poller: None,
@@ -3008,13 +2692,8 @@ impl Plugin for SecureMessaging {
             .messaging
             .set_file_sealer(move |user, channel, text, files| {
                 let shared = sealing.upgrade()?;
-                match shared.seal_files(user, channel, text, files) {
-                    Ok(sealed) => Some(sealed),
-                    Err(error) => {
-                        shared.report(Err(error));
-                        None
-                    }
-                }
+                let result = shared.check_destination(user, channel).and_then(|target| shared.seal_files(target, text, files));
+                shared.sent(user, channel, result)
             })
             .is_err()
         {
@@ -3029,13 +2708,8 @@ impl Plugin for SecureMessaging {
             .messaging
             .set_forwarder(move |user, destination, source| {
                 let shared = forwarding.upgrade()?;
-                match shared.seal_forward(user, destination, source) {
-                    Ok(sealed) => Some(sealed),
-                    Err(error) => {
-                        shared.report(Err(error));
-                        None
-                    }
-                }
+                let result = shared.seal_forward(user, destination, source);
+                shared.sent(user, destination, result)
             })
             .is_err()
         {
@@ -3078,7 +2752,7 @@ impl Plugin for SecureMessaging {
         }
         // Register the UI immediately. Opening the vault and constructing its
         // account-specific controls belongs to the existing background poll.
-        self.shared.publish_readiness(Err("Opening the account vault…"));
+        self.shared.publish_readiness(Err(OPENING));
         let shared = self.shared.clone();
         self.poller = Some(self.shared.host.tasks()?.every(
             Duration::from_millis(100),
@@ -3106,16 +2780,16 @@ impl Plugin for SecureMessaging {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.shared
-            .files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        // The host forgets every row of a plugin that stops.
+        let _ = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.shared
             .announced
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.shared.closed.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.shared.notices.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        *self.shared.open_menu.lock().unwrap_or_else(PoisonError::into_inner) = menu::Open::default();
         *self.shared.lock() = None;
         self.shared.keys.clear();
         Ok(())
@@ -3126,6 +2800,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.11",
+    version: "0.4.12",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

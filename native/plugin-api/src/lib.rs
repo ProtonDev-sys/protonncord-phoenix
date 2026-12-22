@@ -336,6 +336,9 @@ pub const COMPOSER_DANGER: u32 = 4;
 /// in a server's channels. New in 1.9: an earlier 1.9 host returns
 /// `UNSUPPORTED` for it, so set the state again without it.
 pub const COMPOSER_DMS_ONLY: u32 = 0x100;
+/// Opt into a final event when a composer menu closes or is replaced.
+pub const COMPOSER_NOTIFY_CLOSE: u32 = 0x200;
+pub const COMPOSER_CLOSED_EVENT_ID: &str = "composer:closed";
 /// The item ID composer button clicks are sent with.
 pub const COMPOSER_EVENT_ID: &str = "composer";
 

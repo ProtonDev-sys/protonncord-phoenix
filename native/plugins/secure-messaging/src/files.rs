@@ -27,7 +27,14 @@ const MOST_DONE: usize = 256;
 
 /// A row's files: its conversation, its message and its bundle's
 /// commitment, so an edit that sends new files is opened anew.
-pub(crate) type FileKey = (u64, u64, [u8; 32]);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FileKey {
+    /// `FileJobs::epoch` when it was asked for.
+    epoch: u64,
+    channel: u64,
+    message: u64,
+    root: [u8; 32],
+}
 
 /// What opening a row's files came to.
 pub(crate) enum Finished {
@@ -68,17 +75,47 @@ enum Task {
 
 #[derive(Default)]
 pub(crate) struct FileJobs {
+    /// Counts `clear`: after one, the same files may be asked for again
+    /// before the first download returns, whose late result is not theirs.
+    epoch: u64,
     running: HashSet<FileKey>,
     done: VecDeque<(FileKey, Finished)>,
-    queue: VecDeque<Task>,
+    /// Rows whose Discord attachments are still to be looked up.
+    lookups: VecDeque<Arc<Job>>,
+    /// Files ready to be fetched.
+    downloads: VecDeque<(Arc<Job>, usize)>,
+    /// How many files were taken since the last lookup.
+    since_lookup: usize,
     workers: usize,
 }
 
 impl FileJobs {
-    pub(crate) fn clear(&mut self) {
-        self.running.clear();
+    /// Forgets every row. Those whose files were still being opened are
+    /// given back, conversation and message, to be asked for again: they
+    /// would say that they are being decrypted for ever.
+    #[must_use]
+    pub(crate) fn clear(&mut self) -> Vec<(u64, u64)> {
+        self.epoch = self.epoch.wrapping_add(1);
         self.done.clear();
-        self.queue.clear();
+        // Queued files still count down without being downloaded: the last
+        // one gives back what its siblings already opened.
+        self.lookups.clear();
+        self.running.drain().map(|key| (key.channel, key.message)).collect()
+    }
+
+    /// What a worker does next: the files of rows already looked up, so the
+    /// first of many rows shows before the last is looked up, with a lookup
+    /// every fourth turn, so large files do not hold up the other rows.
+    fn next(&mut self) -> Option<Task> {
+        if (self.downloads.is_empty() || self.since_lookup >= 3)
+            && let Some(job) = self.lookups.pop_front()
+        {
+            self.since_lookup = 0;
+            return Some(Task::Prepare(job));
+        }
+        let (job, index) = self.downloads.pop_front()?;
+        self.since_lookup += 1;
+        Some(Task::Open(job, index))
     }
 
     fn finish(&mut self, key: FileKey, result: Finished) -> bool {
@@ -125,10 +162,10 @@ fn failed_row(message: u64, text: String, stickers: &[String], noun: &str, alter
     }
     let mut row = if altered {
         let was = if noun == "files" { "were" } else { "was" };
-        text.push_str(&format!("🔒 The encrypted {noun} {was} altered or damaged."));
+        text.push_str(&format!("🔒 The {noun} {was} altered or damaged."));
         serde_json::json!({ "tone": "danger" })
     } else {
-        text.push_str(&format!("🔒 Could not open the encrypted {noun}. Retry from the message menu."));
+        text.push_str(&format!("🔒 Could not open the {noun}. Retry in the message's menu."));
         serde_json::json!({
             "tone": "warning",
             "menu": [{ "id": format!("{RETRY}{message}"), "label": format!("Retry opening {noun}") }],
@@ -143,8 +180,10 @@ fn failed_row(message: u64, text: String, stickers: &[String], noun: &str, alter
 
 /// The label of file `index` of `count` while it is opened.
 fn opening_label(index: usize, count: usize) -> String {
-    if count == 1 { "Decrypting file…".to_owned() } else { format!("Decrypting file {} of {count}…", index + 1) }
+    if count == 1 { OPENING_FILE.to_owned() } else { format!("Decrypting file {} of {count}…", index + 1) }
 }
+
+const OPENING_FILE: &str = "Decrypting file…";
 
 /// Discord may return attachments out of order. The detached text index
 /// belongs to the bundle, and only the remaining files get numbered cards.
@@ -200,7 +239,10 @@ fn opening_row(
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str("Decrypting attachments…");
+        match bundle.count() - usize::from(detached.is_some()) {
+            0 | 1 => text.push_str(OPENING_FILE),
+            count => text.push_str(&format!("Decrypting {count} files…")),
+        }
     }
     row_json(&with_stickers(text, stickers), quote.as_deref(), Some(cards.unwrap_or_default()), 0)
 }
@@ -220,10 +262,10 @@ impl Shared {
         detached: Option<usize>,
         history: Option<Vec<reader::RemoteFile>>,
     ) -> Option<String> {
-        let key = (channel, message, bundle.root_hash());
         let bundle = Arc::new(bundle);
         let finished = {
             let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = FileKey { epoch: jobs.epoch, channel, message, root: bundle.root_hash() };
             let finished = jobs.take(key);
             if finished.is_none() && jobs.running.insert(key) {
                 let job = Arc::new(Job {
@@ -239,6 +281,13 @@ impl Shared {
                     left: AtomicUsize::new(0),
                 });
                 self.queue(&mut jobs, Task::Prepare(job));
+                if jobs.workers == 0 {
+                    // No thread to open them could be started: offer Retry
+                    // instead of a row that says it is decrypting for ever.
+                    jobs.lookups.pop_back();
+                    jobs.running.remove(&key);
+                    return Some(failed_row(message, text, stickers, closed_noun(&bundle, detached), false));
+                }
             }
             finished
         };
@@ -258,7 +307,10 @@ impl Shared {
     }
 
     fn queue(&self, jobs: &mut FileJobs, task: Task) {
-        jobs.queue.push_back(task);
+        match task {
+            Task::Prepare(job) => jobs.lookups.push_back(job),
+            Task::Open(job, index) => jobs.downloads.push_back((job, index)),
+        }
         self.files_ready.notify_one();
         if jobs.workers < WORKERS {
             let shared = self.this.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -275,8 +327,8 @@ impl Shared {
         {
             let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
             if !jobs.finish(job.key, finished) {
-                // Cleared meanwhile: the account changed or the plugin
-                // stopped. The row is opened again when it is drawn.
+                // Cleared meanwhile: the account changed, and the row was
+                // asked for again then, or the plugin stopped.
                 return;
             }
         }
@@ -285,16 +337,26 @@ impl Shared {
 
     fn prepare(&self, job: Arc<Job>) {
         let channel = job.channel;
-        let cached = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).get(channel, job.message);
-        let rows = if job.attempt == 0 { cached.clone() } else { None }
-            .or_else(|| self.fetch_attachments_cached(channel, job.message, job.attempt > 0));
+        // Bind this lookup to the current account's metadata generation.
+        // A late response must not populate the next account's cache.
+        let (epoch, cached) = {
+            let cache = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            (cache.epoch, cache.get(channel, job.message))
+        };
+        if !self.files.lock().unwrap_or_else(PoisonError::into_inner).running.contains(&job.key) {
+            return;
+        }
+        let had_cached = cached.is_some();
+        let rows = cached
+            .filter(|_| job.attempt == 0)
+            .or_else(|| self.fetch_attachments_cached(epoch, channel, job.message, job.attempt > 0));
         let ordered = rows.as_deref().and_then(|rows| {
             reader::validate_and_order(&job.bundle, rows, channel)
                 .ok()
                 .map(|ordered| ordered.into_iter().map(|(id, row)| (id, row.clone())).collect::<Vec<_>>())
         });
         let Some(ordered) = ordered else {
-            if job.attempt == 0 && (cached.is_some() || rows.is_none()) {
+            if job.attempt == 0 && (had_cached || rows.is_none()) {
                 // An edit may have changed the bundle since the page was
                 // cached, or the lookup failed: look once more before the
                 // row offers Retry. A freshly fetched list that does not
@@ -309,11 +371,13 @@ impl Shared {
         *job.opened.lock().unwrap_or_else(PoisonError::into_inner) = (0..count).map(|_| None).collect();
         job.left.store(count, Ordering::Release);
         let _ = job.rows.set(ordered);
-        if rows != cached {
-            // A fresh list can also replace stale cards on the second attempt.
-            let _ = self.messaging.reproject(channel, job.message);
-        }
+        // The row is asked for again once its files are open, and only then: a
+        // second time could take the result first, and the other would start
+        // the download over.
         let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if !jobs.running.contains(&job.key) {
+            return;
+        }
         for index in 0..count {
             self.queue(&mut jobs, Task::Open(job.clone(), index));
         }
@@ -342,6 +406,9 @@ impl Shared {
 
     fn open_file(&self, job: Arc<Job>, index: usize) {
         let result = (|| {
+            if !self.files.lock().unwrap_or_else(PoisonError::into_inner).running.contains(&job.key) {
+                return Err(INVALID_STATE);
+            }
             let (id, row) = job.rows.get().and_then(|rows| rows.get(index)).ok_or(INVALID_STATE)?;
             // A bundle that cannot seal this file does not describe it.
             let sealed = job.bundle.sealed(&job.channel.to_string(), &job.author, index).map_err(|_| CONFLICT)?;
@@ -367,6 +434,9 @@ impl Shared {
                 let _ = self.messaging.discard_opened(file.handle);
             }
         };
+        if !self.files.lock().unwrap_or_else(PoisonError::into_inner).running.contains(&job.key) {
+            return discard(&opened);
+        }
         if opened.iter().any(|file| !matches!(file, Some(Ok(_)))) {
             discard(&opened);
             // A download may work later; a file that was fetched and did not
@@ -510,7 +580,7 @@ fn work(shared: &Weak<Shared>) {
         let task = {
             let mut jobs = this.files.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if let Some(task) = jobs.queue.pop_front() {
+                if let Some(task) = jobs.next() {
                     break Some(task);
                 }
                 let (next, timeout) = this
@@ -518,7 +588,7 @@ fn work(shared: &Weak<Shared>) {
                     .wait_timeout(jobs, Duration::from_secs(30))
                     .unwrap_or_else(PoisonError::into_inner);
                 jobs = next;
-                if timeout.timed_out() && jobs.queue.is_empty() {
+                if timeout.timed_out() && jobs.lookups.is_empty() && jobs.downloads.is_empty() {
                     // Idle: give the thread, and its link to the host, back.
                     jobs.workers = jobs.workers.saturating_sub(1);
                     break None;
@@ -556,7 +626,7 @@ mod tests {
         // Files that are not what was sealed say so, and offer no Retry:
         // fetching them again cannot help.
         let altered: Value = serde_json::from_str(&failed_row(message, "hi".into(), &[], "file", true)).unwrap();
-        assert_eq!(altered["text"], "hi\n🔒 The encrypted file was altered or damaged.");
+        assert_eq!(altered["text"], "hi\n🔒 The file was altered or damaged.");
         assert_eq!(altered["tone"], "danger");
         assert_eq!(altered["attachments"], serde_json::json!([]));
         assert!(altered.get("menu").is_none());
@@ -576,7 +646,7 @@ mod tests {
     #[test]
     fn consuming_results_keeps_the_queue_bounded_across_retries() {
         let mut jobs = FileJobs::default();
-        let key = (1, 2, [3; 32]);
+        let key = FileKey { epoch: jobs.epoch, channel: 1, message: 2, root: [3; 32] };
         for _ in 0..MOST_DONE * 2 {
             assert!(jobs.running.insert(key));
             assert!(jobs.finish(key, Finished::Failed { altered: false }));
@@ -584,15 +654,45 @@ mod tests {
         }
         assert!(jobs.done.is_empty());
         for i in 0..=MOST_DONE {
-            let key = (1, i as u64, [3; 32]);
+            let key = FileKey { message: i as u64, ..key };
             jobs.running.insert(key);
             assert!(jobs.finish(key, Finished::Failed { altered: false }));
         }
-        assert!(jobs.take((1, 0, [3; 32])).is_none());
+        assert!(jobs.take(FileKey { message: 0, ..key }).is_none());
         assert_eq!(jobs.done.len(), MOST_DONE);
-        jobs.clear();
+        jobs.running.insert(key);
+        assert_eq!(jobs.clear(), [(1, 2)], "a row still being opened is asked for again");
         assert!(!jobs.finish(key, Finished::Failed { altered: false }));
         assert!(jobs.done.is_empty());
+    }
+
+    #[test]
+    fn files_are_fetched_before_more_rows_are_looked_up_without_holding_them_up() {
+        use pcem::attachment::{self, File};
+        let file = File { name: "a.txt", mime: "text/plain", data: b"hello", spoiler: false };
+        let (wire, _) = attachment::seal("1250000000000000001", "1250000000000000002", "", &[file]).unwrap();
+        let bundle = attachment::parse(&wire).unwrap().bundle.unwrap();
+        let job = Arc::new(Job {
+            key: FileKey { epoch: 0, channel: 1, message: 2, root: bundle.root_hash() },
+            channel: 1,
+            message: 2,
+            author: "a".into(),
+            bundle: Arc::new(bundle),
+            detached: None,
+            attempt: 0,
+            rows: OnceLock::new(),
+            opened: Mutex::new(Vec::new()),
+            left: AtomicUsize::new(0),
+        });
+        let mut jobs = FileJobs::default();
+        jobs.lookups.push_back(job.clone());
+        jobs.downloads.extend((0..4).map(|index| (job.clone(), index)));
+        for _ in 0..3 {
+            assert!(matches!(jobs.next(), Some(Task::Open(..))));
+        }
+        assert!(matches!(jobs.next(), Some(Task::Prepare(_))));
+        assert!(matches!(jobs.next(), Some(Task::Open(..))));
+        assert!(jobs.next().is_none());
     }
 
     #[test]
@@ -628,7 +728,7 @@ mod tests {
         let waiting = loading(None);
         assert_eq!(waiting["replace_attachments"], true);
         assert_eq!(waiting["attachments"], serde_json::json!([]));
-        assert_eq!(waiting["text"], "hi\nDecrypting attachments…");
+        assert_eq!(waiting["text"], "hi\nDecrypting 2 files…");
         let refreshed = loading(Some(&rows));
         assert_eq!(refreshed["text"], "hi");
         assert_eq!(refreshed["attachments"][0]["filename"], "Decrypting file 1 of 2…");
