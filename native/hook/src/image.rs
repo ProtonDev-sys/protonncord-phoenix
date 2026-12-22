@@ -1409,7 +1409,7 @@ impl Image {
                     }
                 }
             }
-                        for (needle, hits) in unique_needles.into_iter().zip(merged) {
+            for (needle, hits) in unique_needles.into_iter().zip(merged) {
                 strings_map.insert(needle.to_vec(), hits);
             }
         }

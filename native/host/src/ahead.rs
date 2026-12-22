@@ -20,9 +20,10 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::{
         FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+        FindNextChangeNotification,
     },
     System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, INFINITE, WaitForSingleObject},
 };
@@ -69,18 +70,31 @@ pub(crate) fn look(host: &Path, phoenix: &Path) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err(format!("the launcher ended with {status}")) }
 }
 
-/// Waits for a file of `folder` to change; `false` if that cannot be told.
-fn changed(folder: &Path) -> bool {
-    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the path ends with a zero; the handle is closed once waited on.
-    unsafe {
-        let change = FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
-        if change == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let waited = WaitForSingleObject(change, INFINITE);
-        FindCloseChangeNotification(change);
-        waited == WAIT_OBJECT_0
+/// Tells when files of a folder change, from when it is made on: a change
+/// while the last one is being looked into is not missed.
+struct Changes(HANDLE);
+
+impl Changes {
+    fn of(folder: &Path) -> Option<Self> {
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the path ends with a zero.
+        let handle = unsafe {
+            FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE)
+        };
+        (handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    /// Waits for the next change; `false` if that can no longer be told.
+    fn wait(&self) -> bool {
+        // SAFETY: the handle is open until this is dropped.
+        unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 && FindNextChangeNotification(self.0) != 0 }
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this one's own.
+        unsafe { FindCloseChangeNotification(self.0) };
     }
 }
 
@@ -91,18 +105,23 @@ pub(crate) fn watch() {
     let (Some(host), Ok(running)) = (crate::module_path(), std::env::current_exe()) else { return };
     let Some(root) = location::launcher_for(&running).and_then(|launcher| launcher.parent().map(Path::to_owned)) else { return };
     let _ = std::thread::Builder::new().name("protoncord-ahead".into()).stack_size(256 * 1024).spawn(move || {
+        let changes = Changes::of(&root.join("install-state"));
         let mut looked = running;
         loop {
             std::thread::sleep(SETTLE);
             if let Some(next) = location::integrated_in(&root).filter(|next| *next != looked) {
                 let version = location::integrated_version(&next).unwrap_or("the next build").to_owned();
                 match look(&host, &next) {
-                    Ok(()) => crate::log("startup", "INFO", &format!("Discord {version} was looked at ahead of its first start")),
+                    Ok(()) => {
+                        crate::log("startup", "INFO", &format!("Discord {version} was looked at ahead of its first start"));
+                        looked = next;
+                    }
+                    // Its files may still be on their way: the next change
+                    // has it looked at again.
                     Err(error) => crate::log("startup", "WARN", &format!("Discord {version} will be searched when it starts: {error}")),
                 }
-                looked = next;
             }
-            if !changed(&root.join("install-state")) {
+            if !changes.as_ref().is_some_and(Changes::wait) {
                 return;
             }
         }

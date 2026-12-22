@@ -686,7 +686,8 @@ pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
 }
 
 /// Formats a complete snapshot without touching disk, with what the image
-/// has [`remembered`](Image::remember). The worker writes it after startup. Never convert a bad address into a cached "not found".
+/// has [`remembered`](Image::remember). The worker writes it after startup.
+/// Never convert a bad address into a cached "not found".
 pub(crate) fn format(image: &Image, key: &str, sites: &Sites, checks: &str) -> Option<String> {
     let mut text = format!("{FORMAT}\nbuild {key}\nchecks {checks}\n");
     for (name, locations) in [
