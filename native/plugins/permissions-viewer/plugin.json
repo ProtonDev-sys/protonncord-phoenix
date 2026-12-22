@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["menus", "channels", "navigation", "desktop", "settings"],
   "permissions": { "discord": ["interface"], "account": ["conversations"], "desktop": ["dialogs"] },
-  "description": "Shows what roles allow, and which roles give someone each permission, from a server's or a person's menu.",
+  "description": "Shows what roles allow, from a server's or a person's menu.",
   "authors": ["ProtonnCord"],
   "tags": ["Roles", "Servers"],
   "settings": {

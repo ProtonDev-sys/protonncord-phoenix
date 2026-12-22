@@ -1,6 +1,6 @@
 # Bundled plugins
 
-The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched off. Turn one on under **ProtonnCord → Plugins**; its page lists the permissions it asks for. To write your own, see [the plugin API](plugin-api.md).
+The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched off. Turn one on under **ProtonnCord → Plugins**; one that asks for permissions shows them first. To write your own, see [the plugin API](plugin-api.md).
 
 ## Secure Messaging
 
@@ -10,7 +10,7 @@ For message text in desktop notifications, turn on **Text in notifications** in 
 
 ## Translate
 
-Open **ProtonnCord → Plugins → Translate → Settings** and save your OpenAI API key using **Save from clipboard**. The plugin encrypts saved credentials for your Windows account. `OPENAI_API_KEY` in the Phoenix process environment also works: it is one of the variables Translate's manifest asks to be started with.
+Open **ProtonnCord → Plugins → Translate** and save your OpenAI API key using **Save from clipboard**. The plugin encrypts saved credentials for your Windows account. `OPENAI_API_KEY` in the Phoenix process environment also works: it is one of the variables Translate's manifest asks to be started with.
 
 Right-click a text message and select **Translate** to display its translation in the message body. Select **Untranslate** to restore the original. Translations are session-local. The selected text goes to the configured provider. Secure Messaging conversations are excluded.
 
@@ -50,7 +50,7 @@ Every request ProtonnCord makes to Discord itself, for any plugin, goes one at a
 
 ## NoBlockedMessages
 
-Open **ProtonnCord → Plugins → NoBlockedMessages → Settings** to hide messages from blocked and ignored users completely instead of showing collapsed placeholders. It supports toggling ignored users, notification/unread suppression for collapsed users, AutoMod message exemptions, hiding replies to blocked/ignored users (when off, such a reply shows as an ordinary message, without the "Blocked message" header), default-hide vs. override-only mode, and configuring comma-separated override user IDs via the settings file or clipboard. Changes apply live without restarting Phoenix.
+Open **ProtonnCord → Plugins → NoBlockedMessages** to hide messages from blocked and ignored users completely instead of showing collapsed placeholders. It supports toggling ignored users, notification/unread suppression for collapsed users, AutoMod message exemptions, hiding replies to blocked/ignored users (when off, such a reply shows as an ordinary message, without the "Blocked message" header), default-hide vs. override-only mode, and configuring comma-separated override user IDs via the settings file or clipboard. Changes apply live without restarting Phoenix.
 
 ## NoTrack
 

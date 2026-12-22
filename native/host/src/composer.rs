@@ -1389,6 +1389,14 @@ fn visual_for(state: u32) -> (&'static str, [f32; 4]) {
     }
 }
 
+/// How large Phoenix draws its interface: 1 at its usual size.
+fn ui_scale(state: &State) -> f32 {
+    let Some((scale, key)) = state.ui_scale else { return 1.0 };
+    // SAFETY: the plan checked this is the call Phoenix makes here.
+    let scale = unsafe { scale(key) };
+    if scale.is_finite() && (0.5..=3.0).contains(&scale) { scale } else { 1.0 }
+}
+
 /// A square button `side` pixels wide holding one of Phoenix's icons,
 /// `size` pixels wide, called `name` to a screen reader. What a click on it
 /// does is still to be written at `state.clickable_on_click`.
@@ -1396,18 +1404,7 @@ fn visual_for(state: u32) -> (&'static str, [f32; 4]) {
 /// # Safety
 /// To be called where Phoenix draws, and `icon` one of its paths.
 unsafe fn icon_button(state: &State, id: &'static str, name: &str, icon: &'static str, (side, size): (f32, f32), hsla: [f32; 4]) -> Clickable {
-    let scale = state
-        .ui_scale
-        .map(|(scale, key)| {
-            // SAFETY: the plan checked this is the call Phoenix makes here.
-            let s = unsafe { scale(key) };
-            if s.is_finite() && (0.5..=3.0).contains(&s) {
-                s
-            } else {
-                1.0
-            }
-        })
-        .unwrap_or(1.0);
+    let scale = ui_scale(state);
     let mut name = SharedString::from_str(name);
     // SAFETY: all buffers are validated to fit Phoenix's located sizes and every
     // builder moves its input value into its `out` buffer.
@@ -1441,36 +1438,88 @@ unsafe fn icon_button(state: &State, id: &'static str, name: &str, icon: &'stati
     }
 }
 
-/// Adds one of Phoenix's icons, `size` pixels wide, to the `Div` at `row`:
-/// an arrow of a settings row, say. `on_click` is the `Rc<dyn Fn>` a click
-/// on it calls. `false`, with the row as it was, when the composer's
-/// builders were not found or Phoenix has no such icon.
+/// One of Phoenix's icons as a button to add to a `Div` of the settings'.
+pub(crate) struct IconButton<'a> {
+    /// The button's element ID.
+    pub(crate) id: &'static str,
+    /// What it is called to a screen reader.
+    pub(crate) name: &'a str,
+    /// Phoenix's name for the icon.
+    pub(crate) icon: &'a str,
+    /// How wide the button is, and the icon in it.
+    pub(crate) side: f32,
+    pub(crate) size: f32,
+    pub(crate) hsla: [f32; 4],
+}
+
+/// Whether [`add_icon`] can add the icon named `icon`: the composer's
+/// builders were found, and Phoenix has such an icon.
+pub(crate) fn has_icon(icon: &str) -> bool {
+    STATE.get().is_some() && icon_path(icon).is_some()
+}
+
+/// Whether [`add_area`] can add one.
+pub(crate) fn has_areas() -> bool {
+    STATE.get().is_some()
+}
+
+/// Adds `button` to the `Div` at `row`: an arrow of a settings row, say.
+/// `on_click` is the `Rc<dyn Fn>` a click on it calls. Nothing is added
+/// without [`has_icon`].
 ///
 /// # Safety
 /// `row` holds one of Phoenix's `Div`s, in a buffer of the settings', and
 /// this is called where Phoenix draws. `on_click` is the box and vtable of
 /// an `Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>`, moved into it.
-pub(crate) unsafe fn add_icon(
-    row: *mut u8,
-    (id, name): (&'static str, &str),
-    icon: &str,
-    size: f32,
-    hsla: [f32; 4],
-    on_click: impl FnOnce() -> (*mut c_void, *const c_void),
-) -> bool {
-    let (Some(state), Some(path)) = (STATE.get(), icon_path(icon)) else { return false };
-    let mut next = Div::new();
-    // SAFETY: as the caller promises; the row and the icon are moved into
-    // `next`, which then goes back where the row was.
+pub(crate) unsafe fn add_icon(row: *mut u8, button: &IconButton<'_>, on_click: impl FnOnce() -> (*mut c_void, *const c_void)) {
+    let (Some(state), Some(path)) = (STATE.get(), icon_path(button.icon)) else { return };
+    // SAFETY: as the caller promises.
     unsafe {
-        let mut button = icon_button(state, id, name, path, (size, size), hsla);
-        let (handler, vtable) = on_click();
-        button.write(state.clickable_on_click, handler);
-        button.write(state.clickable_on_click + 8, vtable);
+        let made = icon_button(state, button.id, button.name, path, (button.side, button.size), button.hsla);
+        add_clickable(state, row, made, on_click);
+    }
+}
+
+/// Adds a button with nothing drawn on it to the `Div` at `row`, `side`
+/// pixels each way where the row has the room: what takes the click for a
+/// card drawn over it. `name` is what a screen reader calls it, and the
+/// rest is as for [`add_icon`]. Nothing is added without [`has_areas`].
+///
+/// # Safety
+/// As for [`add_icon`].
+pub(crate) unsafe fn add_area(row: *mut u8, (id, name): (&'static str, &str), side: f32, on_click: impl FnOnce() -> (*mut c_void, *const c_void)) {
+    let Some(state) = STATE.get() else { return };
+    let scale = ui_scale(state);
+    let mut name = SharedString::from_str(name);
+    // SAFETY: as the caller promises; each builder moves its input into
+    // its `out` buffer.
+    unsafe {
+        let mut made = Clickable::new();
+        (state.clickable_new)(&raw mut made, id.as_ptr(), id.len(), &raw mut name);
+        let mut sized = Clickable::new();
+        (state.clickable_size)(&raw mut sized, &raw mut made, side * scale);
+        let mut rounded = Clickable::new();
+        (state.clickable_rounded)(&raw mut rounded, &raw mut sized, 10.0 * scale);
+        add_clickable(state, row, rounded, on_click);
+    }
+}
+
+/// Has `on_click` called for a click on `button`, and moves it into the
+/// `Div` at `row`.
+///
+/// # Safety
+/// As for [`add_icon`].
+unsafe fn add_clickable(state: &State, row: *mut u8, mut button: Clickable, on_click: impl FnOnce() -> (*mut c_void, *const c_void)) {
+    let (handler, vtable) = on_click();
+    button.write(state.clickable_on_click, handler);
+    button.write(state.clickable_on_click + 8, vtable);
+    let mut next = Div::new();
+    // SAFETY: the row and the button are moved into `next`, which then
+    // goes back where the row was.
+    unsafe {
         (state.div_child_clickable)(&raw mut next, row.cast::<Div>(), &raw mut button);
         std::ptr::copy_nonoverlapping(next.0.as_ptr(), row, state.div_size);
     }
-    true
 }
 
 fn build_button(

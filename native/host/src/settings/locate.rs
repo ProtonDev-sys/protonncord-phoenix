@@ -972,7 +972,7 @@ pub(crate) fn style_fields(image: &Image, function: usize) -> Result<StyleFields
         justify_content: find("justify_content")?.0,
         flex_grow: find("flex_grow")?.0,
         flex_shrink: find("flex_shrink")?.0,
-        min_size: find("min_size")?.0,
+        min_size: sized("min_size", 0x10)?,
     })
 }
 

@@ -700,7 +700,8 @@ mod tests {
         // `cmd` without arguments reads commands from its input as they come.
         let handle = start(owner, "cmd", &["/q", "/k", "prompt $g"], &[], b"echo first\r\n", &folder).unwrap();
         let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Long for a PC that is busy building: it ends as soon as it is read.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !String::from_utf8_lossy(&seen).contains("first") && Instant::now() < deadline {
             if let Ok(bytes) = read(owner, handle, Duration::from_millis(500), 1 << 20) {
                 seen.extend(bytes);

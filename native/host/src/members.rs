@@ -26,7 +26,8 @@
 //! inline with the same multiplier's global (see [`map_entry`]). 2.0.101989
 //! hashes the maps' keys with a copy of the hash taking the seed by value
 //! ([`VALUE_HASH`]), whose multiplier's global is not the ID hash's: the
-//! merge calls it, so the multiplier is read from it.
+//! merge calls it, so the multiplier is read from it. 2.0.102128 inlines the
+//! member lookup into the member update (see [`inlined_member_lookup`]).
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -856,6 +857,66 @@ fn member_lookup(image: &Image, function: usize) -> Option<(usize, usize)> {
     ((0x40..=0x400).contains(&size) && key + 8 <= size).then_some((size, key))
 }
 
+/// The member lookup inlined into the member update (2.0.102128), for a
+/// server whose bucket ends at `guild`: what [`member_lookup`] reads from a
+/// function of its own. The entries are loaded (`mov e, [guild - M + 8]`) and
+/// the one entry of a map of one is compared with the ID (`cmp id, [e + key]`).
+/// In a larger map the entry is found through the table: `imul i, i, size;
+/// cmp id, [e + i + key]`. The map's length, table, mask and hash seed are
+/// read from the same `guild - M`, where [`read_member`] reads them. Returns
+/// `(M, size, key)`, which every copy of the lookup must agree on.
+fn inlined_member_lookup(body: &[Instruction], guild: Register) -> Option<(usize, usize, usize)> {
+    // How far back from the bucket's end `mov r, [guild - back]` reads.
+    let back = |load: &Instruction| {
+        (load.code() == Code::Mov_r64_rm64 && is_mem(load) && load.memory_base() == guild).then(|| negative(load)).flatten()
+    };
+    let compared_id = |compare: &Instruction| match compare.code() {
+        Code::Cmp_r64_rm64 if compare.op1_kind() == OpKind::Memory => Some(compare.op0_register()),
+        Code::Cmp_rm64_r64 if compare.op0_kind() == OpKind::Memory => Some(compare.op1_register()),
+        _ => None,
+    };
+    let mut found = None;
+    for (index, hashed) in body.iter().enumerate() {
+        let Some(id) = compared_id(hashed) else { continue };
+        let (base, scaled) = (hashed.memory_base(), hashed.memory_index());
+        if scaled == Register::None || base == Register::None || hashed.memory_index_scale() != 1 {
+            continue;
+        }
+        let key = hashed.memory_displacement64() as usize;
+        for (entries, entry) in [(base, scaled), (scaled, base)] {
+            let Some(size) = code::last_write(body, index, entry)
+                .filter(|&at| at + 8 > index)
+                .map(|at| &body[at])
+                .filter(|scale| matches!(scale.code(), Code::Imul_r64_rm64_imm32 | Code::Imul_r64_rm64_imm8))
+                .map(|scale| scale.immediate(2) as usize)
+                .filter(|size| (0x40..=0x400).contains(size) && key.checked_add(8).is_some_and(|end| end <= *size))
+            else {
+                continue;
+            };
+            for (at, load) in body.iter().enumerate().filter(|(_, load)| load.op0_register() == entries) {
+                let Some(members) = back(load).map(|back| back + 8) else { continue };
+                let one = body[at + 1..].iter().take(8).any(|compare| {
+                    compared_id(compare) == Some(id)
+                        && compare.memory_base() == entries
+                        && compare.memory_index() == Register::None
+                        && compare.memory_displacement64() as usize == key
+                });
+                let map = [0x10, 0x18, 0x20, 0x38]
+                    .into_iter()
+                    .all(|field| members > field && body.iter().any(|load| back(load) == Some(members - field)));
+                if !one || !map {
+                    continue;
+                }
+                if found.is_some_and(|found| found != (members, size, key)) {
+                    return None;
+                }
+                found = Some((members, size, key));
+            }
+        }
+    }
+    found
+}
+
 /// The role ranking at `function` walks a role map whose buckets are this
 /// big: `fn(out, guild, role_ids, len, &roles)`.
 fn role_ranking(image: &Image, function: usize) -> Option<usize> {
@@ -896,11 +957,11 @@ pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, St
             .iter()
             .find(|next| next.mnemonic() == Mnemonic::Call && next.op0_kind() == OpKind::NearBranch64);
         let Some(bucket) = call.and_then(|call| role_ranking(image, call.near_branch64() as usize)) else { continue };
-        ranking = Some((roles, pointer.memory_displacement64() as usize, bucket));
+        ranking = Some((instruction.memory_base(), roles, pointer.memory_displacement64() as usize, bucket));
         break;
     }
-    let (roles, member_roles, role_bucket) = ranking.ok_or("no role ranking of a member")?;
-    // `lea rcx,[guild-M]` given to the member lookup.
+    let (guild, roles, member_roles, role_bucket) = ranking.ok_or("no role ranking of a member")?;
+    // `lea rcx,[guild-M]` given to the member lookup, or the lookup itself.
     let mut lookup = None;
     for (index, instruction) in body.iter().enumerate() {
         if instruction.code() != Code::Lea_r64_m || instruction.op0_register() != Register::RCX || !is_mem(instruction) {
@@ -915,7 +976,8 @@ pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, St
             break;
         }
     }
-    let (members, member_entry, member_key) = lookup.ok_or("no member lookup")?;
+    let (members, member_entry, member_key) =
+        lookup.or_else(|| inlined_member_lookup(&body, guild)).ok_or("no member lookup")?;
     // `imul i,i,B; cmp qword [table + i - B], id`, the table loaded from
     // `[state + T]`.
     let mut guilds = None;
@@ -1463,6 +1525,34 @@ mod tests {
         assert_eq!(hash(3, 1, 3), 6);
         // 2 * 2^63 is 2^64: the high half is 1, the low 0.
         assert_eq!(hash(3, 1, 1 << 63), 1);
+    }
+
+    #[test]
+    fn reads_a_member_lookup_inlined_into_the_update() {
+        const LENGTH: &[u8] = &[0x4d, 0x8b, 0xa7, 0xd8, 0xfe, 0xff, 0xff]; // mov r12, [r15 - 0x128]
+        const ENTRIES: &[u8] = &[0x4d, 0x8b, 0xaf, 0xd0, 0xfe, 0xff, 0xff]; // mov r13, [r15 - 0x130]
+        const IS_ONE: &[u8] = &[0x49, 0x83, 0xfc, 0x01]; // cmp r12, 1
+        const ONE: &[u8] = &[0x4d, 0x3b, 0xb5, 0xe8, 0, 0, 0]; // cmp r14, [r13 + 0xe8]
+        const SEED: &[u8] = &[0x49, 0x8b, 0x8f, 0x00, 0xff, 0xff, 0xff]; // mov rcx, [r15 - 0x100]
+        const TABLE: &[u8] = &[0x49, 0x8b, 0x97, 0xe0, 0xfe, 0xff, 0xff]; // mov rdx, [r15 - 0x120]
+        const MASK: &[u8] = &[0x4d, 0x8b, 0x87, 0xe8, 0xfe, 0xff, 0xff]; // mov r8, [r15 - 0x118]
+        const SCALE: &[u8] = &[0x48, 0x69, 0xf9, 0xf0, 0, 0, 0]; // imul rdi, rcx, 0xf0
+        const HASHED: &[u8] = &[0x4d, 0x3b, 0xb4, 0x3d, 0xe8, 0, 0, 0]; // cmp r14, [r13 + rdi + 0xe8]
+        const OTHER_KEY: &[u8] = &[0x4d, 0x3b, 0xb4, 0x3d, 0xe0, 0, 0, 0]; // cmp r14, [r13 + rdi + 0xe0]
+        let lookup = |parts: &[&[u8]], guild: Register| {
+            let body: Vec<Instruction> = code::instructions(&parts.concat(), 0x1000).collect();
+            inlined_member_lookup(&body, guild)
+        };
+        let whole = [LENGTH, ENTRIES, IS_ONE, ONE, SEED, TABLE, MASK, SCALE, HASHED];
+        assert_eq!(lookup(&whole, Register::R15), Some((0x138, 0xf0, 0xe8)));
+        // Of another map than the server's.
+        assert_eq!(lookup(&whole, Register::RBX), None);
+        // Every part of the map must be read, and both compares the same key.
+        for missing in [0, 1, 3, 4, 5, 6, 7] {
+            let parts: Vec<&[u8]> = whole.iter().enumerate().filter(|&(at, _)| at != missing).map(|(_, part)| *part).collect();
+            assert_eq!(lookup(&parts, Register::R15), None, "without part {missing}");
+        }
+        assert_eq!(lookup(&[LENGTH, ENTRIES, IS_ONE, ONE, SEED, TABLE, MASK, SCALE, OTHER_KEY], Register::R15), None);
     }
 
     #[test]

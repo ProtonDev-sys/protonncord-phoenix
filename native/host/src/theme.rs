@@ -572,7 +572,7 @@ fn not_a_theme(file: &str) -> Option<ThemeEntry> {
     let error = if lower.ends_with(".css") {
         "a CSS theme is for Discord's web app. Phoenix themes are a folder with a theme.json"
     } else if lower.ends_with(".zip") {
-        "unzip it into a folder of its own"
+        "there is no theme in it that can be unpacked"
     } else if lower == "theme.json" {
         "theme.json goes in a folder of its own, inside the themes folder"
     } else {
@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(error("utf16"), "theme.json is not saved as UTF-8 text");
         assert!(error("web").contains("CSS theme"));
         assert!(error("loose.theme.css").contains("CSS theme"));
-        assert!(error("zipped.zip").contains("unzip"));
+        assert!(error("zipped.zip").contains("no theme in it"));
         // A broken theme is shown under its folder's name.
         assert_eq!(themes.iter().find(|theme| theme.id == "unclosed").unwrap().name, "unclosed");
         for absent in ["empty", "notes.txt"] {
