@@ -4,7 +4,7 @@
 //! plugin gave. The render target is a software DC target bound to each
 //! frame's DIB in turn, so nothing depends on the graphics card.
 
-use super::{Command, Font, Picture, Shape};
+use super::{Command, Font, Picture, Shape, measure::TextStyle};
 use std::{collections::HashMap, mem::ManuallyDrop, sync::Arc};
 use windows::{
     Win32::{
@@ -23,7 +23,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 /// The most text formats kept between frames.
 const MOST_FORMATS: usize = 64;
 
-type FormatKey = (Font, u32, u32, u8, u8, bool);
+type FormatKey = (Font, u32, u32, bool, u8, u8, bool);
 
 pub(super) struct Painter {
     factory: ID2D1Factory,
@@ -91,6 +91,35 @@ fn family_of(font: Font) -> &'static str {
     }
 }
 
+/// A format for text in `style`: in Phoenix's family where it is among
+/// `fonts`, else in Windows' own.
+pub(super) fn text_format(
+    write: &IDWriteFactory,
+    fonts: Option<&IDWriteFontCollection>,
+    style: TextStyle,
+) -> Result<IDWriteTextFormat, String> {
+    let family = HSTRING::from(family_of(style.font));
+    let collection = fonts.filter(|fonts| {
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        // SAFETY: a lookup in the collection; outputs are locals.
+        unsafe { fonts.FindFamilyName(&family, &mut index, &mut exists) }.is_ok() && exists.as_bool()
+    });
+    let family = if collection.is_some() { family } else { HSTRING::from("Segoe UI") };
+    // SAFETY: a DirectWrite call on the caller's objects.
+    unsafe {
+        write.CreateTextFormat(
+            &family,
+            collection,
+            DWRITE_FONT_WEIGHT(style.weight as i32),
+            if style.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
+            DWRITE_FONT_STRETCH_NORMAL,
+            style.size,
+            &HSTRING::from("en-us"),
+        )
+    }
+    .map_err(|e| error("no text format", e))
+}
+
 fn rect(area: [f32; 4]) -> D2D_RECT_F {
     D2D_RECT_F { left: area[0], top: area[1], right: area[0] + area[2], bottom: area[1] + area[3] }
 }
@@ -134,29 +163,11 @@ impl Painter {
         if self.formats.len() >= MOST_FORMATS {
             self.formats.clear();
         }
-        let (font, size, weight, align, valign, wrap) = key;
-        let family = HSTRING::from(family_of(font));
-        // Phoenix's family where it was found, else Windows' own font.
-        let collection = self.fonts.as_ref().filter(|fonts| {
-            let (mut index, mut exists) = (0u32, BOOL(0));
-            // SAFETY: a lookup in the collection; outputs are locals.
-            unsafe { fonts.FindFamilyName(&family, &mut index, &mut exists) }.is_ok() && exists.as_bool()
-        });
-        let family = if collection.is_some() { family } else { HSTRING::from("Segoe UI") };
+        let (font, size, weight, italic, align, valign, wrap) = key;
+        let style = TextStyle { font, size: f32::from_bits(size), weight, italic };
+        let format = text_format(&self.write, self.fonts.as_ref(), style)?;
         // SAFETY: DirectWrite calls on objects the painter owns.
-        let format = unsafe {
-            let format = self
-                .write
-                .CreateTextFormat(
-                    &family,
-                    collection,
-                    DWRITE_FONT_WEIGHT(weight as i32),
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    f32::from_bits(size),
-                    &HSTRING::from("en-us"),
-                )
-                .map_err(|e| error("no text format", e))?;
+        unsafe {
             let _ = format.SetTextAlignment(match align {
                 1 => DWRITE_TEXT_ALIGNMENT_CENTER,
                 2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -172,8 +183,7 @@ impl Painter {
             if let Ok(sign) = self.write.CreateEllipsisTrimmingSign(&format) {
                 let _ = format.SetTrimming(&trimming, &sign);
             }
-            format
-        };
+        }
         self.formats.insert(key, format.clone());
         Ok(format)
     }
@@ -311,8 +321,8 @@ impl Painter {
                         );
                     }
                 }
-                Shape::Text { text, area, size, weight, align, valign, wrap, font } => {
-                    let format = self.format((*font, size.to_bits(), *weight, *align, *valign, *wrap))?;
+                Shape::Text { text, area, size, weight, italic, align, valign, wrap, font } => {
+                    let format = self.format((*font, size.to_bits(), *weight, *italic, *align, *valign, *wrap))?;
                     let wide: Vec<u16> = text.encode_utf16().collect();
                     let layout = self
                         .write
