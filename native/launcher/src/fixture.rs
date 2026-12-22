@@ -16,12 +16,22 @@ fn main() {
     // Standing in for Discord's launcher: it starts the build it is told
     // to with its own arguments, and ends.
     if let Some(build) = std::env::var_os("PROTONCORD_FIXTURE_START") {
+        let mut build = std::process::Command::new(build);
+        build.args(&args).env_remove("PROTONCORD_FIXTURE_START");
+        // Held as it starts, for the test it is told of to let go.
+        let held = std::env::var_os("PROTONCORD_FIXTURE_HOLD");
+        #[cfg(windows)]
+        if held.is_some() {
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut build,
+                windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+            );
+        }
         #[allow(clippy::zombie_processes, reason = "the launcher does not wait for Phoenix")]
-        std::process::Command::new(build)
-            .args(&args)
-            .env_remove("PROTONCORD_FIXTURE_START")
-            .spawn()
-            .unwrap();
+        let started = build.spawn().unwrap();
+        if let Some(path) = held {
+            std::fs::write(path, started.id().to_string()).unwrap();
+        }
         return;
     }
     // Standing in for a setup program run for an update: it makes the
