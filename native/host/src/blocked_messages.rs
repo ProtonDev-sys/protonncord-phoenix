@@ -1114,6 +1114,11 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         .as_ref()
         .map(|&(is_msg_blocked, is_msg_ignored)| MessageChecks::found(image, is_msg_blocked, is_msg_ignored))
         .map_err(Clone::clone);
+    let layout = checks
+        .as_ref()
+        .ok()
+        .and_then(|checks| code::function(image, checks.blocked))
+        .and_then(|body| detect_message_layout(&body));
 
     let (update_read_state, update_last_msg, update_dm_unread, should_notify) =
         match &checks {
@@ -1121,6 +1126,14 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                 // Whether a function asks if the message's users are blocked or
                 // ignored.
                 let checks_users = |f: usize| checks.made_by(image, f);
+                // Whether a function reads the ID and the channel of the
+                // message it is given second.
+                let reads_message = |f: usize| {
+                    layout.zip(code::function(image, f)).is_some_and(|(layout, body)| {
+                        let fields = code::argument_fields(&body, Register::RDX);
+                        fields.contains(&layout.msg_id) && fields.contains(&layout.msg_channel)
+                    })
+                };
                 // Push-replay / batch dispatch can also load `receiveMessage`
                 // without loading `RELATIONSHIP_ADD`, but only the real
                 // `receiveMessage` handler calls both `is_mention` and
@@ -1143,7 +1156,11 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                 match receive_msg {
                     Ok(rm_fn) => {
                         let targets = code::call_targets(image, rm_fn).unwrap_or_default();
-                        // Locate is_mention -> update_last_msg -> update_dm_unread
+                        // Locate is_mention -> update_last_msg -> update_dm_unread.
+                        // `update_last_msg` is known by what it reads of the
+                        // message, and `update_dm_unread` by coming next and
+                        // being called once more: how big each is changes with
+                        // what the compiler inlines into it.
                         let mut last_cands = Vec::new();
                         let mut dm_cands = Vec::new();
                         let mut read_cands = Vec::new();
@@ -1164,8 +1181,8 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                             } else if let (Some(&n1), Some(&n2)) =
                                 (targets.get(i + 1), targets.get(i + 2))
                                 && targets.iter().filter(|&&x| x == n2).count() == 2
-                                && fn_size(image, n1).is_some_and(|sz| (400..1200).contains(&sz))
-                                && fn_size(image, n2).is_some_and(|sz| (400..1200).contains(&sz))
+                                && reads_message(n1)
+                                && fn_size(image, n2).is_some_and(|sz| sz >= 400)
                             {
                                 last_cands.push(n1);
                                 dm_cands.push(n2);
@@ -1214,9 +1231,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
 
     let should_sound = match &checks {
         Ok(checks) => {
-            let msg_kind = code::function(image, checks.blocked)
-                .and_then(|body| detect_message_layout(&body))
-                .map(|layout| layout.msg_kind);
+            let msg_kind = layout.map(|layout| layout.msg_kind);
             // The sound settings page loads the name too, but calls no
             // message check.
             unique(
@@ -2575,6 +2590,12 @@ mod tests {
             "reply header builder {:x?}, row call {:x?}",
             rva(&sites.reply_quote),
             rva(&sites.reply_call)
+        );
+        eprintln!(
+            "update_read_state {:x?}, update_last_msg {:x?}, update_dm_unread {:x?}",
+            rva(&sites.update_read_state),
+            rva(&sites.update_last_msg),
+            rva(&sites.update_dm_unread)
         );
         let plan = plan(
             &image,
