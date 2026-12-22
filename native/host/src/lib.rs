@@ -429,19 +429,22 @@ fn run() -> io::Result<()> {
 }
 
 /// The Windows Phoenix builds on this machine the search is tested
-/// against: the reference builds, the last 2.0.100863 Discord kept, and the
-/// installed Discord.
+/// against: the reference builds, the last 2.0.100863 Discord kept, the
+/// installed Discord, and the one `PROTONCORD_PHOENIX` names.
 #[cfg(test)]
 pub(crate) fn windows_builds() -> Vec<std::path::PathBuf> {
     let backup = std::env::var_os("USERPROFILE").map(|home| {
         std::path::PathBuf::from(home)
             .join(".protonncord/phoenix-backup/2.0.100863-development/DiscordDevelopment.exe")
     });
-    protoncord_hook::builds::all()
+    let named = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+    let mut builds: Vec<_> = protoncord_hook::builds::all()
         .into_iter()
         .filter(|(target, _)| target == "win-x64")
         .map(|(_, path)| path)
         .chain(backup.filter(|path| path.is_file()))
         .chain(protoncord_hook::builds::installed())
-        .collect()
+        .collect();
+    builds.extend(named.filter(|path| !builds.contains(path)));
+    builds
 }

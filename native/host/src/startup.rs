@@ -247,7 +247,7 @@ struct Plans {
     redraw: Result<window::Refresh, String>,
     send: Result<send::Plan, String>,
     palette: Option<Result<palette::Plan, String>>,
-    fonts: Option<Result<usize, String>>,
+    fonts: Option<Result<crate::fonts::Plan, String>>,
     composer: Option<Result<composer::Plan, String>>,
     reveal: Option<Result<reveal::Plan, String>>,
     projection: Option<Result<projection::Plan, String>>,
@@ -678,8 +678,8 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
     let palette = install_ui(plans.palette, |plan| unsafe {
         guarded(&image, "Theme colours", || palette::install(&image, plan))
     });
-    let fonts = install_ui(plans.fonts, |function| unsafe {
-        guarded(&image, "Theme fonts", || crate::fonts::install(&image, function))
+    let fonts = install_ui(plans.fonts, |plan| unsafe {
+        guarded(&image, "Theme fonts", || crate::fonts::install(&image, &plan))
     });
     let composer = install_ui(plans.composer, |plan| unsafe {
         guarded(&image, "Composer button", || composer::install(&image, plan))
