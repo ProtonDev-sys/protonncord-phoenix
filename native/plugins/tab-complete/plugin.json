@@ -20,26 +20,26 @@
     "title": "TabComplete",
     "description": "Tab, Shift+Tab and Enter indent inside code blocks as an editor does, and suggestions complete what you type, from a language server when one is installed.",
     "items": [
-      {"kind": "section", "title": "Suggestions", "subtitle": "In code blocks, above the message box"},
-      {"kind": "switch", "id": "suggest", "title": "While typing", "subtitle": "Ctrl+Space shows them any time", "checked": true},
-      {"kind": "choice", "id": "accept", "title": "Accept with", "subtitle": "Up and Down pick one, Escape closes the list", "options": ["Tab or Enter", "Tab"], "chosen": 0},
-      {"kind": "section", "title": "Code blocks", "subtitle": "Pick a language to set how its blocks work"},
+      {"kind": "section", "title": "Suggestions"},
+      {"kind": "switch", "id": "suggest", "title": "While typing", "subtitle": "Or Ctrl+Space", "checked": true},
+      {"kind": "choice", "id": "accept", "title": "Accept with", "options": ["Tab or Enter", "Tab"], "chosen": 0},
+      {"kind": "section", "title": "Code blocks"},
       {"kind": "choice", "id": "lang", "title": "Language", "options": ["Luau", "C", "C++", "Python", "JavaScript", "TypeScript", "Rust", "Other blocks"], "chosen": 0},
-      {"kind": "switch", "id": "lang.on", "title": "Luau blocks", "subtitle": "Tab, Enter and suggestions work in them", "checked": true},
-      {"kind": "input", "id": "lang.words", "title": "Block names", "subtitle": "The words after ``` that mean it", "value": "lua luau rbx roblox rbxlua", "hint": "lua luau rbx roblox rbxlua"},
+      {"kind": "switch", "id": "lang.on", "title": "Luau blocks", "checked": true},
+      {"kind": "input", "id": "lang.words", "title": "Names after ```", "value": "lua luau rbx roblox rbxlua", "hint": "lua luau rbx roblox rbxlua"},
       {"kind": "choice", "id": "lang.width", "title": "Indent", "options": ["2 spaces", "3 spaces", "4 spaces", "8 spaces"], "chosen": 2},
-      {"kind": "switch", "id": "lang.end", "title": "Close blocks", "subtitle": "Enter after then, do or function writes the end", "checked": true},
-      {"kind": "section", "title": "Add a language server", "subtitle": "They suggest what fits your code, from its types"},
+      {"kind": "switch", "id": "lang.end", "title": "Enter adds the closing end", "checked": true},
+      {"kind": "section", "title": "Add a language server"},
       {"kind": "input", "id": "find", "title": "", "hint": "Search by name or language", "search": true},
       {"kind": "button", "id": "get.luau-lsp", "title": "luau-lsp", "subtitle": "Luau, with Roblox's types", "label": "Install"},
       {"kind": "button", "id": "get.clangd", "title": "clangd", "subtitle": "C and C++", "label": "Install"},
       {"kind": "button", "id": "get.pyright", "title": "pyright", "subtitle": "Python · needs Node.js", "label": "Install"},
       {"kind": "button", "id": "get.typescript-language-server", "title": "typescript-language-server", "subtitle": "JavaScript and TypeScript · needs Node.js", "label": "Install"},
       {"kind": "button", "id": "get.rust-analyzer", "title": "rust-analyzer", "subtitle": "Rust", "label": "Install"},
-      {"kind": "text", "title": "Use a server you already have", "subtitle": "By the command that starts it"},
-      {"kind": "input", "id": "own.command", "title": "Command", "subtitle": "Its program and arguments", "hint": "gopls serve", "under": true},
-      {"kind": "input", "id": "own.words", "title": "Block names", "subtitle": "The words after ``` it is for", "hint": "go golang", "under": true},
-      {"kind": "button", "id": "own.add", "title": "Add it", "subtitle": "To the language servers above", "label": "Add", "under": true}
+      {"kind": "text", "title": "Use a server you already have"},
+      {"kind": "input", "id": "own.command", "title": "Command", "hint": "gopls serve", "under": true},
+      {"kind": "input", "id": "own.words", "title": "Names after ```", "hint": "go golang", "under": true},
+      {"kind": "button", "id": "own.add", "title": "Add it", "label": "Add", "under": true}
     ]
   }
 }

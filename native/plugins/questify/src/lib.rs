@@ -88,14 +88,6 @@ impl Pref {
             Self::Notify => "Notifications",
         }
     }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::HideBar => "Above your account panel",
-            Self::Auto => "Every quest, one at a time",
-            Self::Notify => "When a quest is ready to claim",
-        }
-    }
 }
 
 /// A quest's button: `complete:<quest>` asks for it, `stop:<quest>` stops
@@ -319,7 +311,7 @@ impl Shared {
         items.extend(Pref::ALL.iter().map(|&pref| SettingsItem::Switch {
             id: pref.id(),
             title: pref.title(),
-            subtitle: pref.subtitle(),
+            subtitle: "",
             checked: prefs[&pref],
         }));
         items.push(SettingsItem::Section {

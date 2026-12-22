@@ -9,7 +9,7 @@
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, PIN_TOGGLE, PcStr, Plugin, Status, export_plugin,
-    options::{Options, Row},
+    options::Options,
 };
 use protonncord_plugin_kit::{clicked_message, id_field};
 use std::{ffi::c_void, sync::Arc};
@@ -39,10 +39,6 @@ impl Plugin for BypassPinPrompt {
 
     fn start(&mut self) -> Result<(), Status> {
         self.options.publish(TITLE, DESCRIPTION)?;
-        self.options.set_extra(vec![
-            Row::Section { title: "Message menu".into(), subtitle: String::new() },
-            Row::Text { title: "Pin or Unpin".into(), subtitle: "Pins the message, or unpins it, at once".into() },
-        ])?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

@@ -14,8 +14,6 @@
   "settings": {
     "title": "JumpTo",
     "description": "Jump to the start or the end of a conversation from its menu.",
-    "items": [
-      {"kind": "text", "title": "Menu items", "subtitle": "Jump to First Message and Jump to Last Message, on a channel's or a message's menu"}
-    ]
+    "items": []
   }
 }

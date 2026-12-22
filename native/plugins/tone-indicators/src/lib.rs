@@ -10,9 +10,8 @@ use protonncord_plugin_kit::render::{Change, message};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Tone indicators", ""),
-    Opt::text("prefix", "Prefix", "What starts an indicator", "/"),
-    Opt::text("custom", "Your own", "Such as jk=Joking; srs=Serious", ""),
+    Opt::text("prefix", "Prefix", "", "/"),
+    Opt::field("custom", "Your own", "jk=Joking; srs=Serious", ""),
 ];
 
 /// Discord's common tone indicators and what they mean.

@@ -4,7 +4,7 @@
 //! Discord's search and moves the chat to it.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, NOT_FOUND, Plugin, SettingsItem,
+    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, NOT_FOUND, Plugin, 
     Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, clicked_message, id_field, serde_json::Value};
@@ -71,10 +71,6 @@ impl Plugin for LastActive {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("LastActive", "Jump to someone's newest message in a conversation.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Menu items",
-            subtitle: "Your Last Message on a channel's menu, Author's Last Message on a message's menu",
-        }])?;
         let menus = self.host.menus()?;
         let host = self.host;
         menus.set_handler(move |click| clicked(host, click))?;

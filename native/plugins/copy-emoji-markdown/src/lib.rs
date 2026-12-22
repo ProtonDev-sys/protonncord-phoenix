@@ -3,7 +3,7 @@
 //! animated one, ready to paste into a message.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_EMOJI, MENU_ICON_COPY, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_EMOJI, MENU_ICON_COPY, MenuClick, MenuItem, Menus, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{ClickedEmoji, clicked_emoji};
 
@@ -45,10 +45,6 @@ impl Plugin for CopyEmojiMarkdown {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyEmojiMarkdown", "Copy a server emoji's markdown from its menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Copy Emoji Markdown",
-            subtitle: "On a server emoji in a message: copies <:name:id>, or <a:name:id> for an animated one",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_EMOJI, id: ITEM, label: "Copy Emoji Markdown", flags: 0, icon: MENU_ICON_COPY }])

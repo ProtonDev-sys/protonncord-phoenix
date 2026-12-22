@@ -21,12 +21,12 @@
     "description": "Reads short messages out in Animal Crossing voices.",
     "items": [
       {"kind": "section", "title": "Voice"},
-      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "From 0 to 100", "value": "50"},
-      {"kind": "input", "id": "speed", "title": "Speed", "subtitle": "From 0.5 to 1.5", "value": "1"},
-      {"kind": "input", "id": "pitch", "title": "Pitch", "subtitle": "From 0.75 to 1.5", "value": "1"},
+      {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "50"},
+      {"kind": "input", "id": "speed", "title": "Speed", "value": "1"},
+      {"kind": "input", "id": "pitch", "title": "Pitch", "value": "1"},
       {"kind": "choice", "id": "voice", "title": "Voice", "options": ["High", "Medium", "Low", "Lowest"], "chosen": 0},
       {"kind": "section", "title": "Messages"},
-      {"kind": "input", "id": "length", "title": "Longest message", "subtitle": "In characters", "value": "50"},
+      {"kind": "input", "id": "length", "title": "Longest message (characters)", "value": "50"},
       {"kind": "switch", "id": "own", "title": "Your own messages", "checked": true}
     ]
   }

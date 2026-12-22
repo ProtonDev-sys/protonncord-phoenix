@@ -11,8 +11,7 @@ use protonncord_plugin_kit::{edit_content, outside_code};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Capitals", ""),
-    Opt::text("blocked", "Left as they are", "Sentences starting with these, separated by commas", "http, https, ok"),
+    Opt::field("blocked", "Leave sentences starting with", "http, www", "http, https, ok"),
 ];
 
 /// The words, lowercase, from a comma-separated list.

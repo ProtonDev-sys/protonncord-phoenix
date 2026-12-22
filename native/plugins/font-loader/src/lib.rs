@@ -10,10 +10,9 @@ use protonncord_plugin_kit::serde_json::{Value, json};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Fonts", "Installed in Windows, named as Settings > Fonts shows them. Not set keeps Phoenix's."),
-    Opt::text("text", "Text", "", ""),
-    Opt::text("code", "Code", "", ""),
-    Opt::switch("headings", "Headings in the text font", "Otherwise they keep Phoenix's", true),
+    Opt::field("text", "Text", "Phoenix's own", ""),
+    Opt::field("code", "Code", "Phoenix's own", ""),
+    Opt::switch("headings", "Headings in the text font", "", true),
 ];
 
 struct FontLoader {

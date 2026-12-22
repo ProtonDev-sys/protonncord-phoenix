@@ -2,7 +2,7 @@
 //! copies `<@&id>`: pasted into a message, it mentions the role.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_COPY, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_ICON_COPY, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::clicked_role;
 
@@ -32,10 +32,6 @@ impl Plugin for CopyRoleMention {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyRoleMention", "Adds Copy Role Mention to a role's menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Copy Role Mention",
-            subtitle: "On a role's menu: <@&id>, which mentions the role",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_ROLE, id: ITEM, label: "Copy Role Mention", flags: 0, icon: MENU_ICON_COPY }])

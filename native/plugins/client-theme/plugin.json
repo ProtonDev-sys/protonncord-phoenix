@@ -15,7 +15,7 @@
     "title": "ClientTheme",
     "description": "One colour tints the whole client.",
     "items": [
-      {"kind": "section", "title": "Colour", "subtitle": "Hex, such as #313338."},
+      {"kind": "section", "title": "Colour"},
       {"kind": "input", "id": "colour", "title": "Colour", "value": "#313338"},
       {"kind": "section", "title": "Ready-made"},
       {"kind": "button", "id": "preset.#313338", "title": "Discord", "subtitle": "#313338", "label": "Use"},

@@ -4,7 +4,7 @@
 
 mod detect;
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::render::{Change, message};
 
 const FENCE: &str = "```";
@@ -58,10 +58,6 @@ impl Plugin for AutoCodeblockLanguage {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("AutoCodeblockLanguage", "Highlights code blocks sent without a language.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Code blocks",
-            subtitle: "Without a language, drawn highlighted as the one they look like",
-        }])?;
         self.host.render()?.set(|shown| Change::content(tag_blocks(&message(shown.json)?.content)?).answer())
     }
 }

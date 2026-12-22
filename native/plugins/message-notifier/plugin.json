@@ -16,7 +16,7 @@
     "description": "Notifies you when the users you list send a message.",
     "items": [
       {"kind": "section", "title": "Notify for"},
-      {"kind": "input", "id": "users", "title": "Users", "subtitle": "User IDs, separated by commas"}
+      {"kind": "input", "id": "users", "title": "Users", "hint": "User IDs"}
     ]
   }
 }

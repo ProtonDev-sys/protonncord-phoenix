@@ -4,7 +4,7 @@
 //! save them, in one ZIP archive with `emojis` and `stickers` folders.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_GUILD, MENU_ICON_NONE, MenuClick, MenuItem, Menus, Plugin, Request, SettingsItem, Status,
+    Host, LogLevel, MENU_GUILD, MENU_ICON_NONE, MenuClick, MenuItem, Menus, Plugin, Request, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, zip};
@@ -123,10 +123,6 @@ impl Plugin for GuildPickerDumper {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("GuildPickerDumper", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Download Emojis and Stickers",
-            subtitle: "On a server's menu: emojis and stickers go in folders of their own",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem {

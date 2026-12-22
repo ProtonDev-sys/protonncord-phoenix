@@ -2,7 +2,7 @@
 //! you send with a rare extension for a common format, such as `.jfif` or
 //! `.m4b`, is renamed to the common extension, so Discord plays or shows it.
 
-use protoncord_phoenix_api::{Host, Plugin, Replacement, SettingsItem, Status, export_plugin, is_upload_name};
+use protoncord_phoenix_api::{Host, Plugin, Replacement, Status, export_plugin, is_upload_name};
 
 const DESCRIPTION: &str = "Renames files you send with rare extensions to the common one Discord plays or shows.";
 
@@ -41,10 +41,6 @@ impl Plugin for FixFileExtensions {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("FixFileExtensions", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Renamed",
-            subtitle: "Such as .jfif, .bmp and .tif to .jpg, .mkv and .avi to .mp4, .m4b to .m4a",
-        }])?;
         self.host.uploads()?.set(|file| {
             let name = fixed(file.name).filter(|name| is_upload_name(name))?;
             Some(Replacement { name: Some(name), bytes: None })

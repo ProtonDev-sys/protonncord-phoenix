@@ -50,6 +50,19 @@ pub(crate) fn type_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path:
     Ui { window, captures: captures.to_path_buf(), phoenix }.type_beside(row, text, name)
 }
 
+/// As [`type_in_row`], stopping between the `parts` for longer than a field
+/// waits before it tells its plugin what is typed.
+pub(crate) fn type_slowly_in_row(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    row: &str,
+    parts: &[&str],
+    name: &str,
+) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.type_parts_beside(row, parts, name)
+}
+
 /// What the text field or dropdown of the row titled `row` shows, on the
 /// plugin page that is open.
 pub(crate) fn shown_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, name: &str) -> Result<String> {
@@ -183,9 +196,12 @@ impl Ui<'_> {
     /// whole window drops a word now and then, a card's title or the label
     /// of its button, that is read once the page is cut out and drawn
     /// twice the size.
-    fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
-        // Right of the settings sidebar, as far as the page's rows reach.
-        screen::read_text_in(capture, (capture.width * 2 / 5, 0, capture.width * 3 / 4, capture.height), 2)
+    pub(crate) fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
+        // Right of the settings sidebar, as far as the page's rows reach: in
+        // a window no wider than settings, to its edge.
+        let (left, right) =
+            if capture.width > capture.height { (capture.width * 2 / 5, capture.width * 3 / 4) } else { (capture.width / 4, capture.width) };
+        screen::read_text_in(capture, (left, 0, right, capture.height), 2)
     }
 
     pub(crate) fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
@@ -690,6 +706,11 @@ impl Ui<'_> {
     /// of what it holds, and leaves the field with Enter, which sends it
     /// to the plugin.
     pub(crate) fn type_beside(&self, title: &str, text: &str, name: &str) -> Result {
+        self.type_parts_beside(title, &[text], name)
+    }
+
+    /// As [`Ui::type_beside`], with a second and a half between the `parts`.
+    fn type_parts_beside(&self, title: &str, parts: &[&str], name: &str) -> Result {
         let field = self.beside(title, name)?;
         let (x, y) = field.center();
         screen::click(self.window, x, y);
@@ -701,7 +722,12 @@ impl Ui<'_> {
             screen::press_key(self.window, VK_END, 0x4f);
             screen::press_backspace(self.window, field.text.chars().count() + 80);
         }
-        screen::type_text(self.window, text);
+        for (at, part) in parts.iter().enumerate() {
+            if at > 0 {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            screen::type_text(self.window, part);
+        }
         thread::sleep(Duration::from_millis(300));
         screen::press_enter(self.window);
         Ok(())
@@ -727,9 +753,12 @@ impl Ui<'_> {
         };
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let (_, lines) = self.read(name)?;
-            let found = lines.iter().find(|line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12);
-            if let Some(found) = found {
+            let (capture, lines) = self.read(name)?;
+            let there = |line: &&Line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12;
+            if let Some(found) = lines.iter().find(there) {
+                return Ok(found.clone());
+            }
+            if let Some(found) = self.read_closely(&capture)?.iter().find(there) {
                 return Ok(found.clone());
             }
             if Instant::now() > deadline {

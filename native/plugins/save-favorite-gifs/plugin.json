@@ -19,7 +19,7 @@
     "title": "SaveFavoriteGIFs",
     "description": "Save all your favourite GIFs at once, in one ZIP archive.",
     "items": [
-      {"kind": "button", "id": "save", "title": "Favourite GIFs", "subtitle": "Downloads them and asks where to save the archive", "label": "Save All"}
+      {"kind": "button", "id": "save", "title": "Favourite GIFs", "label": "Save All"}
     ]
   }
 }

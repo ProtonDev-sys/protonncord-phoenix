@@ -16,14 +16,14 @@
     "description": "Keeps what deleted and edited messages said.",
     "items": [
       {"kind": "section", "title": "Keep"},
-      {"kind": "switch", "id": "deletes", "title": "Deleted messages", "subtitle": "What they said", "checked": true},
-      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "What they said before", "checked": true},
+      {"kind": "switch", "id": "deletes", "title": "Deleted messages", "checked": true},
+      {"kind": "switch", "id": "edits", "title": "Edited messages", "checked": true},
       {"kind": "section", "title": "Leave out"},
-      {"kind": "switch", "id": "bots", "title": "Bots", "subtitle": "Messages from bots", "checked": true},
+      {"kind": "switch", "id": "bots", "title": "Bots", "checked": true},
       {"kind": "switch", "id": "self", "title": "Your own messages", "checked": false},
-      {"kind": "input", "id": "users", "title": "Users", "subtitle": "User IDs, separated by commas"},
-      {"kind": "input", "id": "channels", "title": "Channels", "subtitle": "Channel IDs, separated by commas"},
-      {"kind": "input", "id": "guilds", "title": "Servers", "subtitle": "Server IDs, separated by commas"}
+      {"kind": "input", "id": "users", "title": "Users", "hint": "User IDs"},
+      {"kind": "input", "id": "channels", "title": "Channels", "hint": "Channel IDs"},
+      {"kind": "input", "id": "guilds", "title": "Servers", "hint": "Server IDs"}
     ]
   }
 }

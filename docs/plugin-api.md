@@ -956,8 +956,9 @@ Most plugins' settings are a few switches and lines of text. `protoncord_phoenix
 ```rust
 const OPTIONS: &[Opt] = &[
     Opt::section("Signature", ""),
-    Opt::switch("on", "Sign messages", "Add the signature to what you send", true),
-    Opt::text("name", "Signature", "The line after your message", "a chronic discord user"),
+    Opt::switch("on", "Sign messages", "", true),
+    Opt::field("name", "Signature", "The line after your message", "a chronic discord user"),
+    Opt::number("chance", "Messages signed (%)", 0.0, 100.0, "100"),
     Opt::choice("where", "Put it", "", &["Under the message", "On the same line"], "Under the message"),
 ];
 let options = Options::load(host, OPTIONS)?; // in `new`
@@ -965,6 +966,8 @@ options.publish("Signature", "Ends each message you send with a line of your own
 // In the settings handler:
 options.handle(id, value)?;
 ```
+
+Every piece of text on a page has to earn its place. A row is a title and its control: leave its second line empty unless it says what the row cannot show, such as what happens later or elsewhere, a sample of the result, or what is wrong. What goes in a field is its hint (`Opt::field`), shown only while it is empty. A number's range is held as it is typed (`Opt::number`): one past an end becomes that end, what is no number leaves the one before, and an emptied field is the default again. A plugin with nothing to set publishes its page without rows, and the page opens on its permissions or on what it is.
 
 `on(id)` and `text(id)` read the values. A text option is a text field on the page (`PC_SETTINGS_ITEM_INPUT`): `handle` reads what was typed when the user leaves it, so it needs nothing beyond `settings` and `storage`. A choice is a dropdown of its names (`PC_SETTINGS_ITEM_CHOICE`), for anything that is one of a known few: `text(id)` gives the name chosen, and a stored value that is none of them reads as the default. Use a choice rather than a text option the user must spell right. `set_extra(rows)` adds the plugin's own rows after the options, and `set_rows(lead, extra)` puts some before them too; a `Row::Choice` is a dropdown of the plugin's own names (2 to 250, up to 60 characters each), whose handler is given the number picked, and a `Row::Field` a text field with a hint, or a search bar. `row.tagged("Running")` puts a tag on a line of text or a switch, and `row.under()` folds a row away under the one above it. `set_switch(id, on)` and `set_text(id, text)` change a switch or a text option from the plugin's own code (such as its composer button or a preset), and `set_notice(text)` shows what went wrong at the foot of the page until it is cleared. Values live in the storage namespace `options`, keyed by ID.
 

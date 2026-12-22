@@ -4,7 +4,7 @@
 
 use protoncord_phoenix_api::{
     Host, INVALID_ARGUMENT, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_ATTACHMENT, MENU_MESSAGE, MenuClick, MenuItem, Menus, Plugin,
-    SettingsItem, Status, export_plugin,
+    Status, export_plugin,
 };
 use protonncord_plugin_kit::{Attachment, clicked_attachments, clicked_message, id_field, zip};
 use std::collections::HashSet;
@@ -131,10 +131,6 @@ impl Plugin for DownloadAllAttachments {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("DownloadAllAttachments", "Save all of a message's attachments at once.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Download All Attachments",
-            subtitle: "On a message with attachments: one file is saved as itself, several in a ZIP archive",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem {

@@ -14,8 +14,6 @@
   "settings": {
     "title": "MiddleClickTweaks",
     "description": "Middle-clicking a link or an image does not open it in the browser.",
-    "items": [
-      {"kind": "text", "title": "Links and images", "subtitle": "A left click still opens them"}
-    ]
+    "items": []
   }
 }

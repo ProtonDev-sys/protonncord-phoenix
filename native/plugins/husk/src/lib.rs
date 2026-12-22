@@ -12,8 +12,7 @@ use std::{ffi::c_void, sync::Arc};
 const HUSK: &str = "husk:1026532993923293184";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Reaction", ""),
-    Opt::text("emoji", "Emoji", "A standard emoji, or a server's as name:id", HUSK),
+    Opt::field("emoji", "Emoji", "💀 or name:id", HUSK),
 ];
 
 /// The emoji to react with: the option, or the husk when it is empty.

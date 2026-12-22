@@ -22,14 +22,14 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Contractions", ""),
-    Opt::switch("fixApostrophes", "Add apostrophes", "dont becomes don't", true),
-    Opt::switch("expandContractions", "Expand contractions", "don't becomes do not", false),
+    Opt::switch("fixApostrophes", "Add apostrophes", "dont → don't", true),
+    Opt::switch("expandContractions", "Expand contractions", "don't → do not", false),
     Opt::section("Capitals", ""),
-    Opt::switch("fixCapitalization", "Capitalize sentences", "And i becomes I", false),
-    Opt::text("blockedWords", "Blocked words", "Never capitalized, comma separated", ""),
+    Opt::switch("fixCapitalization", "Capitalize sentences", "", false),
+    Opt::field("blockedWords", "Never capitalize", "iPhone, eBay", ""),
     Opt::section("Full stops", ""),
-    Opt::switch("fixPunctuation", "Add full stops", "At the end of each line", false),
-    Opt::text("fixPunctuationFrequency", "Full stop frequency", "Percent of messages, 0 to 100", "100"),
+    Opt::switch("fixPunctuation", "Add full stops", "", false),
+    Opt::number("fixPunctuationFrequency", "Messages given full stops (%)", 0.0, 100.0, "100"),
 ];
 
 const DESCRIPTION: &str = "Fixes apostrophes, capitals and full stops in the messages you send.";

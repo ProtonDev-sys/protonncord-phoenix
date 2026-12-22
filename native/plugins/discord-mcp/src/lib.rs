@@ -35,7 +35,7 @@ const OPTIONS: &[Opt] = &[
     Opt::section("What tools may do", ""),
     Opt::switch("read", "Read", "Servers, channels, messages, members and profiles", true),
     Opt::switch("send", "Send messages", "Messages, replies, files, threads and polls", true),
-    Opt::switch("pings", "Ping people", "While off, nothing a tool sends mentions anyone", false),
+    Opt::switch("pings", "Ping people", "", false),
     Opt::switch(
         "own",
         "Your messages and reactions",

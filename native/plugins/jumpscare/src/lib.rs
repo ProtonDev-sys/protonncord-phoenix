@@ -24,9 +24,8 @@ use std::{
 const TITLE: &str = "Jumpscare";
 const DESCRIPTION: &str = "A small chance of a jumpscare whenever you open a channel.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Scare", ""),
-    Opt::text("chance", "Chance", "1 in this many channels opened", "1000"),
-    Opt::text("volume", "Volume", "From 0 to 100", "100"),
+    Opt::number("chance", "One in this many channels", 1.0, 1_000_000.0, "1000"),
+    Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
 ];
 
 const FACE: &str = "https://raw.githubusercontent.com/Equicord/Equibored/main/icons/jumpscare/troll.gif";
@@ -269,7 +268,7 @@ impl Plugin for Jumpscare {
         shared.options.set_extra(vec![Row::Button {
             id: "try".into(),
             title: "Try it".into(),
-            subtitle: "The scare, now".into(),
+            subtitle: String::new(),
             label: "Show".into(),
         }])?;
         let user = (&raw const self.shared).cast_mut().cast();

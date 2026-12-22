@@ -14,8 +14,6 @@
   "settings": {
     "title": "ShowAllMessageButtons",
     "description": "A message's hover bar always shows the buttons it shows with Shift held.",
-    "items": [
-      {"kind": "text", "title": "Buttons", "subtitle": "Copy Message ID, Copy Link, Mark Unread, Pin and the others the message allows"}
-    ]
+    "items": []
   }
 }

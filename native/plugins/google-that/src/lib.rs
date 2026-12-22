@@ -12,9 +12,8 @@ const TITLE: &str = "GoogleThat";
 const DESCRIPTION: &str = "Adds /googlethat, which sends a search link for what you type.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Search", ""),
     Opt::choice("engine", "Search engine", "", &["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia", "Startpage"], "Google"),
-    Opt::switch("hyperlink", "Link text", "Show what you searched for instead of the address", true),
+    Opt::switch("hyperlink", "Show the search, not the address", "", true),
 ];
 
 const COMMANDS: &[Command<'static>] = &[Command {

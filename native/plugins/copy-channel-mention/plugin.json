@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyChannelMention",
     "description": "Adds Copy Channel Mention to a channel's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy Channel Mention", "subtitle": "On a channel's menu: <#id>, which links to it"}
-    ]
+    "items": []
   }
 }

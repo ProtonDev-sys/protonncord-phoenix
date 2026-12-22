@@ -599,7 +599,7 @@ pub fn own(host: Host, command: &str, words: &[String]) -> Result<Added, String>
     let typed = parts.next().ok_or("Type the command that starts it")?;
     let program = registry::program_name(&typed).ok_or_else(|| format!("{typed} is not a program's name on PATH"))?;
     if words.is_empty() {
-        return Err("Type the block names it is for".into());
+        return Err("Type the names after ``` it is for".into());
     }
     if program.len() > 40 {
         return Err("Its name is too long".into());

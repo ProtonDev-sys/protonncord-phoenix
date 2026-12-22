@@ -15,8 +15,7 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colour codes", "#rgb, #rrggbb, rgb() and hsl(), outside code blocks"),
-    Opt::switch("tint", "Colour the code", "Draw the code itself in its colour; off, a swatch goes before it", false),
+    Opt::switch("tint", "Colour the code itself", "", false),
 ];
 
 /// What goes before a code: the swatch, then a space.

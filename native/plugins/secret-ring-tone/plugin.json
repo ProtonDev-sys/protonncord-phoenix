@@ -15,8 +15,7 @@
     "title": "SecretRingTone",
     "description": "Incoming calls always ring with Discord's secret ringtone.",
     "items": [
-      {"kind": "section", "title": "Ringtone"},
-      {"kind": "switch", "id": "snow", "title": "Snow Halation", "subtitle": "Ring with the Snow Halation theme instead", "checked": false}
+      {"kind": "switch", "id": "snow", "title": "Snow Halation", "checked": false}
     ]
   }
 }

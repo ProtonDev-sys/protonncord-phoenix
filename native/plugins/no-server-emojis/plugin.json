@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoServerEmojis",
     "description": "Only standard emojis when you type :name in the message box.",
-    "items": [
-      {"kind": "text", "title": "Autocomplete", "subtitle": "Server emojis stay in the emoji picker"}
-    ]
+    "items": []
   }
 }

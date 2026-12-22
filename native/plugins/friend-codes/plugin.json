@@ -15,7 +15,7 @@
     "title": "FriendCodes",
     "description": "Makes, copies and revokes your friend codes, the links anyone can add you with.",
     "items": [
-      {"kind": "button", "id": "make", "title": "Make a friend code", "subtitle": "A link anyone can add you with", "label": "Make"}
+      {"kind": "button", "id": "make", "title": "Make a friend code", "label": "Make"}
     ]
   }
 }

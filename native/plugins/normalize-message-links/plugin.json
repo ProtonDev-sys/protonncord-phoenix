@@ -15,9 +15,8 @@
     "title": "NormalizeMessageLinks",
     "description": "Turns Canary and PTB links into discord.com links.",
     "items": [
-      {"kind": "section", "title": "Links"},
-      {"kind": "switch", "id": "shown", "title": "In messages shown", "subtitle": "Canary and PTB links in chat are drawn as discord.com links", "checked": true},
-      {"kind": "switch", "id": "sent", "title": "In messages you send", "subtitle": "And in messages you edit", "checked": true}
+      {"kind": "switch", "id": "shown", "title": "In messages shown", "checked": true},
+      {"kind": "switch", "id": "sent", "title": "In messages you send", "checked": true}
     ]
   }
 }

@@ -14,8 +14,6 @@
   "settings": {
     "title": "StickerPaste",
     "description": "Picking a sticker puts its link in the message box instead of sending it.",
-    "items": [
-      {"kind": "text", "title": "Sticker picker", "subtitle": "Add text around the link, then send it yourself"}
-    ]
+    "items": []
   }
 }

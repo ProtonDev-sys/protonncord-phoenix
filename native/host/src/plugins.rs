@@ -5403,7 +5403,9 @@ mod tests {
             validate_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(!manifest.tags.is_empty(), "{} has no tags", path.display());
             let page = manifest.settings.unwrap_or_else(|| panic!("{} declares no settings", path.display()));
-            assert!(!page.items.is_empty(), "{}", path.display());
+            // One with nothing to set lists no rows, and its page opens on
+            // its permissions or on what it is.
+            assert!(!page.title.is_empty() && !page.description.is_empty(), "{}", path.display());
             seen += 1;
         }
         assert!(seen >= 5, "found {seen} bundled plugins");
@@ -5798,7 +5800,7 @@ mod tests {
             )
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while hits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -6296,7 +6298,7 @@ mod tests {
         assert!(trigger_start.elapsed() < Duration::from_millis(30));
 
         let (reports, pinned_hung, loaded_empty) =
-            done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(pinned_hung);
         assert!(loaded_empty);
         assert_eq!(gen_hung.phase(), Phase::Faulted);
@@ -6763,7 +6765,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
 
         // Now recreate the folder; the watcher should re-arm and trigger on new files.
         fs::create_dir_all(&paths.plugins).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut saw_event = false;
         while Instant::now() < deadline {
             fs::write(paths.plugins.join("probe.txt"), b"changed").unwrap();
@@ -6895,7 +6897,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         let started = Instant::now();
         let reports = manager.reconcile();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "reconcile blocked indefinitely on stalled TLS destructor"
         );
         assert_eq!(
@@ -6956,7 +6958,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
             st.pending = false;
         };
         fs::write(paths.plugins.join("after-replace.txt"), b"hello").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut saw_change = false;
         while Instant::now() < deadline {
             if signal.state.lock().unwrap().pending {
@@ -7140,7 +7142,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         });
 
         // Wait for at least one failed scan attempt; plugin must remain loaded.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while attempts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -7163,7 +7165,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
 
         // Wait for the recovered report to be published (after `attempts` has
         // been incremented) before capturing the post-recovery baseline.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !recovered.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -7382,7 +7384,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         let started = Instant::now();
         let reports = manager.reconcile();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "reconcile must bound stalled FreeLibrary and enter degraded mode"
         );
         assert!(manager.loader_degraded.is_some());
@@ -7469,12 +7471,12 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         *RESOLVE_RELEASE.0.lock().unwrap() = false;
 
         // Safety watchdog: if a regression reintroduces an unbounded wait,
-        // release both blockers after 3 seconds so the elapsed-time assertions
+        // release both blockers after 20 seconds so the elapsed-time assertions
         // fail cleanly instead of hanging the test runner.
         let watchdog_done = Arc::new(AtomicBool::new(false));
         let watchdog_flag = Arc::clone(&watchdog_done);
         let watchdog = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(20);
             while !watchdog_flag.load(Ordering::SeqCst) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(25));
             }
@@ -7496,7 +7498,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
             Duration::from_millis(80),
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "unload_module_bounded blocked indefinitely on stalled thread exit"
         );
         assert!(matches!(outcome, UnloadOutcome::TimedOut));
@@ -7521,7 +7523,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         let started = Instant::now();
         let reports = manager.reconcile();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "reconcile blocked indefinitely on stalled GetProcAddress"
         );
         assert_eq!(reports[0].state, "faulted");

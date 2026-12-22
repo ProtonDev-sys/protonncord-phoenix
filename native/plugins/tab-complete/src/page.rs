@@ -202,10 +202,10 @@ impl View<'_> {
         let mut rows = self.blocks();
         let kept = self.servers();
         if !kept.is_empty() {
-            rows.push(section("Language servers", "Each starts in the first block it is for"));
+            rows.push(section("Language servers", ""));
             kept.iter().for_each(|server| self.server(server, &mut rows));
         }
-        rows.push(section("Add a language server", "They suggest what fits your code, from its types"));
+        rows.push(section("Add a language server", ""));
         self.finding(&mut rows);
         self.own(&mut rows);
         rows
@@ -215,7 +215,7 @@ impl View<'_> {
     fn blocks(&self) -> Vec<Row> {
         let (picked, setup) = (self.picked, self.config.setup(self.picked));
         let mut rows = vec![
-            section("Code blocks", "Pick a language to set how its blocks work"),
+            section("Code blocks", ""),
             Row::Choice {
                 id: "lang".into(),
                 title: "Language".into(),
@@ -224,13 +224,13 @@ impl View<'_> {
                 chosen: Language::ALL.iter().position(|language| *language == picked).unwrap_or(0),
             },
         ];
-        let (title, subtitle) = match picked {
-            Language::Other => ("Other blocks".to_owned(), "With no language, or one not listed"),
-            named => (format!("{} blocks", named.name()), "Tab, Enter and suggestions work in them"),
+        let title = match picked {
+            Language::Other => "All other blocks".to_owned(),
+            named => format!("{} blocks", named.name()),
         };
-        rows.push(Row::Switch { id: "lang.on".into(), title, subtitle: subtitle.into(), checked: setup.on });
+        rows.push(Row::Switch { id: "lang.on".into(), title, subtitle: String::new(), checked: setup.on });
         if picked != Language::Other {
-            rows.push(field("lang.words".into(), "Block names", "The words after ``` that mean it", &setup.words.join(" "), picked.default_words()));
+            rows.push(field("lang.words".into(), "Names after ```", "", &setup.words.join(" "), picked.default_words()));
         }
         rows.push(Row::Choice {
             id: "lang.width".into(),
@@ -242,8 +242,8 @@ impl View<'_> {
         if picked == Language::Luau {
             rows.push(Row::Switch {
                 id: "lang.end".into(),
-                title: "Close blocks".into(),
-                subtitle: "Enter after then, do or function writes the end".into(),
+                title: "Enter adds the closing end".into(),
+                subtitle: String::new(),
                 checked: setup.close_end,
             });
         }
@@ -269,11 +269,11 @@ impl View<'_> {
             words: added.words.clone(),
             newer: added.package.as_deref().and_then(|name| self.newer(name, &added.version)),
             fields: vec![
-                field(format!("words.{key}"), "Block names", "The words after ``` it is for", &added.words.join(" "), &added.first_words.join(" ")),
+                field(format!("words.{key}"), "Names after ```", "", &added.words.join(" "), &added.first_words.join(" ")),
                 field(
                     format!("args.{key}"),
                     "Arguments",
-                    &format!("What {} is started with", added.program),
+                    "",
                     &servers::joined(&added.arguments),
                     match servers::joined(&added.first_arguments).as_str() {
                         "" => "None",
@@ -389,7 +389,7 @@ impl View<'_> {
             }
             if found.is_empty() {
                 let asked: String = self.query.chars().take(40).collect();
-                found.push(text(&format!("No server for “{asked}”"), "Try the language's whole name"));
+                found.push(text(&format!("No server for “{asked}”"), ""));
             }
         }
         // What is being installed stays in sight, whatever is looked for
@@ -452,14 +452,14 @@ impl View<'_> {
 
     /// A server of the user's own, added by its command.
     fn own(&self, rows: &mut Vec<Row>) {
-        rows.push(text("Use a server you already have", "By the command that starts it"));
-        rows.push(field("own.command".into(), "Command", "Its program and arguments", self.own.0, "gopls serve").under());
-        rows.push(field("own.words".into(), "Block names", "The words after ``` it is for", self.own.1, "go golang").under());
+        rows.push(text("Use a server you already have", ""));
+        rows.push(field("own.command".into(), "Command", "", self.own.0, "gopls serve").under());
+        rows.push(field("own.words".into(), "Names after ```", "", self.own.1, "go golang").under());
         rows.push(
             match self.adding {
                 Adding::Now => text("Adding it", "Waiting for you to allow it"),
                 Adding::Failed(why) => button("own.add".into(), "Not added", why, "Try again"),
-                Adding::Idle => button("own.add".into(), "Add it", "To the language servers above", "Add"),
+                Adding::Idle => button("own.add".into(), "Add it", "", "Add"),
             }
             .under(),
         );
@@ -562,7 +562,7 @@ mod tests {
             "get.clangd [Install] clangd | C and C++",
         ]);
         assert_eq!(stage.page().iter().filter(|row| row.starts_with("get.")).count(), 5);
-        assert_eq!(stage.page()[7], "text Use a server you already have | By the command that starts it");
+        assert_eq!(stage.page()[7], "text Use a server you already have | ");
         assert!(stage.page()[8..].iter().all(|row| row.starts_with("> ")));
         // What the PC has is not offered.
         stage.config.found = vec![Server::Clangd];
@@ -651,7 +651,7 @@ mod tests {
         stage.config.servers[0].version = "0.17.0".into();
         assert_eq!(found(&stage)[0], "get.zls [Update] zls | Zig · needs Node.js · Zig support.");
         stage.query = "klingon".into();
-        assert_eq!(found(&stage), ["text No server for “klingon” | Try the language's whole name"]);
+        assert_eq!(found(&stage), ["text No server for “klingon” | "]);
     }
 
     #[test]

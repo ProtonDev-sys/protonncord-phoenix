@@ -15,8 +15,7 @@
     "title": "FixImagesQuality",
     "description": "Images in chat load at full resolution.",
     "items": [
-      {"kind": "section", "title": "Images", "subtitle": "Up to 2000 by 1200 pixels' worth; larger images are scaled to that"},
-      {"kind": "switch", "id": "original", "title": "Original files", "subtitle": "Attachments load as the file itself. GIFs then always play", "checked": false}
+      {"kind": "switch", "id": "original", "title": "Original files", "subtitle": "GIFs then always play", "checked": false}
     ]
   }
 }

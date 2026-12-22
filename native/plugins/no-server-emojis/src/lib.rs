@@ -2,7 +2,7 @@
 //! `:name` in the message box offers only standard emojis; server emojis
 //! stay in the emoji picker.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 
 const DESCRIPTION: &str = "Only standard emojis when you type :name in the message box.";
 /// The rule the host applies in Phoenix's emoji search.
@@ -20,10 +20,6 @@ impl Plugin for NoServerEmojis {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("NoServerEmojis", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Autocomplete",
-            subtitle: "Server emojis stay in the emoji picker",
-        }])?;
         // The host drops the rule again when the plugin unloads.
         self.host.expressions()?.set_rules(RULES)
     }
@@ -50,7 +46,6 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], super::DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], super::DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], "Server emojis stay in the emoji picker");
         assert_eq!(manifest["capabilities"], serde_json::json!(["expressions", "settings"]));
     }
 }

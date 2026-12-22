@@ -597,7 +597,7 @@ const CHECKS: &[Check] = &[Check {
     ],
     environment: &[],
     within: Duration::from_secs(90),
-    action: None,
+    action: Some(hold_a_number),
 }, Check {
     // No call is made: the check reads that the idle call end was changed
     // and changed back.
@@ -1414,12 +1414,12 @@ const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe So
 /// something.
 const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
-/// Opens BetterSessions' page once it has notified; the page says when it
-/// checks, and nothing about the devices.
+/// Opens BetterSessions' page once it has notified; the page says what it
+/// may do, and nothing about the devices.
 fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Checks", "sessions-page")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Permissions", "sessions-page")?;
     Ok(())
 }
 
@@ -1799,7 +1799,7 @@ fn edit_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
     // The page lists the activity as Phoenix gives it, before the edits.
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     let lines = crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
-    if !lines.iter().any(|line| line.text.contains("Playing, no application ID")) {
+    if !lines.iter().any(|line| line.text.contains("Playing, no app")) {
         return Err("the page does not list the game as Playing; see rpc-editor-page.bmp".into());
     }
     screen::press_escape(window);
@@ -4338,10 +4338,10 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         let (capture, lines) = ui.read("grok-servers")?;
         // The keyword's MCP server row: a dropdown, a switch for its one
         // server, or why there are none. The act switch's description
-        // names MCP servers too, but none of these.
+        // names MCP servers too, but does not start with them.
         let row = lines.iter().find(|line| {
             let text = line.text.trim().to_lowercase();
-            text.starts_with("mcp server") || text.starts_with("the one mcp server") || text.starts_with("claude code has")
+            text.starts_with("mcp server") || text.starts_with("claude code has")
         });
         let finding = lines.iter().any(|line| line.text.to_lowercase().contains("finding them"));
         if let Some(row) = row
@@ -4654,12 +4654,38 @@ fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, 
     // holds that, where it showed its placeholder.
     thread::sleep(Duration::from_secs(2));
     let shown = crate::e2e::shown_in_row(phoenix, window, captures, row, &format!("{name}-saved"))?;
-    if shown == "Type here" {
+    if ["Type here", "User ", "Names "].iter().any(|hint| shown.starts_with(hint)) {
         return Err(format!("the \"{row}\" field is empty after typing; see {name}-saved.bmp"));
     }
     // Back to the conversations.
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+/// Types a number past its range in CustomIdle's option, which the field
+/// then shows the end of, and a word, which leaves it; then a number whose
+/// first digit alone is under the range, stopping after that digit.
+fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ROW: &str = "Idle after (minutes)";
+    phoenix.wait_for_log("idle after 10 minutes", 1, Duration::from_secs(90))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown.starts_with("Idle after"), "idle-page")?;
+    for (typed, wanted, name) in [("5000", "1440", "idle-most"), ("soon", "1440", "idle-word"), ("3", "10", "idle-least")] {
+        crate::e2e::type_in_row(phoenix, window, captures, ROW, typed, name)?;
+        thread::sleep(Duration::from_secs(2));
+        let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
+        if shown != wanted {
+            return Err(format!("the field shows {shown:?} after \"{typed}\" was typed, not {wanted}; see {name}.bmp"));
+        }
+    }
+    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "idle-slow")?;
+    thread::sleep(Duration::from_secs(2));
+    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "idle-slow")?;
+    if shown != "120" {
+        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see idle-slow.bmp"));
+    }
+    println!("CustomIdle: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
     Ok(())
 }
 
@@ -8128,7 +8154,11 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
         thread::sleep(Duration::from_secs(1));
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
-        let lines = screen::read_text(&capture)?;
+        // Its small headings on a theme's colours are missed now and then in
+        // the whole window: the profile, in its middle, is read enlarged too.
+        let (width, height) = (capture.width, capture.height);
+        let mut lines = screen::read_text(&capture)?;
+        lines.extend(screen::read_text_in(&capture, (width / 4, 0, width * 3 / 4, height), 2)?);
         screen::press_escape(window);
         thread::sleep(Duration::from_secs(1));
         // The heading alone, which OCR may misread on a theme's colours
@@ -8140,14 +8170,17 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
             let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
             !text.starts_with("fr") && text.ends_with("since") && (6..=12).contains(&text.len())
         };
-        if let Some(since) = lines.iter().filter(heading).min_by_key(|line| line.y) {
+        // The conversation's own profile panel, at the window's right edge,
+        // has the heading too when it is open, dimmed behind the profile.
+        let in_front = |line: &&screen::Line| line.x < capture.width * 3 / 4;
+        if let Some(since) = lines.iter().filter(in_front).filter(heading).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
         }
         // On a red theme OCR can miss "Member Since" altogether. "Friends
         // Since", the next heading down, then places the card: a row of
         // text lower, the band above it is still the card.
         let friends = |line: &&screen::Line| squeezed(&line.text).trim_start_matches(|c: char| !c.is_alphanumeric()) == "friendssince";
-        if let Some(since) = lines.iter().filter(friends).min_by_key(|line| line.y) {
+        if let Some(since) = lines.iter().filter(in_front).filter(friends).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
         }
         read = lines.into_iter().map(|line| line.text).collect();
@@ -8208,16 +8241,15 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
     if red < 0.05 {
         return Err("the profile is not drawn with the hidden colours".into());
     }
-    // Copy 3y3 on the plugin's page copies the default colours, hidden.
-    // OCR may read the row's title as "Copy 3Y3".
-    let row = |text: &str| squeezed(text) == "copy3y3";
+    // Copy on the plugin's page copies the default colours, hidden.
+    let row = |text: &str| text == "Colours for your bio";
     let lines = crate::e2e::plugin_page(phoenix, window, captures, "FakeProfileThemes", row, "fake-profile-themes-page")?;
-    let title = lines.iter().find(|line| row(&line.text)).ok_or("the page has no Copy 3y3 row")?;
+    let title = lines.iter().find(|line| row(&line.text)).ok_or("the page has no row for your bio")?;
     let copy = lines
         .iter()
         .filter(|line| line.text == "Copy" && (line.center().1 - title.center().1).abs() < 30)
         .max_by_key(|line| line.x)
-        .ok_or("the Copy 3y3 row has no Copy button; see fake-profile-themes-page.bmp")?;
+        .ok_or("the row for your bio has no Copy button; see fake-profile-themes-page.bmp")?;
     // The user's clipboard is put back after; emptied, a copy of the same
     // text as before still shows.
     let _saved = crate::clipboard::Saved::take();
@@ -8231,9 +8263,9 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
         .chain("[#5865f2,#eb459e]".chars().filter_map(|c| char::from_u32(0xe0000 + c as u32)))
         .collect();
     if text != hidden {
-        return Err(format!("Copy 3y3 copied {} characters that are not the default colours", text.chars().count()));
+        return Err(format!("Copy copied {} characters that are not the default colours", text.chars().count()));
     }
-    println!("FakeProfileThemes: Copy 3y3 copied the default colours as {} characters, all but the first invisible.", text.chars().count());
+    println!("FakeProfileThemes: Copy copied the default colours as {} characters, all but the first invisible.", text.chars().count());
     Ok(())
 }
 
@@ -8345,7 +8377,7 @@ fn make_copy_and_revoke_a_friend_code(phoenix: &Phoenix, captures: &Path) -> Res
         println!("The account has friend codes of its own, so none was made or revoked.");
         return Ok(());
     }
-    if !lines.iter().any(|line| line.text == "You have no friend codes") {
+    if !lines.iter().any(|line| line.text == "No friend codes") {
         return Err("the page does not say there are no codes; see friend-codes-page.bmp".into());
     }
     press_on_page(window, captures, "friend-codes-before", make, "Make")?;

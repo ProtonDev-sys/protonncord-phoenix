@@ -9,7 +9,7 @@
 use protoncord_phoenix_api::{
     DENIED, Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, POST_NO_PINGS, PcStr,
     Plugin, Status, export_plugin,
-    options::{Options, Row},
+    options::Options,
 };
 use protonncord_plugin_kit::{clicked_message, id_field};
 use std::{ffi::c_void, sync::Arc};
@@ -44,11 +44,6 @@ impl Plugin for RepeatMessages {
 
     fn start(&mut self) -> Result<(), Status> {
         self.options.publish(TITLE, DESCRIPTION)?;
-        self.options.set_extra(vec![
-            Row::Section { title: "Message menu".into(), subtitle: String::new() },
-            Row::Text { title: "Repeat".into(), subtitle: "Sends the message's text again".into() },
-            Row::Text { title: "Repeat and Reply".into(), subtitle: "Sends it again as a reply to it".into() },
-        ])?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

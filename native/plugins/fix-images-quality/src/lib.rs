@@ -10,8 +10,7 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Images", "Up to 2000 by 1200 pixels' worth; larger images are scaled to that"),
-    Opt::switch("original", "Original files", "Attachments load as the file itself. GIFs then always play", false),
+    Opt::switch("original", "Original files", "GIFs then always play", false),
 ];
 
 /// The value for the host.

@@ -31,13 +31,13 @@ const TYPES: &[(&str, u64)] =
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Hide every activity of a type", ""),
-    Opt::switch("playing", "Playing", "Games and other programs", false),
+    Opt::switch("playing", "Playing", "", false),
     Opt::switch("streaming", "Streaming", "", false),
-    Opt::switch("listening", "Listening", "Spotify and other music", false),
+    Opt::switch("listening", "Listening", "", false),
     Opt::switch("watching", "Watching", "", false),
     Opt::switch("competing", "Competing", "", false),
     Opt::section("Hide by name", ""),
-    Opt::text(NAMES, "Hidden activities", "Names or application IDs, separated by commas", ""),
+    Opt::field(NAMES, "Hidden activities", "Names or application IDs", ""),
 ];
 
 /// The names and IDs listed, as typed.
@@ -132,9 +132,9 @@ impl Shared {
             seen.0.clone()
         };
         let mut rows =
-            vec![Row::Section { title: "Your activities now".into(), subtitle: "Switch one off to hide it by name".into() }];
+            vec![Row::Section { title: "Your activities now".into(), subtitle: String::new() }];
         if seen.is_empty() {
-            rows.push(Row::Text { title: "None".into(), subtitle: "Phoenix sends no game or other activity".into() });
+            rows.push(Row::Text { title: "None".into(), subtitle: String::new() });
         }
         for (index, activity) in seen.iter().enumerate() {
             rows.push(Row::Switch {

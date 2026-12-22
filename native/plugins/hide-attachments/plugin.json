@@ -8,14 +8,14 @@
   "enabled": false,
   "capabilities": ["menus", "render", "settings", "storage"],
   "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
-  "description": "Hide a message's attachments and embeds.",
+  "description": "Right-click a message to hide its attachments and embeds.",
   "authors": ["ProtonnCord"],
   "tags": ["Media", "Chat"],
   "settings": {
     "title": "HideAttachments",
-    "description": "Hide a message's attachments and embeds.",
+    "description": "Right-click a message to hide its attachments and embeds.",
     "items": [
-      {"kind": "section", "title": "Hidden media", "subtitle": "Hide Media on a message's menu draws it without its attachments and embeds"}
+      {"kind": "section", "title": "Hidden media"}
     ]
   }
 }

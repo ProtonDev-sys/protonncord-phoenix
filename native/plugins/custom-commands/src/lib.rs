@@ -287,7 +287,6 @@ impl Shared {
             count => format!("{count} commands"),
         };
         let mut rows = vec![
-            Row::Section { title: "Commands".into(), subtitle: String::new() },
             Row::Button { id: "edit".into(), title: FILE.into(), subtitle: active, label: "Edit commands".into() },
         ];
         if let Some(problem) = &customs.problem {

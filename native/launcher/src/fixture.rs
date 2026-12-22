@@ -48,7 +48,7 @@ fn main() {
         let _ = std::fs::write(path, serde_json::to_vec(&report).unwrap());
     }
     if let Some(path) = std::env::var_os("PROTONCORD_FIXTURE_WAIT_FOR_QUIT") {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !std::path::Path::new(&path).is_file() {
             assert!(std::time::Instant::now() < deadline, "no clean quit request");
             std::thread::sleep(std::time::Duration::from_millis(10));

@@ -8,9 +8,8 @@ use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin, options::Opt};
 use protonncord_plugin_kit::presence::{Toggle, ToggleSpec, is_spotify};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Spotify activity", ""),
-    Opt::switch("share", "Share Spotify", "Others see what you listen to on Spotify", true),
-    Opt::switch("button", "Composer button", "A button beside the message box turns sharing on and off", true),
+    Opt::switch("share", "Share Spotify", "", true),
+    Opt::switch("button", "Button beside the message box", "", true),
 ];
 
 const SPEC: ToggleSpec = ToggleSpec {

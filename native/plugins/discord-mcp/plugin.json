@@ -25,7 +25,7 @@
       {"kind": "section", "title": "What tools may do"},
       {"kind": "switch", "id": "read", "title": "Read", "subtitle": "Servers, channels, messages, members and profiles", "checked": true},
       {"kind": "switch", "id": "send", "title": "Send messages", "subtitle": "Messages, replies, files, threads and polls", "checked": true},
-      {"kind": "switch", "id": "pings", "title": "Ping people", "subtitle": "While off, nothing a tool sends mentions anyone", "checked": false},
+      {"kind": "switch", "id": "pings", "title": "Ping people", "checked": false},
       {"kind": "switch", "id": "own", "title": "Your messages and reactions", "subtitle": "Edit, delete and pin; add and remove your reactions; vote in polls", "checked": true},
       {"kind": "switch", "id": "organise", "title": "Organise", "subtitle": "Server folders, mutes, read marks, notes and your nickname", "checked": true},
       {"kind": "switch", "id": "friends", "title": "Friends and DMs", "subtitle": "Friend requests, blocks, new DMs and group DMs", "checked": false},

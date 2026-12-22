@@ -2369,7 +2369,10 @@ impl Builders {
         };
         let search = matches!(action, Action::Focus { search: true, .. });
         let mut field = controls.field(key, placeholder, commit, search)?;
-        Some(self.child_any(child_any, self.column(0.0), &mut field))
+        let holder = self.column(0.0);
+        // Where it is, so a press in it is known from one that leaves it.
+        self.place(&holder, What::Field(key));
+        Some(self.child_any(child_any, holder, &mut field))
     }
 
     /// A dropdown: its button, and while it is open its list. The list
@@ -3485,7 +3488,7 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     }
     let root = root.with(ui.child(heading, folder));
     if plugins.is_empty() {
-        return root.with(ui.words("None installed", "Plugins dropped in their folder show up here."));
+        return root.with(ui.words("None installed", ""));
     }
 
     let (shown, tag) = {
@@ -3895,8 +3898,7 @@ fn panel(ui: &Builders) -> Div {
 fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, tone::waiting());
-    // What saying yes allows is said, not left to be found out.
-    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "Only the access you leave on will be granted.");
+    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "");
     ui.fill(&text);
     let row = ui.child(ui.row(8.0), text);
     let later = ui.button("protonncord-plugin-not-now", "Not now", Action::Show(Page::Plugins));
@@ -3971,7 +3973,8 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
     };
     let items = page.map(|page| page.items).unwrap_or_default();
     let shortcuts = crate::shortcuts::listed(id);
-    let has_settings = !items.is_empty() || !shortcuts.is_empty();
+    // A heading with nothing under it is no setting.
+    let has_settings = !items.iter().all(|item| matches!(item, super::PageItem::Section { .. })) || !shortcuts.is_empty();
     let review = asks(plugin);
     let active = match selected {
         Page::Permissions(_) if !plugin.permissions.is_empty() => Page::Permissions(id),
@@ -4024,7 +4027,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
                 ui.child(ui.child(ui.row(16.0), words), ui.tag(keys, hsla(0.0, 0.0, 0.5, 0.16)))
             })
             .collect();
-        root = root.with(plugin_section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
+        root = root.with(plugin_section(ui, Some(("Shortcuts", "")), rows));
     }
     root
 }
@@ -4061,12 +4064,12 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
     let version = format!("ProtonnCord {}", env!("CARGO_PKG_VERSION"));
     let status = update::status();
     let detail = match status {
-        Status::Portable => "Updates are available in installed copies.",
-        Status::Idle => "Automatic updates are on.",
+        Status::Portable => "This copy does not update itself",
+        Status::Idle => "",
         Status::Checking => "Checking for updates…",
         Status::Current => "You’re up to date.",
-        Status::InstallFailed => "The last update could not install. Retry when you’re ready.",
-        Status::Failed => "Couldn’t check for updates. We’ll retry automatically.",
+        Status::InstallFailed => "The last update did not install",
+        Status::Failed => "Couldn’t check for updates",
     };
     let update = if let Some(ready) = update::ready() {
         ui.words(&version, &format!("Version {ready} is ready to install."))
@@ -4079,7 +4082,7 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
     };
     let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
-    let mut rows = vec![update, ui.header("Health check", "Storage, encryption and plugin isolation", run)];
+    let mut rows = vec![update, ui.header("Health check", "", run)];
     for check in checks.iter().flatten() {
         rows.push(match &check.result {
             Ok(_) => outcome_row(ui, check.name, "", "Passed", false),

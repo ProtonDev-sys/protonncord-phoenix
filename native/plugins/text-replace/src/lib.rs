@@ -42,8 +42,7 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Rules", ""),
-    Opt::switch("edits", "Edited messages", "Apply the rules when you edit a message", true),
+    Opt::switch("edits", "Edited messages too", "", true),
 ];
 
 /// The largest rules file read.

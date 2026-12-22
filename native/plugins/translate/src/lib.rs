@@ -275,7 +275,7 @@ impl State {
             SettingsItem::Choice {
                 id: "target",
                 title: "Read in",
-                subtitle: "For messages you translate",
+                subtitle: "",
                 options: &read.labels,
                 chosen: read.chosen,
             },
@@ -356,7 +356,7 @@ impl State {
                 SettingsItem::Choice {
                     id: "effort",
                     title: "Reasoning",
-                    subtitle: "Less is quicker",
+                    subtitle: "",
                     options: &EFFORT_LABELS,
                     chosen: EFFORTS.iter().position(|each| *each == effort).unwrap_or(0),
                 },
@@ -367,7 +367,7 @@ impl State {
         let sent_from = languages::Menu::new(true, &shown_config.sent_source_language);
         let sent_to = languages::Menu::new(false, &shown_config.sent_target_language);
         items.extend([
-            SettingsItem::Section { title: "Messages you read", subtitle: "Right-click a message, then Translate" },
+            SettingsItem::Section { title: "Messages you read", subtitle: "" },
             SettingsItem::Choice {
                 id: "source",
                 title: "From",
@@ -384,7 +384,7 @@ impl State {
             },
             SettingsItem::Section {
                 title: "Messages you send",
-                subtitle: "Also on the language button beside the message box",
+                subtitle: "",
             },
             SettingsItem::Switch {
                 id: "auto_translate",

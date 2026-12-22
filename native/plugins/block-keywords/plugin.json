@@ -15,10 +15,9 @@
     "title": "BlockKeywords",
     "description": "Hides messages holding words you block.",
     "items": [
-      {"kind": "section", "title": "Blocking"},
-      {"kind": "input", "id": "words", "title": "Blocked words", "subtitle": "Separated by commas"},
-      {"kind": "switch", "id": "regex", "title": "Patterns", "subtitle": "Each entry is a regular expression", "checked": false},
-      {"kind": "switch", "id": "case", "title": "Match case", "subtitle": "Upper and lower case count as different", "checked": false}
+      {"kind": "input", "id": "words", "title": "Blocked words", "hint": "spoiler, the ending"},
+      {"kind": "switch", "id": "regex", "title": "Regular expressions", "checked": false},
+      {"kind": "switch", "id": "case", "title": "Match case", "checked": false}
     ]
   }
 }

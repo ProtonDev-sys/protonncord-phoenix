@@ -13,8 +13,7 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "decode-base64";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Window", "What Decode Base64 shows"),
-    Opt::switch("encoded", "The Base64 too", "Above what each piece decodes to", false),
+    Opt::switch("encoded", "Show the Base64 too", "", false),
 ];
 
 fn is_base64(byte: u8) -> bool {

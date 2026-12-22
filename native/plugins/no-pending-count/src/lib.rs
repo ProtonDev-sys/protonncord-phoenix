@@ -10,8 +10,8 @@ use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Hide", ""),
-    Opt::switch("friends", "Friend requests", "The count beside Friends", true),
-    Opt::switch("requests", "Message requests", "The count beside Message Requests", true),
+    Opt::switch("friends", "Friend requests", "", true),
+    Opt::switch("requests", "Message requests", "", true),
 ];
 
 /// The tweak's value for the counts picked, or `None` for none.

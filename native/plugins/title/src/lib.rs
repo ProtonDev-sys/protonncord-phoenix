@@ -9,8 +9,7 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Title", ""),
-    Opt::text("name", "Name", "Shown in the window title for Discord", "ProtonnCord"),
+    Opt::field("name", "Name", "Discord", "ProtonnCord"),
 ];
 
 struct Title {

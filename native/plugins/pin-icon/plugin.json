@@ -14,8 +14,6 @@
   "settings": {
     "title": "PinIcon",
     "description": "Puts a pin on the author line of pinned messages.",
-    "items": [
-      {"kind": "text", "title": "Groups", "subtitle": "A pinned message further down a group has no author line, so it is not marked"}
-    ]
+    "items": []
   }
 }

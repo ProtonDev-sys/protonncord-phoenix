@@ -14,8 +14,6 @@
   "settings": {
     "title": "QuickThemeSwitcher",
     "description": "A button beside the message box switches between your themes.",
-    "items": [
-      {"kind": "text", "title": "Themes", "subtitle": "The palette button beside the message box lists Discord's colours and your themes"}
-    ]
+    "items": []
   }
 }

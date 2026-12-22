@@ -5,7 +5,7 @@
 //! When a friendship began comes from the account's relationships
 //! (`protoncord.events`' `lookup`, its `since`).
 
-use protoncord_phoenix_api::{Host, LogLevel, NAMED_USER, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, NAMED_USER, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::serde_json::{self, Value};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -14,7 +14,6 @@ use std::{
 
 const NAME: &str = "FriendshipRanks";
 const DESCRIPTION: &str = "Shows how long you have been friends on friends' profiles.";
-const WHERE: &str = "Under a friend's bio: Sprout, then Blooming at a month, up to Besties at five years";
 
 /// A rank: its title, what it says, and the days a friendship must have
 /// lasted, more than, to reach it. Equicord's ranks.
@@ -99,7 +98,6 @@ impl Plugin for FriendshipRanks {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(NAME, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: "Where", subtitle: WHERE }])?;
         let host = self.host;
         // Asking for the interface now has the host read the account's
         // friends now, rather than when the first profile comes.

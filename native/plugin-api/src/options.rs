@@ -13,6 +13,11 @@
 //! A text option is a text field on the page: the user types in it, and
 //! the handler is told when they leave it having changed it. A choice is
 //! one of a few names, picked from buttons or a dropdown and read as text.
+//!
+//! Most rows need no line under their title. What a field takes is shown in
+//! it while it is empty ([`Opt::field`]), and a number is held to its range
+//! as it is typed ([`Opt::number`]); a subtitle is for what the row cannot
+//! show, such as what happens later or elsewhere.
 
 use super::*;
 use std::sync::{Mutex, PoisonError};
@@ -35,6 +40,11 @@ pub enum Opt {
         options: &'static [&'static str],
         default: &'static str,
     },
+    /// Text whose field says `hint` while it is empty.
+    Field { id: &'static str, title: &'static str, subtitle: &'static str, hint: &'static str, default: &'static str },
+    /// A number from `low` to `high`, kept and read as text: whole where
+    /// both of those are.
+    Number { id: &'static str, title: &'static str, low: f64, high: f64, default: &'static str },
     /// A heading for the options after it.
     Section { title: &'static str, subtitle: &'static str },
 }
@@ -46,6 +56,18 @@ impl Opt {
 
     pub const fn text(id: &'static str, title: &'static str, subtitle: &'static str, default: &'static str) -> Self {
         Self::Text { id, title, subtitle, default }
+    }
+
+    /// Text whose field shows, while it is empty, what goes in it.
+    pub const fn field(id: &'static str, title: &'static str, hint: &'static str, default: &'static str) -> Self {
+        Self::Field { id, title, subtitle: "", hint, default }
+    }
+
+    /// A number from `low` to `high`. One typed past either becomes it, what
+    /// is no number leaves the one before, and nothing at all is `default`
+    /// again: the field shows which.
+    pub const fn number(id: &'static str, title: &'static str, low: f64, high: f64, default: &'static str) -> Self {
+        Self::Number { id, title, low, high, default }
     }
 
     /// One of `options`, 2 to [`MAX_CHOICES`] names, `default` being one
@@ -66,7 +88,11 @@ impl Opt {
 
     fn id(&self) -> Option<&'static str> {
         match *self {
-            Self::Switch { id, .. } | Self::Text { id, .. } | Self::Choice { id, .. } => Some(id),
+            Self::Switch { id, .. }
+            | Self::Text { id, .. }
+            | Self::Field { id, .. }
+            | Self::Number { id, .. }
+            | Self::Choice { id, .. } => Some(id),
             Self::Section { .. } => None,
         }
     }
@@ -76,6 +102,15 @@ impl Opt {
 enum Value {
     Switch(bool),
     Text(String),
+}
+
+impl Value {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Switch(_) => "",
+        }
+    }
 }
 
 /// The one of `options` that `text` names: whatever its capitals, or its
@@ -92,6 +127,25 @@ fn named(options: &[&'static str], text: &str, default: &'static str) -> &'stati
         .or_else(|| options.iter().find(starts))
         .copied()
         .unwrap_or(default)
+}
+
+/// The number `typed` is, held from `low` to `high`, as it is kept. `None`
+/// for what is no number.
+fn held(typed: &str, low: f64, high: f64) -> Option<String> {
+    let typed = typed.trim().trim_end_matches('%').trim_end();
+    let whole = low.fract() == 0.0 && high.fract() == 0.0;
+    // Where numbers are whole, the comma of "1,440" parts its thousands.
+    let thousands = |typed: &str| {
+        let mut parts = typed.split(',');
+        parts.next().is_some_and(|first| (1..=3).contains(&first.len())) && parts.all(|part| part.len() == 3)
+    };
+    let typed = if whole && thousands(typed) { typed.replace(',', "") } else { typed.replace(',', ".") };
+    let number: f64 = typed.parse().ok()?;
+    if number.is_nan() {
+        return None;
+    }
+    let held = number.clamp(low, high);
+    Some(if whole { held.round() } else { held }.to_string())
 }
 
 /// A plugin's options and their values.
@@ -193,8 +247,14 @@ impl Options {
             };
             values.push(match *option {
                 Opt::Switch { default, .. } => Value::Switch(saved.map_or(default, |bytes| bytes.first() == Some(&1))),
-                Opt::Text { default, .. } => Value::Text(
+                Opt::Text { default, .. } | Opt::Field { default, .. } => Value::Text(
                     saved.and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_else(|| default.to_owned()),
+                ),
+                // One saved before the option was a number may be anything.
+                Opt::Number { low, high, default, .. } => Value::Text(
+                    saved
+                        .and_then(|bytes| held(std::str::from_utf8(&bytes).ok()?, low, high))
+                        .unwrap_or_else(|| default.to_owned()),
                 ),
                 Opt::Choice { options, default, .. } => {
                     let saved = saved.and_then(|bytes| String::from_utf8(bytes).ok());
@@ -277,11 +337,13 @@ impl Options {
                     SettingsItem::Switch { id, title, subtitle, checked: values[index] == Value::Switch(true) }
                 }
                 Opt::Text { id, title, subtitle, .. } => {
-                    let value = match &values[index] {
-                        Value::Text(text) => text.as_str(),
-                        Value::Switch(_) => "",
-                    };
-                    SettingsItem::Input { id, title, subtitle, value, secret: false }
+                    SettingsItem::Input { id, title, subtitle, value: values[index].text(), secret: false }
+                }
+                Opt::Field { id, title, subtitle, hint, .. } => {
+                    SettingsItem::Field { id, title, subtitle, value: values[index].text(), hint, search: false }
+                }
+                Opt::Number { id, title, default, .. } => {
+                    SettingsItem::Field { id, title, subtitle: "", value: values[index].text(), hint: default, search: false }
                 }
                 Opt::Choice { id, title, subtitle, options, .. } => {
                     let chosen = match &values[index] {
@@ -308,11 +370,23 @@ impl Options {
             Opt::Switch { .. } => self.set(at, Value::Switch(value != 0)),
             // The field was left with other text in it: what was typed is
             // read from the page.
-            Opt::Text { .. } => {
-                let typed = self.settings.input_text(id, 0).inspect_err(|_| {
-                    self.set_notice("What you typed could not be read.");
-                })?;
+            Opt::Text { .. } | Opt::Field { .. } => {
+                let typed = self.typed(id)?;
                 self.set(at, Value::Text(typed.trim().chars().take(MAX_TEXT).collect()))
+            }
+            Opt::Number { low, high, default, .. } => {
+                let typed = self.typed(id)?;
+                // Emptied, it is what it was at first.
+                let typed = if typed.trim().is_empty() { default } else { &typed };
+                let changed = match held(typed, low, high) {
+                    Some(number) => self.set(at, Value::Text(number))?,
+                    None => false,
+                };
+                if !changed {
+                    // The field goes back to the number there is.
+                    self.republish()?;
+                }
+                Ok(changed)
             }
             // The number of the option picked.
             Opt::Choice { options, .. } => match options.get(usize::from(value)) {
@@ -321,6 +395,11 @@ impl Options {
             },
             Opt::Section { .. } => Ok(false),
         }
+    }
+
+    /// What was typed in the field of the option `id`.
+    fn typed(&self, id: &str) -> Result<String, Status> {
+        self.settings.input_text(id, 0).inspect_err(|_| self.set_notice("What you typed could not be read."))
     }
 
     /// Changes a switch from the plugin's own code, such as its composer
@@ -336,7 +415,7 @@ impl Options {
     /// button, and saves it.
     pub fn set_text(&self, id: &str, text: &str) -> Result<bool, Status> {
         match self.index(id) {
-            Some(at) if matches!(self.options[at], Opt::Text { .. }) => {
+            Some(at) if matches!(self.options[at], Opt::Text { .. } | Opt::Field { .. } | Opt::Number { .. }) => {
                 self.set(at, Value::Text(text.trim().chars().take(MAX_TEXT).collect()))
             }
             _ => Err(INVALID_ARGUMENT),
@@ -367,5 +446,29 @@ impl Options {
         self.notice.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.republish()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held;
+
+    #[test]
+    fn a_number_is_held_to_its_range() {
+        let volume = |typed| held(typed, 0.0, 100.0);
+        assert_eq!(volume("50").as_deref(), Some("50"));
+        assert_eq!(volume(" 250% ").as_deref(), Some("100"));
+        assert_eq!(volume("-3").as_deref(), Some("0"));
+        assert_eq!(volume("33.6").as_deref(), Some("34"));
+        assert_eq!(volume("loud"), None);
+        assert_eq!(volume("nan"), None);
+        assert_eq!(volume("33,6").as_deref(), Some("34"));
+        assert_eq!(held("1,440", 10.0, 2000.0).as_deref(), Some("1440"));
+        assert_eq!(held("1,440", 10.0, 1000.5).as_deref(), Some("10"));
+        // A range with a fraction in it keeps fractions, typed either way.
+        let speed = |typed| held(typed, 0.5, 1.5);
+        assert_eq!(speed("1,25").as_deref(), Some("1.25"));
+        assert_eq!(speed("0").as_deref(), Some("0.5"));
+        assert_eq!(speed("1").as_deref(), Some("1"));
     }
 }
