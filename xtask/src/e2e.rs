@@ -275,11 +275,14 @@ impl Ui<'_> {
                 }
             }
             positions.push(row.as_ref().map(|row| (row.x, row.y)));
+            // Reading the same row again may place it a pixel or two off,
+            // as OCR takes the picture for a little more or less tilted.
+            let near = |position: &Option<(i32, i32)>, row: &Line| {
+                position.is_some_and(|(x, y)| (x - row.x).abs() <= 3 && (y - row.y).abs() <= 3)
+            };
             if let Some(row) = row
                 && positions.len() >= 3
-                && positions[positions.len() - 3..]
-                    .iter()
-                    .all(|position| *position == Some((row.x, row.y)))
+                && positions[positions.len() - 3..].iter().all(|position| near(position, &row))
             {
                 return Ok(row);
             }
@@ -287,7 +290,7 @@ impl Ui<'_> {
             thread::sleep(Duration::from_millis(250));
         }
         Err(self.failure(
-            &format!("no settled {label} row under the ProtonnCord heading"),
+            &format!("no settled {label} row under the ProtonnCord heading, last at {:?}", &positions[positions.len().saturating_sub(8)..]),
             "sidebar",
             &last,
         ))
