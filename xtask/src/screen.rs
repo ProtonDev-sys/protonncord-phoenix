@@ -224,6 +224,12 @@ impl Capture {
         [bgra[2], bgra[1], bgra[0]]
     }
 
+    /// Where the DM or channel list ends: 440 pixels in, however wide the
+    /// window is, and sooner in a narrow one. The conversation is past it.
+    pub fn list_end(&self) -> i32 {
+        (self.width / 3).min(440)
+    }
+
     /// Saves the capture as a BMP, for looking at a failed check.
     pub fn save(&self, path: &Path) {
         let size = self.pixels.len() as u32;
