@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["send", "settings", "desktop"],
   "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
-  "description": "A time in backticks, such as `18:30` or `6:30 pm`, is sent as one everyone sees in their own time zone. A button puts the time now in the message box.",
+  "description": "Sends a time in backticks, such as `18:30`, in everyone's own time zone.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Commands"],
   "settings": {

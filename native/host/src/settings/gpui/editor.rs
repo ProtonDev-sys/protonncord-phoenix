@@ -92,9 +92,9 @@ const RESET: f32 = 72.0;
 /// How wide a colour's swatch and its field are.
 const SWATCH: f32 = 64.0;
 const HEX_FIELD: f32 = 128.0;
-/// How wide a dropdown and a line of text are beside their words.
+/// How wide a dropdown is beside its words, and the theme's name.
 const CONTROL: f32 = 280.0;
-const TEXT_FIELD: f32 = 380.0;
+const NAME_FIELD: f32 = 380.0;
 
 /// The parts of Phoenix a person would name, each with the colour that
 /// paints it.
@@ -530,8 +530,8 @@ fn choice_row(ui: &Builders, title: &str, detail: &str, path: &'static str, opti
 
 /// A question asked in a row's place: what would be done, the button that
 /// does it and the one that does not.
-fn asked_row(ui: &Builders, title: &str, detail: &str, label: &str, action: Action) -> Div {
-    let words = ui.words(title, detail);
+fn asked_row(ui: &Builders, title: &str, label: &str, action: Action) -> Div {
+    let words = ui.words(title, "");
     ui.fill(&words);
     let row = ui.child(ui.row(8.0), words);
     let keep = ui.button("protonncord-theme-keep", "Keep", Action::Keep);
@@ -550,7 +550,7 @@ fn colours_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         let used = theme.colour("background-base-lowest");
         let moved = match (given, used) {
             (Some(given), Some(used)) if far_apart(given, used) => Some(format!(
-                "Used {}, as {}: text could not be read on it as it is.",
+                "Shown {}, as {}, so that text can be read on it",
                 if lightness_of(used) < lightness_of(given) { "darker" } else { "lighter" },
                 crate::theme_edit::hex(used | 0xff)
             )),
@@ -559,31 +559,24 @@ fn colours_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         let rows = vec![
             colour("Background", moved.as_deref().unwrap_or_default(), "palette.background"),
             colour("Accent", "", "palette.accent"),
-            colour("Text", "Left alone, it is made to read well on the background.", "palette.text"),
+            colour("Text", "", "palette.text"),
         ];
-        section(ui, Some(("Main colours", "Every other colour is made from these three, and kept readable.")), rows)
+        section(ui, Some(("Main colours", "")), rows)
     } else {
-        let named = theme.colors.len();
         let row = if asked() == Some(Asked::Remake) {
-            asked_row(
-                ui,
-                "Replace its colours?",
-                "The colours it names go, for ones made from its background, accent and text. Duplicate it first to keep them.",
-                "Replace",
-                Action::RemakeTheme,
-            )
+            let title = match theme.colors.len() {
+                1 => "Replace its one colour?".to_owned(),
+                named => format!("Replace its {named} colours?"),
+            };
+            asked_row(ui, &title, "Replace", Action::RemakeTheme)
         } else {
-            let line = format!(
-                "It names {named} colour{} itself. Made from three, the rest follow whenever one of them changes.",
-                if named == 1 { "" } else { "s" }
-            );
-            ui.header("Make it from three colours", &line, ui.button("protonncord-theme-remake", "Remake", Action::Ask(Asked::Remake)))
+            ui.header("Make it from three colours", "", ui.button("protonncord-theme-remake", "Remake", Action::Ask(Asked::Remake)))
         };
         section(ui, Some(("Main colours", "")), vec![row])
     };
-    let mut parts: Vec<Div> = PARTS.iter().map(|(title, token)| colour(title, token, intern(&format!("colors.{token}")))).collect();
-    parts.push(colour("Gradient theme panels", "One colour for the panels of an account that uses one of Discord's gradient themes.", "panels"));
-    vec![main, section(ui, Some(("Parts", "Change one by itself. Reset gives it back to the theme.")), parts)]
+    let mut parts: Vec<Div> = PARTS.iter().map(|(title, token)| colour(title, "", intern(&format!("colors.{token}")))).collect();
+    parts.push(colour("Gradient theme panels", "", "panels"));
+    vec![main, section(ui, Some(("Parts", "")), parts)]
 }
 
 /// A colour's lightness, 0 to 1: the mean of its strongest and weakest
@@ -634,7 +627,7 @@ fn every_tab(ui: &Builders, view: &mut View, theme: &ThemeEntry, id: &'static st
         theme_editor::with(|editing| editing.picker = None);
     }
     if visible == 0 {
-        return vec![top, ui.words("No colours", "Nothing matches. Try fewer letters, or All colours.")];
+        return vec![top, ui.words("Nothing found", "")];
     }
     let rows = listed[..visible].iter().map(|token| colour_row(ui, view, theme, token, "", intern(&format!("colors.{token}")))).collect();
     let line = ui.small(&format!("Showing {visible} of {total}"));
@@ -667,7 +660,7 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
             if scale < 0.01 {
                 "Square".to_owned()
             } else if (scale - 1.0).abs() < 0.01 {
-                "Phoenix's".to_owned()
+                "Default".to_owned()
             } else {
                 format!("× {scale:.2}")
             }
@@ -679,7 +672,7 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         Some(Value::String(colour)) if !colour.eq_ignore_ascii_case("none") => 2,
         Some(_) => 1,
     };
-    let options = ["Phoenix's own", "None", "Coloured"].map(str::to_owned);
+    let options = ["Default", "None", "Coloured"].map(str::to_owned);
     let values = [None, Some("false".to_owned()), Some("\"#000000cc\"".to_owned())];
     shape.push(choice_row(ui, "Shadows", "", "shadows", &options, shadows, &values));
     if shadows == 2 {
@@ -699,13 +692,13 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
             Some("light") => 4,
             _ => 0,
         };
-        shape.push(choice_row(ui, "Based on", "Where the colours it does not name come from.", "base", &bases, chosen, &values));
+        shape.push(choice_row(ui, "Based on", "", "base", &bases, chosen, &values));
     }
 
     let families = families();
     let font = |title: &str, detail: &str, path: &'static str| {
         let current = crate::theme_edit::value(manifest, path).and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
-        let mut options = vec!["Phoenix's own".to_owned()];
+        let mut options = vec!["Default".to_owned()];
         let mut values = vec![None];
         // One the theme names that Windows does not have is still listed.
         if let Some(current) = current.filter(|current| !families.iter().any(|family| family.eq_ignore_ascii_case(current))) {
@@ -727,7 +720,7 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         font("Headings", "", "fonts.headings"),
         font("Code", "", "fonts.code"),
     ];
-    vec![section(ui, Some(("Shape and text", "")), shape), section(ui, Some(("Fonts", "")), fonts)]
+    vec![section(ui, None, shape), section(ui, Some(("Fonts", "")), fonts)]
 }
 
 /// The image behind Phoenix, and how it is shown.
@@ -769,16 +762,22 @@ fn background_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         let panels = &NUMBERS[theme_editor::IMAGE_SURFACES];
         rows.push(number_row(ui, view, panels, "Panel opacity", "", &percent(panels)));
     }
-    vec![section(ui, Some(("Background", "")), rows)]
+    vec![section(ui, None, rows)]
 }
 
-/// The editor for the theme `id`.
+/// The editor for the theme `id`: Phoenix in it with its switch, as on a
+/// plugin's page, then its parts, and last what is done with it as a whole.
 pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate::settings::Catalog) -> Rows {
-    let top = |name: &str| page_top(ui, "protonncord-theme-back", Page::Themes, name);
+    const BACK: &str = "protonncord-theme-back";
+    let top = |name: &str| page_top(ui, BACK, Page::Themes, name);
     if theme_editor::editing() != Some(id) {
         reset_token_browse();
         if let Err(error) = theme_editor::open(id) {
-            return root.with(top(id)).with(problem_card(ui, ("This theme cannot be edited here", error, tone::problem())));
+            // Of what is no theme, the list says what it is instead.
+            let error = catalog.theme_by_id(id).and_then(|theme| theme.error.clone()).unwrap_or(error);
+            let root = root.with(top(id)).with(problem_card(ui, ("", error, tone::problem())));
+            // What was put in the folder and is not there to be edited.
+            return if catalog.theme_by_id(id).is_some() { root.with(whole(ui, id, false)) } else { root };
         }
     }
     let view = theme_editor::with(|editing| View { manifest: editing.manifest.clone(), picker: editing.picker, tab: editing.tab.min(TABS.len() - 1) });
@@ -786,28 +785,26 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
         return root.with(top(id)).with(ui.words("This theme is no longer installed", ""));
     };
     let name = view.manifest.get("name").and_then(Value::as_str).unwrap_or(id);
-    let description = view.manifest.get("description").and_then(Value::as_str).unwrap_or_default();
     super::super::field::set_text(theme_editor::NAME, name);
-    super::super::field::set_text(theme_editor::DESCRIPTION, description);
     let active = catalog.active_theme.as_deref() == Some(id);
-    let root = root.with(top(name));
-
-    let labelled = |title: &str, detail: &str, control: Div| {
-        let words = ui.words(title, detail);
-        ui.fill(&words);
-        ui.child(ui.child(ui.row(16.0), words), control)
-    };
-    let using = ui.toggle(&format!("protonncord-theme-{id}"), active, Action::ToggleTheme { id: id.to_owned() });
-    let about = vec![
-        ui.preview(&Preview::of(Some(theme))),
-        labelled("Name", "", ui.theme_field(theme_editor::NAME, "Name", TEXT_FIELD)),
-        labelled("Description", "", ui.theme_field(theme_editor::DESCRIPTION, "Nothing yet", TEXT_FIELD)),
-        labelled("Use this theme", "", using),
-    ];
-    let mut root = root.with(section(ui, None, about));
-    if let Some(error) = &theme.error {
-        root = root.with(problem_card(ui, ("This theme cannot be used as it is", error.clone(), tone::problem())));
+    // Its name is the page's title, and is changed there.
+    let field = ui.theme_field(theme_editor::NAME, "Name", NAME_FIELD);
+    let room = ui.map(ui.flex, ui.div());
+    ui.fill(&room);
+    let back = ui.icon(BACK, "ArrowLargeLeft", "Back", Action::Show(Page::Themes));
+    let mut top = [back, field, room].into_iter().fold(ui.top_row(8.0), |top, part| ui.child(top, part));
+    // One that cannot be used can still be switched off.
+    if active || theme.error.is_none() {
+        top = ui.child(top, ui.toggle(&format!("protonncord-theme-{id}"), active, Action::ToggleTheme { id: id.to_owned() }));
     }
+    let mut root = root.with(top);
+    if let Some(error) = &theme.error {
+        root = root.with(problem_card(ui, ("", error.clone(), tone::problem())));
+    }
+    if let Some(unknown) = unknown_colours(theme) {
+        root = root.with(problem_card(ui, ("", unknown, tone::waiting())));
+    }
+    root = root.with(ui.preview(&Preview::of(Some(theme))));
 
     let tabs = ui.map(ui.flex, ui.div());
     ui.gap(&tabs, 8.0);
@@ -821,23 +818,34 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
         2 => shape_tab(ui, &view, theme),
         _ => background_tab(ui, &view, theme),
     };
-    root = shown.into_iter().fold(root, Rows::with);
+    shown.into_iter().fold(root, Rows::with).with(whole(ui, id, true))
+}
 
-    // What is done with the theme as a whole, last.
-    let whole = if asked() == Some(Asked::Remove(id.to_owned())) {
-        asked_row(ui, "Remove this theme?", "It goes to the Recycle Bin, and can be had back from there.", "Remove", Action::RemoveTheme { id: id.to_owned() })
-    } else {
-        let row = ui.map(ui.flex, ui.div());
-        ui.gap(&row, 8.0);
-        let button = |row: Div, key: &str, label: &str, action: Action| {
-            ui.child_button(row, ui.button(&format!("protonncord-theme-{key}"), label, action))
-        };
+/// The colours the theme names that Phoenix does not have: misspelt, most
+/// likely.
+fn unknown_colours(theme: &ThemeEntry) -> Option<String> {
+    let unknown = crate::palette::unknown_tokens(theme.colors.keys());
+    match unknown.as_slice() {
+        [] => None,
+        [one] => Some(format!("Discord has no colour called {one}")),
+        some => Some(format!("Discord has no colours called {}", join(some))),
+    }
+}
+
+/// What is done with the theme as a whole; one that could not be read is
+/// only there to be looked at in its folder and removed.
+fn whole(ui: &Builders, id: &'static str, readable: bool) -> Div {
+    let row = ui.map(ui.flex, ui.div());
+    ui.gap(&row, 8.0);
+    let button = |row: Div, key: &str, label: &str, action: Action| ui.child_button(row, ui.button(&format!("protonncord-theme-{key}"), label, action));
+    let row = if readable {
         let row = button(row, "duplicate", "Duplicate", Action::DuplicateTheme { id: id.to_owned() });
-        let row = button(row, "export", "Export", Action::ExportTheme { id: id.to_owned() });
-        let row = button(row, "folder", "Open folder", Action::OpenFolder(Folder::Theme(id)));
-        button(row, "remove", "Remove", Action::Ask(Asked::Remove(id.to_owned())))
+        button(row, "export", "Export", Action::ExportTheme { id: id.to_owned() })
+    } else {
+        row
     };
-    root.with(section(ui, Some(("This theme", "Export packs it into a .zip in Downloads, to pass on.")), vec![whole]))
+    let row = button(row, "folder", "Open folder", Action::OpenFolder(Folder::Theme(id)));
+    button(row, "remove", "Move to Recycle Bin", Action::RemoveTheme { id: id.to_owned() })
 }
 
 #[cfg(test)]

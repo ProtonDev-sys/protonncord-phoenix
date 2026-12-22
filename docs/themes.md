@@ -7,11 +7,11 @@ themes\midnight-orchid\theme.json
 themes\midnight-orchid\sky.gif
 ```
 
-Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there. One theme is active at a time. The folder is watched: adding a theme, editing its `theme.json` or replacing its image applies within about half a second, with no restart. **Open folder** on the page opens the themes folder.
+Click a theme on **ProtonnCord → Themes** to use it, or **Discord** for Discord's own colours. One theme is active at a time. The folder is watched: adding a theme, editing its `theme.json` or replacing its image applies within about half a second, with no restart. The folder button on the page opens the themes folder.
 
 ## Making a theme in the app
 
-**New theme** on the Themes page makes a theme from the colours Phoenix is showing, switches it on and opens its editor. **Edit** on any theme's card opens the same editor. Everything in it applies as it is changed and is saved to the theme's `theme.json`; there is nothing to save or reload.
+**New theme** on the Themes page makes a theme from the colours Phoenix is showing, switches it on and opens its editor. The pencil on a theme's card opens the same editor, with the theme's name at its head. Everything in it applies as it is changed and is saved to the theme's `theme.json`; there is nothing to save or reload.
 
 | Tab | What it changes |
 | --- | --- |
@@ -22,7 +22,7 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 
 A colour's swatch opens Discord's colour picker under it: a square of the colour's shades, a strip of hues and a field for its hex. A colour that lets what is behind it show through has a slider for how much. The row's own field takes any colour written as in [Colours](#colours). **Reset** beside a value takes it out of the file, so it goes back to what the theme's main colours, or Phoenix, give it.
 
-A theme's card also has **Duplicate** and **Remove**. Remove asks first and sends the folder to the Recycle Bin. **Import** on the Themes page brings in a theme from a `.zip` or a `theme.json`; **Export** in the editor writes the theme as a `.zip` in Downloads.
+**Duplicate**, **Export** and **Move to Recycle Bin** are at the foot of the editor. Export writes the theme as a `.zip` in Downloads, and **Import** on the Themes page brings one in from a `.zip` or a `theme.json`.
 
 The themes that come with ProtonnCord can be edited and removed like any other. One that was removed is listed in `themes\.removed`, and an update does not bring it back; taking its line out of that file does.
 
@@ -49,8 +49,7 @@ The themes that come with ProtonnCord can be edited and removed like any other. 
 | Key | Value | Default |
 | --- | --- | --- |
 | `name` | Shown on the Themes page. | required |
-| `description` | Shown under the name. | the number of colours |
-| `version`, `authors` | For readers of the file; not shown. | |
+| `description`, `version`, `authors` | For readers of the file; not shown. | |
 | `palette` | `background`, `accent` and, if wanted, `text`: three colours every token is made from. | none |
 | `base` | `dark`, `darker`, `midnight` or `light`: the Phoenix theme the colours the theme does not set come from. | the one the account uses |
 | `colors` | Token names to colours, over what `palette` or `base` gives. | none |
@@ -84,7 +83,7 @@ Text comes in four strengths (`text-strong`, `text-default`, `text-subtle`, `tex
 
 The brand colour is in two kinds of token. Controls bring their own text and icon colours (`control-primary-background-*` with `control-primary-text-*`, `switch-background-selected-*` with `switch-thumb-background-selected-*`, `checkbox-*`, `radio-*`, `badge-primary-*`), so a bright accent can carry dark text there. `background-brand` and `interactive-accent-background-*` are painted under the interface's ordinary light text, so they need a shade that text is readable on. Aurora and Christmas Cat use a bright colour for the first kind and a deeper one for the second.
 
-A token Phoenix does not have is ignored, and the theme's card says so ("2 colours Phoenix does not have"), so a misspelt name is easy to find.
+A token Phoenix does not have is ignored, and the theme's page names it, so a misspelt name is easy to find.
 
 The colours reach every window Phoenix draws: the main window, pop-outs, menus, tooltips, dialogs and User Settings, including the ProtonnCord pages, whose accents follow `background-brand`, `status-positive`, `status-warning` and `status-danger`.
 
@@ -149,7 +148,7 @@ Images are decoded off Phoenix's thread. Still images larger than 8192 pixels on
 
 ## When a theme cannot be used
 
-The Themes page lists every folder with a `theme.json`, and says on its card what is wrong with one that cannot be used: JSON that does not parse (with the line and column), no `name`, a colour that cannot be read, a value out of range, a `base` Phoenix does not have, or a background image that is missing or not an image. Such a theme cannot be switched on; fixing the file brings it back at once. A Vencord or BetterDiscord `.css` theme, a theme still in its `.zip`, or a `theme.json` dropped straight into the themes folder is listed with what to do instead.
+The Themes page lists every folder with a `theme.json`, and says on its card what is wrong with one that cannot be used: JSON that does not parse (with the line and column), no `name`, a colour that cannot be read, a value out of range, a `base` Phoenix does not have, or a background image that is missing or not an image. Such a theme cannot be switched on; fixing the file brings it back at once. A theme's `.zip` dropped into the themes folder is unpacked. A Vencord or BetterDiscord `.css` theme, or a `theme.json` dropped straight into the folder, is listed with what to do instead.
 
 ## What a theme cannot change
 
@@ -161,4 +160,4 @@ Plugins can lay colours, saturation, `panels`, fonts, `radius`, `shadows` and `t
 
 ## Sharing a theme
 
-A theme is its folder: **Export** in its editor zips it, and **Import** on the Themes page takes that `.zip`; unzipping it into the themes folder by hand does the same. A theme is data only. It cannot run code, and its image must be a file in its own folder.
+A theme is its folder: **Export** in its editor zips it, and **Import** on the Themes page takes that `.zip`, as the themes folder does. A theme is data only. It cannot run code, and its image must be a file in its own folder.

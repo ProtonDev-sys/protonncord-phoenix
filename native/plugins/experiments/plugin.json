@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["client", "settings"],
   "permissions": { "discord": ["interface"] },
-  "description": "Shows Discord's Experiments, Build Overrides and Developer Options pages in User Settings.",
+  "description": "Shows Discord's Experiments and developer pages in User Settings.",
   "authors": ["ProtonnCord"],
   "tags": ["Developers"],
   "settings": {

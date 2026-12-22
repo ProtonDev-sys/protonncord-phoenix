@@ -39,6 +39,11 @@ pub(crate) enum What<'a> {
     Composer(&'a str),
     /// A plugin's composer menu, the dialog itself.
     Menu(&'a str),
+    /// A row of cards that light under the mouse, by its number down the
+    /// page.
+    Cards(u16),
+    /// An icon that does.
+    Icon(&'a str),
 }
 
 /// Where a thing is in the window, in the pixels pages are laid out in.
@@ -145,6 +150,13 @@ pub(crate) fn clock() -> u64 {
 pub(crate) fn laid_since(what: What<'_>, since: u64) -> bool {
     let tagged = tagged();
     tagged.slots.iter().zip(tagged.laid).any(|(slot, laid)| slot.is_some_and(|(held, place)| held == what && place.is_some()) && laid > since)
+}
+
+/// Everything laid out since `clock` read `since` that holds the point.
+pub(crate) fn laid_at(x: f32, y: f32, since: u64) -> Vec<(What<'static>, Place)> {
+    let tagged = tagged();
+    let laid = tagged.slots.iter().zip(tagged.laid).filter(|(_, laid)| *laid > since).filter_map(|(slot, _)| *slot);
+    laid.filter_map(|(what, place)| place.filter(|place| place.holds(x, y)).map(|place| (what, place))).collect()
 }
 
 /// The slider whose track, where it was last laid out, holds the point.

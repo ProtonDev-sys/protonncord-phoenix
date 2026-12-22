@@ -758,8 +758,9 @@ pub(crate) enum Mouse {
     Wheeled,
 }
 
-/// What is told of the mouse; for a list that marks the option under it.
-static MOUSE: Mutex<Option<fn(Mouse)>> = Mutex::new(None);
+/// What is told of the mouse; for a list that marks the option under it, and
+/// cards that light.
+static MOUSE: Mutex<Vec<fn(Mouse)>> = Mutex::new(Vec::new());
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1133,7 +1134,10 @@ pub(crate) fn watch_mouse(told: fn(Mouse)) -> bool {
     if !wire() {
         return false;
     }
-    *MOUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some(told);
+    let mut watching = MOUSE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !watching.iter().any(|&known| std::ptr::fn_addr_eq(known, told)) {
+        watching.push(told);
+    }
     true
 }
 
@@ -1347,8 +1351,9 @@ fn tell_mouse(window: HWND, message: u32, lparam: LPARAM) {
         WM_MOUSEWHEEL => Some(Mouse::Wheeled),
         _ => None,
     };
-    let told = did.and_then(|_| *MOUSE.lock().unwrap_or_else(PoisonError::into_inner));
-    if let (Some(did), Some(told)) = (did, told) {
+    let Some(did) = did else { return };
+    let watching = MOUSE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for told in watching {
         let _ = std::panic::catch_unwind(|| told(did));
     }
 }

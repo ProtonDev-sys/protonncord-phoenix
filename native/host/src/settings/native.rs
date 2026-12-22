@@ -2133,6 +2133,11 @@ fn searched() -> std::sync::MutexGuard<'static, Searched> {
     SEARCHED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a dropdown with a search is open.
+pub(crate) fn searching() -> bool {
+    searched().key.is_some()
+}
+
 /// Has Phoenix draw its window again, and what the host draws in it:
 /// what a dropdown is given changed.
 fn redraw() {

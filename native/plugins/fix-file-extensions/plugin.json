@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["uploads", "settings"],
   "permissions": { "messages": ["rewrite", "files"] },
-  "description": "Renames files you send with rare extensions to the common one Discord plays or shows.",
+  "description": "Renames files with rare extensions to ones Discord plays or shows.",
   "authors": ["ProtonnCord"],
   "tags": ["Media", "Utility"],
   "settings": {

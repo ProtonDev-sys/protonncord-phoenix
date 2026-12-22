@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["client", "settings"],
   "permissions": { "discord": ["interface"] },
-  "description": "Each of your signed-in accounts can be in a voice call at once: joining a call on one no longer hangs up another's.",
+  "description": "Each of your signed-in accounts can be in a voice call at once.",
   "authors": ["ProtonnCord"],
   "tags": ["Voice", "Utility"],
   "settings": {
