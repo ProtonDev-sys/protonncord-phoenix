@@ -5083,7 +5083,10 @@ pub(crate) fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str
         capture.save(&captures.join(format!("{name}.bmp")));
         let lines = screen::read_text(&capture)?;
         if let Some(title) = lines.iter().find(|line| line.text == row) {
-            let in_row = |line: &&screen::Line| line.text == label && (line.center().1 - title.center().1).abs() < 30;
+            // Right of the title, which may read as the button does ("Remove").
+            let in_row = |line: &&screen::Line| {
+                line.text == label && line.x > title.right && (line.center().1 - title.center().1).abs() < 30
+            };
             // OCR may miss a short label alone on a button ("Reset"), which
             // it reads at twice the size.
             let mut button = lines.iter().filter(in_row).max_by_key(|line| line.x).cloned();
@@ -6514,7 +6517,8 @@ fn read_profile(shown: &screen::Capture, x: i32) -> Result<Vec<screen::Line>> {
 /// the capture, or closes it again and returns `None` when it shows none.
 fn role_in_profile(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32)) -> Result<Option<(ShownRole, screen::Capture)>> {
     screen::click(window, x, y);
-    thread::sleep(Duration::from_secs(3));
+    // A profile's effect plays over it for its first seconds.
+    thread::sleep(Duration::from_secs(8));
     let profile = screen::capture(window)?;
     profile.save(&captures.join(format!("{name}.bmp")));
     let lines = read_profile(&profile, x)?;
@@ -6546,10 +6550,10 @@ fn copy_a_role_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("Copy Role ID copied something that is not an ID".into());
     }
-    // The profile is opened again, if the click closed it.
+    // The same role again; the profile is opened again, if the click closed it.
     let after = screen::capture(window)?;
     let pill = match first_role(&after, &read_profile(&after, author.0)?) {
-        Some((pill, _, _)) => pill,
+        Some(_) => pill,
         None => role_in_profile(window, captures, "role-mention-again", author)?.ok_or("the profile shows no role the second time")?.0.0,
     };
     click_in_menu(window, captures, "role-mention", pill, Some(ROLE_MENU), "Copy Role Mention")?;
