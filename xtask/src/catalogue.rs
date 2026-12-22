@@ -1440,12 +1440,12 @@ fn show_quest_home(phoenix: &Phoenix, captures: &Path) -> Result {
         let lines = screen::read_text(&home)?;
         found = lines
             .iter()
-            .find(|line| crate::e2e::loose(&line.text) == "quests" && line.x < home.width / 3 && line.y > 60)
+            .find(|line| crate::e2e::loose(&line.text) == "quests" && line.x < home.list_end() && line.y > 60)
             .map(screen::Line::center);
         if found.is_some() {
             break;
         }
-        read = lines.iter().filter(|line| line.x < home.width / 3).map(|line| line.text.clone()).take(20).collect();
+        read = lines.iter().filter(|line| line.x < home.list_end()).map(|line| line.text.clone()).take(20).collect();
     }
     let (x, y) = found.ok_or_else(|| format!("no Quests row in the DM list, which reads {read:?}"))?;
     screen::click(window, x, y);
@@ -1479,7 +1479,7 @@ fn show_quest_home(phoenix: &Phoenix, captures: &Path) -> Result {
         }
         if started.elapsed() > Duration::from_secs(60) {
             shown.save(&captures.join("questify-quest-home.bmp"));
-            let read: Vec<&str> = lines.iter().filter(|line| line.x > shown.width / 3).map(|line| line.text.as_str()).take(40).collect();
+            let read: Vec<&str> = lines.iter().filter(|line| line.x > shown.list_end()).map(|line| line.text.as_str()).take(40).collect();
             return Err(format!("no tile shows Questify's button; Quest Home reads {read:?}").into());
         }
         // Questify fetches the quests first; then, if the tiles are under
@@ -5151,7 +5151,7 @@ fn no_counts_beside_friends(phoenix: &Phoenix, captures: &Path) -> Result {
     let path = captures.join("dm-list.bmp");
     capture.save(&path);
     let lines = screen::read_text(&capture)?;
-    let side = capture.width / 3;
+    let side = capture.list_end();
     let friends = lines
         .iter()
         .find(|line| line.text == "Friends" && line.x < side)
@@ -5527,6 +5527,10 @@ fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), want
         if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
             shown.extend(read_enlarged(&menu, area)?);
         }
+    }
+    // Without what the menu is drawn over, left of it, and larger still.
+    if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
+        shown.extend(screen::read_text_in(&menu, (x, y - 220, x + 360, y + 220), 3)?);
     }
     Ok(shown)
 }
@@ -6188,7 +6192,7 @@ fn send_an_image_link(phoenix: &Phoenix, captures: &Path) -> Result {
 /// lists move, and text only that row's menu reads.
 struct MenuOn<'a> {
     window: HWND,
-    /// The row's text, in the left third of the window.
+    /// The row's text, in the DM or channel list.
     row: &'a str,
     confirm: Option<&'a str>,
 }
@@ -6207,7 +6211,7 @@ impl MenuOn<'_> {
             // for it.
             .filter(|line| {
                 let text = squeezed(&line.text);
-                line.x < shown.width / 3 && line.y < shown.height * 7 / 8 && text.ends_with(&wanted) && text.len() <= wanted.len() + 2
+                line.x < shown.list_end() && line.y < shown.height * 7 / 8 && text.ends_with(&wanted) && text.len() <= wanted.len() + 2
             })
             // Below any tooltip that is left.
             .max_by_key(|line| line.y)
@@ -6273,7 +6277,7 @@ pub(crate) fn switch_to_the_test_server(window: HWND, opened: &screen::Capture, 
     let server = squeezed(TEST_SERVER);
     let find = screen::read_text(opened)?
         .into_iter()
-        .find(|line| line.x < opened.width / 3 && squeezed(&line.text).contains("findorstart"))
+        .find(|line| line.x < opened.list_end() && squeezed(&line.text).contains("findorstart"))
         .ok_or("no \"Find or start a conversation\" button")?;
     let (x, y) = find.center();
     screen::click(window, x, y);
@@ -6321,7 +6325,7 @@ pub(crate) fn switch_to_the_test_server(window: HWND, opened: &screen::Capture, 
     shown.save(&captures.join(format!("{name}-server.bmp")));
     let header = screen::read_text(&shown)?
         .into_iter()
-        .find(|line| line.x < shown.width / 3 && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
+        .find(|line| line.x < shown.list_end() && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
         .ok_or_else(|| format!("\"{TEST_SERVER}\" did not open; see {name}-server.bmp"))?;
     Ok(header.center())
 }
@@ -6338,10 +6342,18 @@ fn copy_a_channel_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// Whether text read off the screen holds a message's time: "Today at",
-/// "Yesterday at" or a date.
+/// Whether text read off the screen holds a message's time: one alone at
+/// its end, as today's have ("13:56"), "Today at", "Yesterday at" or a date.
 fn holds_time(text: &str) -> bool {
     let text = text.to_lowercase();
+    let alone = |word: &str| {
+        word.split_once(':').is_some_and(|(hour, minute)| {
+            (1..=2).contains(&hour.len()) && minute.len() == 2 && [hour, minute].iter().all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    if text.split_whitespace().next_back().is_some_and(alone) {
+        return true;
+    }
     text.contains("today at")
         || text.contains("yesterday at")
         // A date, read with its time as one word at times: "21/08/202617:28".
@@ -6351,13 +6363,15 @@ fn holds_time(text: &str) -> bool {
         })
 }
 
-/// The author lines' names in a server channel's chat, as read: where to
-/// click each, top to bottom, at most one per name. The OCR reads a name
-/// and its time as one piece or as two.
+/// The author lines' names in a server channel's chat, as read, top to
+/// bottom, at most one per name, and where each one's picture is: a click
+/// on it opens their profile, whatever of the name was read (a server's tag
+/// beside it, at times). The OCR reads a name and its time as one piece or
+/// as two.
 fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(String, (i32, i32))> {
     let mut names: Vec<(String, (i32, i32))> = Vec::new();
     let mut times: Vec<&screen::Line> =
-        lines.iter().filter(|line| line.x > capture.width / 5 && line.x < capture.width * 3 / 4 && holds_time(&line.text)).collect();
+        lines.iter().filter(|line| line.x > capture.list_end() && line.x < capture.width * 3 / 4 && holds_time(&line.text)).collect();
     times.sort_by_key(|line| line.y);
     for time in times {
         let words: Vec<&str> = time.text.split_whitespace().collect();
@@ -6366,8 +6380,8 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
             .position(|word| word.eq_ignore_ascii_case("today") || word.eq_ignore_ascii_case("yesterday") || word.starts_with(|c: char| c.is_ascii_digit()))
             .unwrap_or(0);
         let (_, y) = time.center();
-        let (name, x) = if at > 0 {
-            (words[..at].join(" "), time.x + 8)
+        let name = if at > 0 {
+            words[..at].join(" ")
         } else {
             // The name is the piece just left of the time, on its row; tags
             // and emoji drawn between them are not read.
@@ -6375,10 +6389,10 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
             else {
                 continue;
             };
-            (left.text.clone(), left.x + 8)
+            left.text.clone()
         };
         if !name.is_empty() && !names.iter().any(|(known, _)| *known == name) {
-            names.push((name, (x, y)));
+            names.push((name, (capture.list_end() + 36, y + 9)));
         }
     }
     names
@@ -6391,7 +6405,7 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
 fn first_role(capture: &screen::Capture, lines: &[screen::Line]) -> Option<((i32, i32), i32, String)> {
     let message_box = lines
         .iter()
-        .filter(|line| line.x > capture.width / 3 && squeezed(&line.text).starts_with("message@"))
+        .filter(|line| line.x > capture.list_end() && squeezed(&line.text).starts_with("message@"))
         .max_by_key(|line| line.y)?;
     let dot = |line: &screen::Line| {
         let (_, y) = line.center();
@@ -6662,7 +6676,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
 /// message; the test channel's authors are an app's webhook, no member.
 const JOIN_CHANNEL: &str = "landing";
 /// The account's join message there reads "<name> just landed."; the name
-/// is in a display font the OCR does not read.
+/// is in a display font the OCR reads only at times.
 const JOINED: &str = "justlanded";
 
 /// PermissionsViewer: Server Permissions on the test server's menu lists
@@ -6684,7 +6698,7 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let list = screen::capture(window)?;
     let channel = screen::read_text(&list)?
         .into_iter()
-        .find(|line| line.x < list.width / 3 && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
+        .find(|line| line.x < list.list_end() && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
         .ok_or("no #landing in the channel list")?;
     let (x, y) = channel.center();
     screen::click(window, x, y);
@@ -6692,12 +6706,13 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let capture = screen::capture(window)?;
     capture.save(&captures.join("permissions-landing.bmp"));
     let lines = screen::read_text(&capture)?;
-    let member = lines.iter().find(|line| line.x > capture.width / 3 && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
+    let member = lines.iter().find(|line| line.x > capture.list_end() && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
         let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         format!("no join message of the account in #{JOIN_CHANNEL} (it reads {read:?})")
     })?;
-    // The name is just left of the text.
-    click_in_menu(window, captures, "permissions-user", (member.x - 25, member.center().1), None, "Permissions")?;
+    // The name starts the text, or where it was not read is just left of it.
+    let name = member.x + if squeezed(&member.text).starts_with(JOINED) { -25 } else { 25 };
+    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
     let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
     let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();

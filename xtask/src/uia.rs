@@ -78,8 +78,19 @@ impl MessageBox {
         unsafe { self.element.CurrentBoundingRectangle().ok().map(|rect| (rect.left, rect.top, rect.right, rect.bottom)) }
     }
 
-    /// Its text and selection.
+    /// Its text and selection. Phoenix describes itself anew with each
+    /// frame, and a call that meets that fails: it is asked again.
     pub fn contents(&self) -> Result<Contents> {
+        for _ in 0..5 {
+            if let Ok(contents) = self.contents_now() {
+                return Ok(contents);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.contents_now()
+    }
+
+    fn contents_now(&self) -> Result<Contents> {
         // SAFETY: COM calls on live interfaces.
         unsafe {
             let document = self.text.DocumentRange().map_err(error("the document range"))?;
