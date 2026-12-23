@@ -382,7 +382,7 @@ To fetch an attachment, pass its `id` and `url` to `messaging.download_attachmen
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 
-In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `clicked_emoji(target)` (with `markdown()` and `image_url()`), `clicked_role(target)` (a `ClickedRole`, whose `mention()` is `<@&id>`), `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `clicked_emoji(target)` (with `markdown()` and `image_url()`), `clicked_role(target)` (a `ClickedRole`, whose `mention()` is `<@&id>`), `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`, or an `Archive` that files are added to one at a time) and lists the files in one (`list`). `fetch::in_order` downloads many files, a few side by side.
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 

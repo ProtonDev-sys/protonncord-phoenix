@@ -43,7 +43,7 @@ fn avatar(id: u64, known: &Known) -> Found {
     }
     match &known.user {
         Some(user) => Found::Link(cdn::avatar(id, cdn::hash(&user["avatar"]), None, SIZE, false)),
-        None => Found::None("Phoenix has not been told about this user yet. Open their profile first."),
+        None => Found::None("Open their profile first."),
     }
 }
 
@@ -53,7 +53,7 @@ fn banner(id: u64, known: &Known) -> Found {
             Some(hash) => Found::Link(cdn::banner(id, hash, SIZE, false)),
             None => Found::None("They have no profile banner."),
         },
-        None => Found::None("Open their profile first, so Phoenix has it."),
+        None => Found::None("Open their profile first."),
     }
 }
 
@@ -87,14 +87,14 @@ impl Shared {
             },
             Found::None(why) => {
                 self.host.log(LogLevel::INFO, &format!("had no {which} URL to copy"));
-                tell(desktop, why);
+                tell(desktop, if which == "avatar" { "Avatar" } else { "Banner" }, why);
             }
         }
     }
 }
 
-fn tell(desktop: Desktop, body: &str) {
-    let _ = desktop.show(&Dialog { title: "User media", body, markdown: false, buttons: &[], image: None, active: None });
+fn tell(desktop: Desktop, title: &str, body: &str) {
+    let _ = desktop.show(&Dialog { title, body, markdown: false, buttons: &[], image: None, active: None });
 }
 
 struct CopyUserMediaUrls {

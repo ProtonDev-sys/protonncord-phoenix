@@ -1,85 +1,97 @@
 //! FindReply: Vencord's plugin of the same name for Phoenix. A message's
 //! menu gets Jump to Reply, which reads the messages after it and moves the
-//! chat to the first reply to it. Settings add messages that mention its
-//! author, and replies to the author's other messages.
+//! chat to the first reply to it. Where nobody replied to it, a window says
+//! so, and offers the first later message that mentions its author or
+//! replies to another of theirs: an answer sent without a reply.
 
 use protoncord_phoenix_api::{
-    Dialog, Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options},
+    Chat, Dialog, DialogOutcome, Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_message, id_field, serde_json::Value};
-use std::{ffi::c_void, sync::Arc};
 
 const ITEM: &str = "jump-to-reply";
-/// How many pages of 50 messages after the message are read.
+/// How many pages of [`PAGE`] messages after the message are read.
 const PAGES: usize = 4;
-
-const OPTIONS: &[Opt] = &[
-    Opt::section("What counts as a reply", ""),
-    Opt::switch("pings", "Mentions of the author", "", false),
-    Opt::switch("author", "Replies to the author", "", false),
-];
-
-/// What a reply is looked for with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Wanted {
-    message: u64,
-    author: Option<u64>,
-    pings: bool,
-    to_author: bool,
-}
+const PAGE: usize = 50;
 
 fn id_of(value: &Value) -> Option<u64> {
-    value.as_str()?.parse().ok()
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-/// Whether `other` answers the message.
-fn answers(other: &Value, wanted: &Wanted) -> bool {
-    if id_of(&other["message_reference"]["message_id"]) == Some(wanted.message) {
-        return true;
+/// The message that is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    message: u64,
+    author: Option<u64>,
+}
+
+impl Asked {
+    /// Whether `other` replies to the message.
+    fn replied_by(&self, other: &Value) -> bool {
+        id_of(&other["message_reference"]["message_id"]) == Some(self.message)
     }
-    let Some(author) = wanted.author else { return false };
-    let pinged = || {
+
+    /// Whether `other` mentions the message's author, or replies to another
+    /// message of theirs.
+    fn author_answered_by(&self, other: &Value) -> bool {
+        let Some(author) = self.author else { return false };
+        if id_of(&other["author"]["id"]) == Some(author) {
+            return false;
+        }
         let text = other["content"].as_str().unwrap_or_default();
         text.contains(&format!("<@{author}>"))
             || text.contains(&format!("<@!{author}>"))
             || other["mentions"].as_array().is_some_and(|mentions| mentions.iter().any(|user| id_of(&user["id"]) == Some(author)))
-    };
-    let replied_to_author = || {
-        other["message_reference"].is_object() && id_of(&other["referenced_message"]["author"]["id"]) == Some(author)
-    };
-    (wanted.pings && pinged()) || (wanted.to_author && replied_to_author())
+            || id_of(&other["referenced_message"]["author"]["id"]) == Some(author)
+    }
+
+    /// The first of `messages` in time that is after the message and `is`.
+    fn first(&self, messages: &[Value], is: impl Fn(&Self, &Value) -> bool) -> Option<u64> {
+        let later = messages.iter().filter_map(|other| Some((id_of(&other["id"])?, other)));
+        later.filter(|&(id, other)| id > self.message && is(self, other)).map(|(id, _)| id).min()
+    }
 }
 
-/// The first reply in `messages`, oldest first, after the message.
-fn first_reply(messages: &[Value], wanted: &Wanted) -> Option<u64> {
-    messages
-        .iter()
-        .filter_map(|other| Some((id_of(&other["id"])?, other)))
-        .filter(|&(id, other)| id > wanted.message && answers(other, wanted))
-        .map(|(id, _)| id)
-        .min()
+/// What the messages after one hold.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Found {
+    reply: Option<u64>,
+    /// The first message that answers its author some other way.
+    answer: Option<u64>,
+    /// How many messages were read.
+    read: usize,
 }
 
-/// Reads up to [`PAGES`] pages after the message, oldest page first, and
-/// returns the first reply and how many messages were read.
-fn find(wanted: &Wanted, mut page: impl FnMut(u64) -> Result<Vec<Value>, Status>) -> Result<(Option<u64>, usize), Status> {
-    let (mut after, mut read) = (wanted.message, 0);
+/// Reads up to [`PAGES`] pages after the message, oldest page first, until
+/// one has a reply.
+fn find(asked: &Asked, mut page: impl FnMut(u64) -> Result<Vec<Value>, Status>) -> Result<Found, Status> {
+    let (mut after, mut found) = (asked.message, Found::default());
     for _ in 0..PAGES {
         let messages = page(after)?;
-        read += messages.len();
-        if let Some(reply) = first_reply(&messages, wanted) {
-            return Ok((Some(reply), read));
+        found.read += messages.len();
+        found.reply = asked.first(&messages, Asked::replied_by);
+        if found.reply.is_some() {
+            break;
         }
+        found.answer = found.answer.or_else(|| asked.first(&messages, Asked::author_answered_by));
         match messages.iter().filter_map(|message| id_of(&message["id"])).max() {
-            Some(newest) if messages.len() == 50 && newest > after => after = newest,
+            Some(newest) if messages.len() == PAGE && newest > after => after = newest,
             _ => break,
         }
     }
-    Ok((None, read))
+    Ok(found)
 }
 
-fn jump(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Status> {
+/// What the window says where there is no reply.
+fn no_reply(read: usize) -> String {
+    match read {
+        0 => "There are no messages after this one.".to_owned(),
+        1 => "The one message after this one does not reply to it.".to_owned(),
+        _ => format!("None of the {read} messages after this one replies to it."),
+    }
+}
+
+fn jump(host: Host, chat: Chat, click: &MenuClick<'_>) -> Result<(), Status> {
     if click.item != ITEM {
         return Ok(());
     }
@@ -89,51 +101,50 @@ fn jump(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Stat
         Some(Value::Object(author)) => id_field(author, "id"),
         _ => None,
     };
-    let wanted = Wanted { message: id, author, pings: options.on("pings"), to_author: options.on("author") };
-    let chat = host.chat()?;
     let page = |after: u64| -> Result<Vec<Value>, Status> {
-        let page = chat.history(channel, &format!(r#"{{"after":"{after}","limit":50}}"#))?;
-        Ok(protonncord_plugin_kit::serde_json::from_str::<Vec<Value>>(&page).unwrap_or_default())
+        let page = chat.history(channel, &format!(r#"{{"after":"{after}","limit":{PAGE}}}"#))?;
+        protonncord_plugin_kit::serde_json::from_str(&page).map_err(|_| protoncord_phoenix_api::ERROR)
     };
-    match find(&wanted, page)? {
-        (Some(reply), _) => {
-            chat.jump(channel, reply)?;
-            host.log(LogLevel::INFO, "jumped to a reply");
+    let window = |body: &str, buttons: &[&str]| {
+        host.desktop()?.show(&Dialog { title: "No reply", body, markdown: false, buttons, image: None, active: None })
+    };
+    let found = match find(&Asked { message: id, author }, page) {
+        Ok(found) => found,
+        Err(status) => {
+            host.log(LogLevel::WARN, &format!("could not read the messages after this one: {status}"));
+            window("The messages after this one could not be read.", &[])?;
+            return Ok(());
         }
-        (None, read) => {
-            host.log(LogLevel::INFO, "found no reply");
-            let body = format!("None of the {read} messages after this one replies to it.");
-            host.desktop()?.show(&Dialog {
-                title: "No reply",
-                body: &body,
-                markdown: false,
-                buttons: &[],
-                image: None,
-                active: None,
-            })?;
-        }
+    };
+    if let Some(reply) = found.reply {
+        chat.jump(channel, reply)?;
+        host.log(LogLevel::INFO, "jumped to a reply");
+        return Ok(());
+    }
+    host.log(LogLevel::INFO, "found no reply");
+    let buttons: &[&str] = if found.answer.is_some() { &["Jump to Next Mention"] } else { &[] };
+    if let (DialogOutcome::Button(_), Some(answer)) = (window(&no_reply(found.read), buttons)?, found.answer) {
+        chat.jump(channel, answer)?;
+        host.log(LogLevel::INFO, "jumped to a mention of the author");
     }
     Ok(())
 }
 
 struct FindReply {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for FindReply {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish("FindReply", "Jump to the first reply to a message from its menu.")?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        let (host, options, menus) = (self.host, Arc::clone(&self.options), self.host.menus()?);
+        let (host, chat) = (self.host, self.host.chat()?);
+        host.settings()?.publish_page("FindReply", "Jump to the first reply to a message from its menu.")?;
+        let menus = host.menus()?;
         menus.set_handler(move |click| {
-            if let Err(status) = jump(host, &options, click) {
+            if let Err(status) = jump(host, chat, click) {
                 host.log(LogLevel::WARN, &format!("could not look for a reply: {status}"));
             }
         })?;
@@ -141,22 +152,12 @@ impl Plugin for FindReply {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<FindReply>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: FindReply,
     id: "protonncord.find-reply",
     name: "FindReply",
     version: "0.1.0",
-    capabilities: ["menus", "chat", "desktop", "settings", "storage"]
+    capabilities: ["menus", "chat", "desktop", "settings"]
 }
 
 #[cfg(test)]
@@ -164,49 +165,63 @@ mod tests {
     use super::*;
     use protonncord_plugin_kit::serde_json::json;
 
-    fn wanted(pings: bool, to_author: bool) -> Wanted {
-        Wanted { message: 100, author: Some(7), pings, to_author }
-    }
+    const ASKED: Asked = Asked { message: 100, author: Some(7) };
 
     #[test]
     fn replies_to_the_message_are_found_first_in_time() {
         let messages = vec![
             json!({"id": "300", "message_reference": {"message_id": "100"}}),
-            json!({"id": "200", "message_reference": {"message_id": "100"}}),
+            json!({"id": "200", "message_reference": {"message_id": 100}}),
             json!({"id": "150", "content": "unrelated"}),
             json!({"id": "90", "message_reference": {"message_id": "100"}}),
+            json!({"content": null}),
         ];
-        assert_eq!(first_reply(&messages, &wanted(false, false)), Some(200));
+        assert_eq!(ASKED.first(&messages, Asked::replied_by), Some(200));
+        assert_eq!(find(&ASKED, |_| Ok(messages.clone())), Ok(Found { reply: Some(200), answer: None, read: 5 }));
     }
 
     #[test]
-    fn mentions_and_replies_to_the_author_count_only_when_asked() {
-        let ping = vec![json!({"id": "150", "content": "hey <@7>"})];
-        assert_eq!(first_reply(&ping, &wanted(false, false)), None);
-        assert_eq!(first_reply(&ping, &wanted(true, false)), Some(150));
-        let other = vec![json!({"id": "160", "message_reference": {"message_id": "50"}, "referenced_message": {"author": {"id": "7"}}})];
-        assert_eq!(first_reply(&other, &wanted(false, false)), None);
-        assert_eq!(first_reply(&other, &wanted(false, true)), Some(160));
+    fn an_answer_to_the_author_is_offered_but_not_taken_for_a_reply() {
+        let answered = |message: Value| find(&ASKED, |_| Ok(vec![message.clone()])).unwrap();
+        let ping = answered(json!({"id": "150", "content": "hey <@7>", "author": {"id": "8"}}));
+        assert_eq!(ping, Found { reply: None, answer: Some(150), read: 1 });
+        let other = json!({"id": "160", "message_reference": {"message_id": "50"}, "referenced_message": {"author": {"id": "7"}}});
+        assert_eq!(answered(other).answer, Some(160));
+        // Not what the author wrote next, nor a reply to a deleted message.
+        assert_eq!(answered(json!({"id": "170", "content": "<@7>", "author": {"id": "7"}})).answer, None);
+        assert_eq!(answered(json!({"id": "180", "message_reference": {"message_id": "50"}, "referenced_message": null})).answer, None);
+        let unknown = Asked { author: None, ..ASKED };
+        assert_eq!(unknown.first(&[json!({"id": "150", "content": "hey <@7>"})], Asked::author_answered_by), None);
     }
 
     #[test]
     fn pages_are_read_until_a_reply_or_the_end() {
-        let full: Vec<Value> = (101..151).map(|id| json!({"id": id.to_string()})).collect();
+        let mut full: Vec<Value> = (101..151).map(|id| json!({"id": id.to_string()})).collect();
+        full[3]["content"] = json!("<@!7>");
         let mut asked = Vec::new();
-        let found = find(&wanted(false, false), |after| {
+        let found = find(&ASKED, |after| {
             asked.push(after);
             Ok(if after == 100 { full.clone() } else { vec![json!({"id": "151", "message_reference": {"message_id": "100"}})] })
         });
-        assert_eq!(found, Ok((Some(151), 51)));
+        assert_eq!(found, Ok(Found { reply: Some(151), answer: Some(104), read: 51 }));
         assert_eq!(asked, [100, 150]);
         let stale: Vec<Value> = (51..101).map(|id| json!({"id": id.to_string()})).collect();
         let mut asked = Vec::new();
-        assert_eq!(find(&wanted(false, false), |after| {
+        let found = find(&ASKED, |after| {
             asked.push(after);
             Ok(stale.clone())
-        }), Ok((None, 50)));
+        });
+        assert_eq!(found, Ok(Found { read: 50, ..Found::default() }));
         assert_eq!(asked, [100]);
         // A short page is the end.
-        assert_eq!(find(&wanted(false, false), |_| Ok(vec![json!({"id": "101"})])), Ok((None, 1)));
+        assert_eq!(find(&ASKED, |_| Ok(vec![json!({"id": "101"})])), Ok(Found { read: 1, ..Found::default() }));
+        assert_eq!(find(&ASKED, |_| Err(protoncord_phoenix_api::ERROR)), Err(protoncord_phoenix_api::ERROR));
+    }
+
+    #[test]
+    fn the_window_counts_what_was_read() {
+        assert_eq!(no_reply(0), "There are no messages after this one.");
+        assert_eq!(no_reply(1), "The one message after this one does not reply to it.");
+        assert_eq!(no_reply(200), "None of the 200 messages after this one replies to it.");
     }
 }

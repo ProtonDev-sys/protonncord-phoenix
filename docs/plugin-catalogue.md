@@ -135,8 +135,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
 | TabComplete | Tab, Shift+Tab and Enter indent code blocks in the message box as an editor does, and a list completes code from built-in lists or a language server (luau-lsp, clangd, rust-analyzer, pyright, TypeScript) installed from its settings. ProtonnCord's own | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
-| CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
-| ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
+| CopyFileContents | Copy File Contents on a message's menu copies what its text files say, up to 1 MB. Upstream puts a button on the file | done |
+| ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archives and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers can colour a link's text and background but not add a card or other element |
 | UrlHighlighter | URL patterns to highlight using glob patterns | done |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
@@ -147,7 +147,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
 | ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | done: the hover bar shows the buttons it shows with Shift; Delete still asks first, as without Shift |
 | QuickMention | Adds a quick mention button to the message actions bar | planned: the hover bar draws only its own button kinds (0 to 7, see phoenix-internals.md), each with Phoenix's icon, label and action; a plugin's button needs an element the host builds, which nothing does yet |
-| JumpTo | Jump to the start or the end of a conversation from its menu | done |
+| JumpTo | Jump to the start or the end of a conversation from a message's menu | done |
 | LastActive | Jump to someone's newest message in a conversation | done |
 | AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned: needs Phoenix's jump to new messages found |
 | NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned: a check needs a message from a blocked user, and tests may not block anyone |
@@ -162,12 +162,12 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | BlockKeywords | Hides messages holding words or patterns you block | done |
 | MessageBurst | Merge quick follow-up messages into the one before | planned: plugins can edit the last message now (`protoncord.chat`), but the follow-up must then not be sent, and the send path can only empty a message, which Phoenix shows as failed; it needs Phoenix's pending message dropped without a trace |
 | Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned: needs a mark beside names; left to the author-line work |
-| ExportMessages | Export Message on a message's menu saves it as a line of text, or as JSON, where you choose | done |
+| ExportMessages | Export Message on a message's menu saves it as text, or as JSON, where you choose | done |
 | MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |
 | Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned: needs a message drawn to a picture; no interface draws off screen |
 | CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
 | CopyAttachmentLinks | Copy Attachment Links and Copy as Markdown Links on the menu of a message with files | done |
-| DownloadAllAttachments | Download All Attachments on a message's menu saves its one file, or all of them in a ZIP archive, up to 256 MB. Upstream uses a button on the message | done |
+| DownloadAllAttachments | Download All Attachments on a message's menu saves its one file, or all of them in a ZIP archive, up to 192 MB. Upstream uses a button on the message | done |
 | ReverseImageSearch | Adds ImageSearch to image context menus | done |
 | ReplaceGoogleSearch | Name of the custom search engine | planned: `desktop: links` opens the search now; needs the selected text in a message menu's target |
 
@@ -227,7 +227,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ShowHiddenChannels | List channels you cannot view | planned: `protoncord.lists` renames the rows Phoenix makes, but channels without View Channel are left out before any row is made, in a step not found yet |
 | ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned: each moderator-only view is its own place in Phoenix, and none is mapped yet |
 | ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned: `protoncord.lists` renames the rows Phoenix makes, but the channels behind the server's resources are left out before any row is made, in a step not found yet |
-| PermissionsViewer | See which roles grant someone each permission | done: **Server Permissions** on a server's menu lists each role and what it allows; **Permissions** on someone's menu lists, for the server open, the roles that give them each permission (channel overwrites not counted) |
+| PermissionsViewer | See which roles grant someone each permission | done: **View Server Permissions** on a server's menu lists each role and what it allows; **View Permissions** on someone's menu lists, for the server open, the roles that give them each permission (channel overwrites not counted) |
 | AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
 | PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
 | BetterRoleContext | Copy a role's colour, icon or ID from its menu | done: Copy Role Color on a role's menu, and Phoenix's own menu has Copy Role ID; viewing the role's icon is not done, as the host does not read it yet |
@@ -235,7 +235,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | InRole | See who has a role from its menu | done: View Members in Role lists the members Phoenix knows of; the `/inrole` command is not done, as command options cannot be a role yet |
 | AlwaysExpandRoles | Show all of someone's roles in their profile | done: the client tweak `expand-roles`; Phoenix draws no arrow, so the hide-arrow option is not needed |
 | NoRoleHeaders | Member list without role headings | planned: the role groups and their headings come from Discord in `GUILD_MEMBER_LIST_UPDATE`, whose later updates name rows by their place in the list; leaving the headings out means rewriting that dispatch and every later update's places, which the host does not do yet |
-| ServerInfo | A server's details from its menu | done: **Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
+| ServerInfo | A server's details from its menu | done: **View Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
 | MemberCount | Show member count on the server tooltip | planned: the server tooltip (`features_ui\guild_tooltip_activity.rs`) is not mapped yet; a server's member count is in `protoncord.channels` once Phoenix has shown its member list |
 | BetterFolders | Display servers from folder on dedicated sidebar | planned: Phoenix's server list rows (`RailRows`, see Server and channel lists in phoenix-internals.md) are found on 0.1.0.2208 only, and Phoenix builds them again only when servers or folders change, so a plugin's change would not show until then |
 | PlainFolderIcon | Dont show the small guild icons in folders | planned: Phoenix's server list rows (`RailRows`, see Server and channel lists in phoenix-internals.md) are found on 0.1.0.2208 only, and Phoenix builds them again only when servers or folders change, so a plugin's change would not show until then; a folder's icon is drawn by the rail's item renderer, not mapped further |

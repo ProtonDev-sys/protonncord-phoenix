@@ -202,7 +202,7 @@ Phoenix's message box is read through Windows UI Automation and edited by typing
 
 ## ExportMessages
 
-**Export Message** on a message's menu saves it to a file where you choose: one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`. With **As JSON** on, it saves what Phoenix knows of the message as data instead. Attachments are not listed yet, and messages Secure Messaging protects cannot be exported.
+**Export Message** on a message's menu saves it to a file where you choose. **Format** picks what is saved: **Text**, one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`, then a line for each attachment, with its link, and each sticker; or **JSON**, what Phoenix knows of the message as data. It shows on messages with text. Messages Secure Messaging protects cannot be exported.
 
 ## ClientTheme
 
@@ -218,15 +218,15 @@ Draws Phoenix's text in fonts installed on your PC: one for text (and headings, 
 
 ## CopyMessageTimestamp
 
-A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which copy when it was sent as Discord timestamp markdown, such as `<t:1796427351:f>`. Pasted into a message, everyone sees it in their own time zone. **Copy Date** and **Copy Time** can be switched on as well, and any of them off.
+A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which copy when it was sent as Discord timestamp markdown, such as `<t:1796427351:f>`. Pasted into a message, everyone sees it in their own time zone. **Copy Date** and **Copy Time** do the same for only the date or the time. The page has a switch for each of the four; the last two start off.
 
 ## ViewRaw
 
-**View Raw** on a message's menu opens a window with the message's text exactly as it was written, markdown and all, and below it what Phoenix knows of the message as JSON: its ID, channel, author, time, type and flags. **Copy Content** and **Copy Data** copy either. The data can be switched off.
+**View Raw** on a message's menu opens a window with the message's text exactly as it was written, markdown and all, and below it what Phoenix knows of the message as JSON: its ID, channel, author, time, type and flags. **Copy Content** and **Copy Data** copy either.
 
 ## BaseDecoder
 
-**Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. Runs of fewer than four characters are skipped, as in the original. It can show each piece of Base64 above what it decodes to.
+**Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. It reads the URL-safe alphabet too, so the parts of a JSON Web Token, and one piece broken over several lines. A piece of fewer than eight characters is shown only where there is no longer one, as many ordinary words of that length decode to something by accident. Where nothing decodes, the window says so.
 
 ## CopyUserURLs
 
@@ -378,15 +378,15 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 ## CopyFileContents
 
-**Copy File Contents** on the menu of a message with files copies what its first text file says, up to 1 MB. It shows on any message with files, and does nothing when none is text.
+**Copy File Contents** on the menu of a message with files copies what its text files say, up to 1 MB in all: one as it is, several each under its name. It reads UTF-8, UTF-16 and Windows' old Western encoding. It shows on any message with files, and does nothing when none is text.
 
 ## DownloadAllAttachments
 
-**Download All Attachments** on the menu of a message with files downloads them and asks where to save them. One file is saved as it is; several go in one ZIP archive. Up to 256 MB in all.
+**Download All Attachments** on the menu of a message with files downloads them and asks where to save them. One file is saved as it is; several go in one ZIP archive. Up to 192 MB is saved at once: files that do not fit in the archive, or could not be downloaded, are listed with their links in `Not downloaded.txt` in it.
 
 ## ZipPreview
 
-**Show ZIP Contents** on the menu of a message with files lists what its first ZIP archive holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and does nothing when none is a ZIP archive.
+**Show ZIP Contents** on the menu of a message with files lists what each ZIP archive in it holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and says so when none is a ZIP archive.
 
 ## GifPaste
 
@@ -406,11 +406,11 @@ Typing `:name` in the message box lists your favourite emojis that match first; 
 
 ## SaveFavoriteGIFs
 
-**Save All** on its settings page downloads every favourite GIF of yours and asks where to save them, in one ZIP archive, numbered latest first. `favorites.txt` in the archive lists every favourite's link, so one it could not download (gone from its host, or on a host it may not reach) is still there. Up to 184 MB in all.
+**Save All** on its settings page downloads every favourite GIF of yours and asks where to save them, in one ZIP archive, numbered latest first. The row counts them as they come, and **Stop** ends it with nothing saved. `favorites.txt` in the archive lists every favourite's link, so one it could not download (gone from its host, or on a host it may not reach) or that did not fit is still there. Up to 192 MB is saved at once.
 
 ## GuildPickerDumper
 
-**Download Emojis and Stickers** on a server's menu downloads the server's own emojis and stickers and asks where to save them, in one ZIP archive with an `emojis` and a `stickers` folder, each file named after the emoji or sticker. Animated ones are saved as GIFs.
+**Download Emojis and Stickers** on a server's menu downloads the server's own emojis and stickers and asks where to save them, in one ZIP archive with an `emojis` and a `stickers` folder, each file named after the emoji or sticker. Animated ones are saved as GIFs, or as WebP where Discord has no GIF of an emoji. Those that could not be downloaded are listed with their links in `Not downloaded.txt` in the archive.
 
 ## CustomRPC
 
@@ -516,7 +516,7 @@ Each `@someone` in a message you send becomes a mention of someone in the conver
 
 ## JumpTo
 
-A channel's menu and a message's menu get **Jump to First Message**, which moves the chat to the start of that conversation, and **Jump to Last Message**, which moves it to the newest message. A channel that is not open is opened there. Categories and voice channels have no messages, so nothing happens there.
+A message's menu gets **Jump to First Message**, which moves the chat to the start of the conversation, and **Jump to Last Message**, which moves it to the newest message.
 
 ## LastActive
 
@@ -524,7 +524,7 @@ A channel's menu gets **Jump to My Last Message**, and a message's menu **Jump t
 
 ## FindReply
 
-A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a small window says so. The plugin's page has two switches: count messages that mention the message's author, and replies to any of the author's messages.
+A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a window says so, with **Jump to Next Mention** when one of them mentions the message's author or replies to another message of theirs.
 
 ## FixImagesQuality
 
@@ -536,7 +536,7 @@ YouTube embeds play without ads: the host adds a script of its own to the player
 
 ## CopyProfileColors
 
-**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`: the form FakeProfileThemes' **Colours** takes. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; otherwise a window says so, as it does for a profile without colours.
+**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`: the form FakeProfileThemes' **Colours** takes. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; a window says so where that is missing, or where the profile has no colours.
 
 ## CopyUserMediaUrls
 
@@ -552,7 +552,7 @@ The plugin's page lists your friend codes, Discord's friend invites, with when e
 
 ## ViewIcons
 
-**View Avatar** and **View Banner** on a user's menu, and **View Icon** and **View Banner** on a server's, show the image large in a window, with **Open in browser** and **Copy link** for the full-size image, animated where it is. The window shows a still copy at 1024 pixels, fetched from Discord's CDN. A user's banner comes from their profile, so open it first. The original also makes avatars and banners in profiles clickable; Phoenix's profile is not mapped for clicks yet, so the menus are the way in.
+**View Avatar** and **View Banner** on a user's menu, and **View Icon** and **View Banner** on a server's, show the image large in a window, with **Open in Browser** and **Copy Link** for the full-size image, animated where it is. The window shows a still copy at 1024 pixels, fetched from Discord's CDN. A user's banner comes from their profile, so open it first. The original also makes avatars and banners in profiles clickable; Phoenix's profile is not mapped for clicks yet, so the menus are the way in.
 
 ## GithubRepos
 
@@ -590,7 +590,7 @@ The button beside the message box asks for a hidden message and the message ever
 
 ## InRole
 
-**View Members in Role** on a role's menu opens a window that lists the members who have the role, by name, or by ID where ProtonnCord has not seen the name. Phoenix only knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. So a large server's list is not complete. Equicord's `/inrole` command is not done yet.
+**View Members in Role** on a role's menu opens a window that lists the members who have the role, by name, or by ID where ProtonnCord has not seen the name. Phoenix only knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. So a large server's list is not complete. You are not listed yourself. Equicord's `/inrole` command is not done yet.
 
 ## Moyai
 
@@ -606,7 +606,7 @@ Plays a sound for each key you press in Phoenix's window: Opera GX's clicks, or 
 
 ## ServerInfo
 
-A server's menu gets **Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
+A server's menu gets **View Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
 
 ## CleanChannelName
 
@@ -616,7 +616,7 @@ A channel's menu gets **Keep Original Name**, which leaves that channel as it is
 
 ## PermissionsViewer
 
-A server's menu gets **Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it. Channel overwrites are not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.
+A server's menu gets **View Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **View Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it, or that they own the server or are an administrator, who may do everything. What a channel overrides is not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.
 
 ## ImplicitRelationships
 

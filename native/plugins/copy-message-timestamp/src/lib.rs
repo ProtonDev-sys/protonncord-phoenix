@@ -9,7 +9,8 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::{clicked_message, id_field, snowflake_millis};
 use std::{ffi::c_void, sync::Arc};
 
-/// Each style: its option, its item's label, and Discord's letter for it.
+/// Each style: its option, its item's label, which is its option's title
+/// too, and Discord's letter for it.
 const STYLES: &[(&str, &str, char)] = &[
     ("full", "Copy Timestamp", 'f'),
     ("relative", "Copy Relative Timestamp", 'R'),
@@ -18,11 +19,10 @@ const STYLES: &[(&str, &str, char)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Menu items", ""),
-    Opt::switch("full", "Date and time", "4 December 2026 21:30", true),
-    Opt::switch("relative", "Relative", "2 hours ago", true),
-    Opt::switch("date", "Date", "04/12/2026", false),
-    Opt::switch("time", "Time", "21:30", false),
+    Opt::switch("full", "Copy Timestamp", "4 December 2026 21:30", true),
+    Opt::switch("relative", "Copy Relative Timestamp", "2 hours ago", true),
+    Opt::switch("date", "Copy Date", "04/12/2026", false),
+    Opt::switch("time", "Copy Time", "21:30", false),
 ];
 
 /// The markdown for a message sent at `millis`, in `style`.
@@ -99,9 +99,19 @@ export_plugin! {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn each_option_is_called_what_its_item_is() {
+        for ((id, label, _), option) in STYLES.iter().zip(OPTIONS) {
+            assert!(matches!(option, Opt::Switch { id: own, title, .. } if own == id && title == label));
+        }
+        assert_eq!(STYLES.len(), OPTIONS.len());
+    }
+
     #[test]
     fn timestamps_are_whole_seconds_in_the_style_asked() {
-        assert_eq!(super::markdown(1_462_015_105_796, 'f'), "<t:1462015105:f>");
-        assert_eq!(super::markdown(1_462_015_105_796, 'R'), "<t:1462015105:R>");
+        assert_eq!(markdown(1_462_015_105_796, 'f'), "<t:1462015105:f>");
+        assert_eq!(markdown(1_462_015_105_796, 'R'), "<t:1462015105:R>");
     }
 }

@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["menus", "chat", "desktop", "settings", "storage"],
+  "capabilities": ["menus", "chat", "desktop", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["read"], "desktop": ["dialogs"] },
   "description": "Jump to the first reply to a message from its menu.",
   "authors": ["ProtonnCord"],
@@ -14,10 +14,6 @@
   "settings": {
     "title": "FindReply",
     "description": "Jump to the first reply to a message from its menu.",
-    "items": [
-      {"kind": "section", "title": "What counts as a reply"},
-      {"kind": "switch", "id": "pings", "title": "Mentions of the author", "checked": false},
-      {"kind": "switch", "id": "author", "title": "Replies to the author", "checked": false}
-    ]
+    "items": []
   }
 }
