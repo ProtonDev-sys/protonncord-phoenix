@@ -288,7 +288,7 @@ fn ground(capture: &Capture, x: i32, rows: std::ops::Range<i32>) -> [u8; 3] {
 /// the client theme only in a folder marked as this one is.
 fn plain_data() -> Result<std::path::PathBuf> {
     let data = phoenix::test_data()?;
-    let copy = data.with_file_name("phoenix-data-plain");
+    let copy = files::root().join("target").join("protoncord-test").join("phoenix-data-plain");
     if copy.exists() {
         fs::remove_dir_all(&copy).map_err(|error| format!("cannot clear {}: {error}", copy.display()))?;
     }
