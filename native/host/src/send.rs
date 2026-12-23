@@ -38,14 +38,14 @@
 //! faulted, protected conversations cannot send. Layouts are documented in
 //! docs/phoenix-internals.md.
 
-use crate::{code, log, policy, settings, sites::Site};
+use crate::{code, drafts::Transfer, log, policy, presealed::Attached, settings, sites::Site};
 use iced_x86::{Code, Register};
 use protoncord_hook::{Image, memory};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::{BTreeSet, HashSet, VecDeque},
-    sync::{Mutex, OnceLock, PoisonError, RwLock, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -434,12 +434,35 @@ struct Authorized {
     /// The encrypted files' names and uploaded names, for a message with
     /// attachments.
     files: Vec<(String, String)>,
-    expires: Instant,
+    /// Those files' upload: the message leaves once it is done.
+    transfer: Option<Arc<Transfer>>,
+    made: Instant,
+}
+
+/// How long what a gate sealed may still leave: a message with attachments
+/// can wait for slow uploads ahead of it. Its own upload does not count.
+const AUTHORIZED_FOR: Duration = Duration::from_secs(120);
+
+impl Authorized {
+    fn valid(&self, now: Instant) -> bool {
+        let since = match self.transfer.as_ref().map(|transfer| transfer.ended()) {
+            Some(None) => return true,
+            Some(Some((_, ended))) => ended.max(self.made),
+            None => self.made,
+        };
+        now.saturating_duration_since(since) < AUTHORIZED_FOR
+    }
 }
 
 static AUTHORIZED: Mutex<VecDeque<Authorized>> = Mutex::new(VecDeque::new());
 
-fn authorize(channel: u64, message: Option<u64>, text: &str, files: Vec<(String, String)>) {
+fn authorize(
+    channel: u64,
+    message: Option<u64>,
+    text: &str,
+    files: Vec<(String, String)>,
+    transfer: Option<Arc<Transfer>>,
+) {
     let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
     if pending.len() >= 256 {
         pending.pop_front();
@@ -449,9 +472,18 @@ fn authorize(channel: u64, message: Option<u64>, text: &str, files: Vec<(String,
         message,
         digest: Sha256::digest(text).into(),
         files,
-        // A message with attachments can wait for slow uploads ahead of it.
-        expires: Instant::now() + Duration::from_secs(120),
+        transfer,
+        made: Instant::now(),
     });
+}
+
+/// The upload the message with the envelope `text` has to wait for, if it
+/// is not done.
+pub(crate) fn uploading(text: &str) -> Option<Arc<Transfer>> {
+    let digest: [u8; 32] = Sha256::digest(text).into();
+    let pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let record = pending.iter().find(|record| record.message.is_none() && record.digest == digest)?;
+    record.transfer.clone().filter(|transfer| transfer.ended().is_none())
 }
 
 /// Where in `pending` exactly this was authorized, among those still valid.
@@ -463,20 +495,19 @@ fn authorized_at(
     files: &[(String, String)],
 ) -> Option<usize> {
     let now = Instant::now();
-    pending.retain(|record| record.expires > now);
+    pending.retain(|record| record.valid(now));
     let digest: [u8; 32] = Sha256::digest(text).into();
     pending.iter().position(|record| {
         record.channel == channel && record.message == message && record.digest == digest && record.files == files
     })
 }
 
-fn consume(channel: u64, message: Option<u64>, text: &str, files: &[(String, String)]) -> bool {
+/// Uses up what authorized exactly this, and gives its upload. None if
+/// nothing did.
+fn consume(channel: u64, message: Option<u64>, text: &str, files: &[(String, String)]) -> Option<Option<Arc<Transfer>>> {
     let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(index) = authorized_at(&mut pending, channel, message, text, files) else {
-        return false;
-    };
-    pending.remove(index);
-    true
+    let index = authorized_at(&mut pending, channel, message, text, files)?;
+    pending.remove(index).map(|record| record.transfer)
 }
 
 /// Whether a gate sealed exactly this text for a new message that has not
@@ -521,6 +552,74 @@ pub(crate) struct Sealed {
 pub(crate) type SealFiles = Box<dyn Fn(u64, u64, &str, &[File]) -> Option<Sealed> + Send + Sync>;
 
 static SEALER: RwLock<Option<(u64, SealFiles)>> = RwLock::new(None);
+
+/// A message's files, sealed before the message is sent: the plugin's
+/// number for them, and each encrypted file's name and bytes.
+pub(crate) struct Prepared {
+    pub(crate) number: u64,
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+}
+
+/// The encrypting plugin's hooks for files sealed before their message is
+/// sent.
+pub(crate) struct FilePreparer {
+    /// Seals the files: account, channel, files.
+    pub(crate) prepare: Box<dyn Fn(u64, u64, &[File]) -> Option<Prepared> + Send + Sync>,
+    /// Writes the envelope of the message they are sent with: account,
+    /// channel, the plugin's number for the files, the text.
+    pub(crate) finish: Edit,
+}
+
+static FILE_PREPARER: RwLock<Option<(u64, FilePreparer)>> = RwLock::new(None);
+
+/// Installs the hooks that seal files ahead of their message; only the
+/// plugin that seals attachments may hold them.
+pub(crate) fn set_file_preparer(generation: u64, preparer: FilePreparer) -> Result<(), String> {
+    if SEALER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|(owner, _)| *owner != generation)
+    {
+        return Err("only the plugin that seals attachments can seal them ahead".into());
+    }
+    *FILE_PREPARER.write().unwrap_or_else(PoisonError::into_inner) = Some((generation, preparer));
+    Ok(())
+}
+
+/// Removes the hooks that seal files ahead, if `generation` installed them,
+/// and what they sealed.
+pub(crate) fn clear_file_preparer(generation: u64) {
+    let mut preparer = FILE_PREPARER.write().unwrap_or_else(PoisonError::into_inner);
+    if preparer.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *preparer = None;
+        drop(preparer);
+        crate::presealed::clear();
+    }
+}
+
+pub(crate) fn has_file_preparer() -> bool {
+    FILE_PREPARER.read().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+/// `files` sealed for a message `account` is writing in `channel`, with the
+/// generation of the plugin that sealed them.
+pub(crate) fn prepare_files(account: u64, channel: u64, files: &[File]) -> Option<(u64, Prepared)> {
+    let slot = FILE_PREPARER.read().unwrap_or_else(PoisonError::into_inner);
+    let (generation, preparer) = slot.as_ref()?;
+    let prepared = (preparer.prepare)(account, channel, files)?;
+    (prepared.number != 0 && prepared.files.len() == files.len()).then_some((*generation, prepared))
+}
+
+/// The envelope of the message `account` sends in `channel` with the files
+/// that plugin `generation` sealed ahead as `number`.
+fn finish_files(generation: u64, account: u64, channel: u64, number: u64, text: &str) -> Option<String> {
+    let slot = FILE_PREPARER.read().unwrap_or_else(PoisonError::into_inner);
+    let (_, preparer) = slot.as_ref().filter(|(owner, _)| *owner == generation)?;
+    let mut envelope = String::new();
+    let mut sink = |part: &str| envelope.push_str(part);
+    ((preparer.finish)(account, channel, number, text, &mut sink) && looks_encrypted(&envelope)).then_some(envelope)
+}
 
 /// Makes the sealed copy sent in place of a message forwarded into a
 /// protected conversation: account, that conversation, the forwarded
@@ -610,6 +709,7 @@ pub(crate) fn set_sealer(generation: u64, seal: SealFiles) -> Result<(), String>
 /// Removes the hook that seals attachments, if `generation` installed it.
 /// Messages with attachments are then refused in protected conversations.
 pub(crate) fn clear_sealer(generation: u64) {
+    clear_file_preparer(generation);
     let mut sealer = SEALER.write().unwrap_or_else(PoisonError::into_inner);
     if sealer.as_ref().is_some_and(|(owner, _)| *owner == generation) {
         *sealer = None;
@@ -643,11 +743,7 @@ pub(crate) fn revoke_generation(generation: u64) {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
-    let mut sealer = SEALER.write().unwrap_or_else(PoisonError::into_inner);
-    if sealer.as_ref().is_some_and(|(owner, _)| *owner == generation) {
-        *sealer = None;
-    }
-    drop(sealer);
+    clear_sealer(generation);
     let mut editor = EDITOR.write().unwrap_or_else(PoisonError::into_inner);
     if editor.as_ref().is_some_and(|(owner, _)| *owner == generation) {
         *editor = None;
@@ -728,8 +824,8 @@ fn attachments_at(message: usize) -> Option<(usize, usize)> {
 
 /// A message with attachments. Its drafts' upload reservations say which
 /// conversation it is for; in a protected one its text and files are sealed
-/// together, the encrypted files uploaded, and the message rewritten to
-/// carry them, or its text is emptied so it is refused.
+/// together and the message rewritten to carry the encrypted files, whose
+/// upload it leaves after, or its text is emptied so it is refused.
 fn guard_files(message: usize, list: usize, count: usize) {
     let entries: Vec<usize> = (0..count).map(|index| list + index * ATTACHMENT).collect();
     let read = |field: usize| entries.iter().map(|&entry| text_at(entry + field)).collect::<Option<Vec<_>>>();
@@ -749,11 +845,15 @@ fn guard_files(message: usize, list: usize, count: usize) {
             }
         };
     }
-    match encrypt_files(message, channel, &entries, &names, files) {
+    let started = Instant::now();
+    match encrypt_files(message, channel, &entries, (&names, &uploaded), files) {
         Ok(size) => log(
             "send",
             "INFO",
-            &format!("encrypted a message with {count} attachment(s) to a protected conversation ({size} bytes uploaded)"),
+            &format!(
+                "encrypted a message with {count} attachment(s) to a protected conversation ({size} bytes) in {} ms",
+                started.elapsed().as_millis()
+            ),
         ),
         Err(error) => {
             clear(message + content());
@@ -788,7 +888,7 @@ fn hook_files(
     }
     let files: Vec<(String, Vec<u8>)> =
         hooked.iter().map(|(_, file)| (file.name.clone(), file.bytes.clone())).collect();
-    let uploaded = crate::drafts::upload(from, channel, &files)?;
+    let uploaded = crate::drafts::upload(from, channel, files)?;
     for ((index, file), uploaded) in hooked.iter().zip(uploaded) {
         let entry = entries[*index];
         if !replace(entry + FILENAME, &file.name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
@@ -805,13 +905,22 @@ fn hook_files(
 
 /// A file's type: from its first bytes, else as Phoenix gave it.
 fn mime_of(entry: usize, data: &[u8]) -> String {
-    match sniff(data) {
-        Some(mime) => mime.to_owned(),
-        None => match memory::read_usize(entry + CONTENT_TYPE) {
-            Some(ABSENT) | None => String::new(),
-            Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
-        },
-    }
+    mime_for(data, || match memory::read_usize(entry + CONTENT_TYPE) {
+        Some(ABSENT) | None => String::new(),
+        Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
+    })
+}
+
+/// A file's type: from its first bytes, else as it is declared.
+pub(crate) fn mime_for(data: &[u8], declared: impl FnOnce() -> String) -> String {
+    sniff(data).map_or_else(declared, str::to_owned)
+}
+
+/// Whether files of these sizes can be sent encrypted in one message.
+pub(crate) fn sizes_fit(mut sizes: impl Iterator<Item = usize>) -> bool {
+    sizes
+        .try_fold(0usize, |total, size| total.checked_add(size).filter(|_| size > 0))
+        .is_some_and(|total| total <= protonncord_pcem::attachment::LIMIT)
 }
 
 /// The type of an uploaded file, from its first bytes: Phoenix may have
@@ -839,7 +948,7 @@ fn encrypt_files(
     message: usize,
     channel: u64,
     entries: &[usize],
-    names: &[String],
+    (names, uploaded): (&[String], &[String]),
     files: Vec<Option<crate::drafts::File>>,
 ) -> Result<usize, String> {
     let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
@@ -851,44 +960,45 @@ fn encrypt_files(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or("an attachment's upload did not reach the loopback server")?;
-    let total = data.iter().try_fold(0usize, |sum, bytes| sum.checked_add(bytes.len()));
-    if data.iter().any(|bytes| bytes.is_empty()) || total.is_none_or(|total| total > protonncord_pcem::attachment::LIMIT) {
+    if !sizes_fit(data.iter().map(|bytes| bytes.len())) {
         return Err("attachments must be between 1 byte and 500 MiB".into());
     }
-    let mimes: Vec<String> = entries.iter().zip(&data).map(|(&entry, bytes)| mime_of(entry, bytes)).collect();
-    let files: Vec<File> = (0..entries.len())
-        .map(|index| File {
-            name: &names[index],
-            mime: &mimes[index],
-            data: &data[index],
+    let attached: Vec<Attached> = (0..entries.len())
+        .map(|index| Attached {
+            uploaded: uploaded[index].clone(),
+            name: names[index].clone(),
+            mime: mime_of(entries[index], &data[index]),
             spoiler: memory::read(entries[index] + SPOILER, 1).is_some_and(|flag| flag[0] == 1),
         })
         .collect();
-    let (generation, sealed) = {
-        let slot = SEALER.read().unwrap_or_else(PoisonError::into_inner);
-        let (generation, seal) = slot.as_ref().ok_or("no plugin seals attachments")?;
-        (*generation, seal(account, channel, &text, &files).ok_or("Secure Messaging refused the files")?)
+    let size = data.iter().map(|bytes| bytes.len()).sum();
+    let Sending { generation, envelope, files, transfer } = match finish_ahead(account, channel, &text, &attached) {
+        Some(sending) => sending,
+        None => seal_now(account, channel, &text, &attached, &data)?,
     };
-    drop(files);
     drop(data);
-    if sealed.files.len() != entries.len() || !looks_encrypted(&sealed.envelope) {
-        return Err("Secure Messaging returned an invalid sealed message".into());
+    let current = SEALER.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(owner, _)| *owner);
+    let written = if current == Some(generation) {
+        write_sealed(message, entries, &envelope, &files)
+    } else {
+        Err("the encrypting plugin changed during the send".into())
+    };
+    if let Err(error) = written {
+        transfer.abandon();
+        return Err(error);
     }
-    let uploaded = crate::drafts::upload(Some(account), channel, &sealed.files)?;
-    if SEALER
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_none_or(|(owner, _)| *owner != generation)
-    {
-        return Err("the encrypting plugin changed during the send".into());
-    }
-    if !replace(message + content(), &sealed.envelope) {
+    authorize(channel, None, &envelope, files, Some(transfer));
+    Ok(size)
+}
+
+/// Makes the message at `message` the one `envelope` was sealed for, its
+/// attachments at `entries` the encrypted `files` (name, name of upload).
+fn write_sealed(message: usize, entries: &[usize], envelope: &str, files: &[(String, String)]) -> Result<(), String> {
+    if !replace(message + content(), envelope) {
         return Err("cannot write the encrypted text".into());
     }
-    let mut files = Vec::with_capacity(entries.len());
-    for ((&entry, (name, _)), uploaded) in entries.iter().zip(&sealed.files).zip(uploaded) {
-        if !replace(entry + FILENAME, name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
+    for (&entry, (name, uploaded)) in entries.iter().zip(files) {
+        if !replace(entry + FILENAME, name) || !replace(entry + UPLOADED_FILENAME, uploaded) {
             return Err("cannot write an encrypted attachment".into());
         }
         // SAFETY: fields of an uploaded attachment in the message being
@@ -898,10 +1008,58 @@ fn encrypt_files(
             *((entry + CONTENT_TYPE) as *mut usize) = ABSENT;
             *((entry + SPOILER) as *mut u8) = NO_FLAG;
         }
-        files.push((name.clone(), uploaded));
     }
-    authorize(channel, None, &sealed.envelope, files);
-    Ok(sealed.files.iter().map(|(_, bytes)| bytes.len()).sum())
+    Ok(())
+}
+
+/// A message with files, sealed: its envelope, each encrypted file's name
+/// and the name of its upload, and that upload, which may not be done.
+struct Sending {
+    generation: u64,
+    envelope: String,
+    files: Vec<(String, String)>,
+    transfer: Arc<Transfer>,
+}
+
+/// The message `account` sends in `channel` with files that were sealed
+/// while it was written: only its text is left to seal.
+fn finish_ahead(account: u64, channel: u64, text: &str, attached: &[Attached]) -> Option<Sending> {
+    let ahead = crate::presealed::take(account, channel, attached)?;
+    let fits = ahead.sealed.len() == attached.len();
+    let envelope =
+        if fits { finish_files(ahead.generation, account, channel, ahead.number, text) } else { None };
+    let Some(envelope) = envelope else {
+        ahead.transfer.abandon();
+        return None;
+    };
+    Some(Sending { generation: ahead.generation, envelope, files: ahead.sealed, transfer: ahead.transfer })
+}
+
+/// The message `account` sends in `channel`, its text and files sealed now
+/// and the upload started.
+fn seal_now(
+    account: u64,
+    channel: u64,
+    text: &str,
+    attached: &[Attached],
+    data: &[crate::drafts::File],
+) -> Result<Sending, String> {
+    let files: Vec<File> = attached
+        .iter()
+        .zip(data)
+        .map(|(file, data)| File { name: &file.name, mime: &file.mime, data, spoiler: file.spoiler })
+        .collect();
+    let (generation, sealed) = {
+        let slot = SEALER.read().unwrap_or_else(PoisonError::into_inner);
+        let (generation, seal) = slot.as_ref().ok_or("no plugin seals attachments")?;
+        (*generation, seal(account, channel, text, &files).ok_or("Secure Messaging refused the files")?)
+    };
+    if sealed.files.len() != attached.len() || !looks_encrypted(&sealed.envelope) {
+        return Err("Secure Messaging returned an invalid sealed message".into());
+    }
+    let slots = crate::drafts::reserve(Some(account), channel, &sealed.files)?;
+    let files = sealed.files.iter().zip(&slots).map(|((name, _), slot)| (name.clone(), slot.uploaded.clone())).collect();
+    Ok(Sending { generation, envelope: sealed.envelope, files, transfer: Transfer::start(slots, sealed.files) })
 }
 
 /// Erases the text of the `String` at `address` and empties it.
@@ -1247,7 +1405,7 @@ fn body_verdict(route: &Route, body: &[u8]) -> Result<(), &'static str> {
             None => Ok(()),
             Some("") => Err("an edit may not empty the message"),
             Some(content) if !looks_encrypted(content) => Err("the text is not encrypted"),
-            Some(content) if consume(channel, edited, content, &[]) => Ok(()),
+            Some(content) if consume(channel, edited, content, &[]).is_some() => Ok(()),
             Some(_) => Err("the encrypted text was not authorized for this edit"),
         };
     }
@@ -1261,10 +1419,17 @@ fn body_verdict(route: &Route, body: &[u8]) -> Result<(), &'static str> {
         Ok(())
     } else if !looks_encrypted(content) {
         Err("the text is not encrypted")
-    } else if consume(channel, None, content, &files) {
-        Ok(())
     } else {
-        Err("the encrypted text was not authorized for this send")
+        match consume(channel, None, content, &files) {
+            // Usually done: the files were uploaded while the message was
+            // written, or its request was kept waiting for them.
+            Some(Some(transfer)) => transfer.wait().map_err(|error| {
+                log("send", "WARN", &format!("an encrypted file could not be uploaded: {error}"));
+                "an encrypted file could not be uploaded"
+            }),
+            Some(None) => Ok(()),
+            None => Err("the encrypted text was not authorized for this send"),
+        }
     }
 }
 
@@ -1300,8 +1465,14 @@ unsafe extern "C" fn transport_gate(
     }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
     let _ = std::panic::catch_unwind(|| {
-        if crate::session::several() {
-            crate::session::note(client, &request_paths(request));
+        let several = crate::session::several();
+        if several || policy::any_protected() {
+            let paths = request_paths(request);
+            if several {
+                crate::session::note(client, &paths);
+            }
+            crate::session::expect_message(client, &paths);
+            crate::drafts::removed(&paths);
         }
     });
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
@@ -1725,7 +1896,7 @@ fn seal_text(
         return Err("the encrypting plugin changed during the send".into());
     }
     put_body(at, pointer, length, &sealed_body(body, &envelope))?;
-    authorize(channel, None, &envelope, Vec::new());
+    authorize(channel, None, &envelope, Vec::new(), None);
     Ok(envelope.len())
 }
 
@@ -1854,7 +2025,10 @@ fn forward(
     if !looks_encrypted(&sealed.envelope) || sealed.files.len() > protonncord_pcem::attachment::MAX_FILES {
         return Err("Secure Messaging returned an invalid sealed message".into());
     }
-    let uploaded = if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(Some(account), channel, &sealed.files)? };
+    let names: Vec<String> = sealed.files.iter().map(|(name, _)| name.clone()).collect();
+    let size = sealed.files.iter().map(|(_, bytes)| bytes.len()).sum();
+    let uploaded =
+        if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(Some(account), channel, sealed.files)? };
     if FORWARDER
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1863,10 +2037,10 @@ fn forward(
     {
         return Err("the encrypting plugin changed during the forward".into());
     }
-    let files: Vec<(String, String)> = sealed.files.iter().map(|(name, _)| name.clone()).zip(uploaded).collect();
+    let files: Vec<(String, String)> = names.into_iter().zip(uploaded).collect();
     put_body(at, pointer, length, &forward_body(body, &sealed.envelope, &files))?;
-    authorize(channel, None, &sealed.envelope, files);
-    Ok(sealed.files.iter().map(|(_, bytes)| bytes.len()).sum())
+    authorize(channel, None, &sealed.envelope, files, None);
+    Ok(size)
 }
 
 // ---------------------------------------------------------------------------
@@ -2143,7 +2317,7 @@ fn guard_edit(value: usize, request: usize) {
         Some((generation, ciphertext)) if looks_encrypted(&ciphertext) && replace(content, &ciphertext) => {
             let current = EDITOR.read().unwrap_or_else(PoisonError::into_inner);
             if current.as_ref().is_some_and(|(owner, _)| *owner == generation) {
-                authorize(channel, Some(message), &ciphertext, Vec::new());
+                authorize(channel, Some(message), &ciphertext, Vec::new(), None);
                 log(
                     "send",
                     "INFO",
@@ -2420,7 +2594,7 @@ mod tests {
         let encrypted =
             serde_json::json!({"content": &envelope, "nonce": "1", "tts": false}).to_string();
         assert!(!body_allowed(&message, encrypted.as_bytes()));
-        authorize(1, None, &envelope, Vec::new());
+        authorize(1, None, &envelope, Vec::new(), None);
         assert!(!body_allowed(&Route::Message(2, None), encrypted.as_bytes()));
         // An envelope sealed for a new message cannot replace an old one.
         assert!(!body_allowed(&Route::Message(1, Some(7)), encrypted.as_bytes()));
@@ -2442,7 +2616,7 @@ mod tests {
             "mobile_network_type": "unknown", "nonce": "1445678901234567890", "tts": false,
         })
         .to_string();
-        authorize(1, None, &envelope, Vec::new());
+        authorize(1, None, &envelope, Vec::new(), None);
         assert!(body_allowed(&message, phoenix.as_bytes()));
         assert!(!body_allowed(
             &message,
@@ -2487,11 +2661,11 @@ mod tests {
         };
         let file = ("pc-AAAAAAAAAAAAAAAAAAAAAA-0.pcaf".to_owned(), "slot/pc".to_owned());
         assert!(!body_allowed(&message, body(&file.0, &file.1).as_bytes()));
-        authorize(3, None, &envelope, vec![file.clone()]);
+        authorize(3, None, &envelope, vec![file.clone()], None);
         assert!(!body_allowed(&message, body("photo.png", &file.1).as_bytes()));
-        authorize(3, None, &envelope, vec![file.clone()]);
+        authorize(3, None, &envelope, vec![file.clone()], None);
         assert!(body_allowed(&message, body(&file.0, &file.1).as_bytes()));
-        authorize(3, None, &envelope, vec![file.clone()]);
+        authorize(3, None, &envelope, vec![file.clone()], None);
         // Attachments never pass without the encrypted text they were sealed with.
         let bare = serde_json::json!({
             "content": "", "attachments": [{"id": "0", "filename": &file.0, "uploaded_filename": &file.1}],
@@ -2507,6 +2681,61 @@ mod tests {
         // A new message cannot adopt a file by its id alone.
         let adopted = serde_json::json!({"content": &envelope, "attachments": [{"id": "5"}]}).to_string();
         assert!(!body_allowed(&message, adopted.as_bytes()));
+    }
+
+    #[test]
+    fn a_message_leaves_once_its_files_are_uploaded_and_not_without_them() {
+        use crate::drafts::Slot;
+        fn put(url: &str, _: &[u8], going: &(dyn Fn() -> bool + Sync)) -> Result<u32, String> {
+            let started = Instant::now();
+            while going() && started.elapsed() < Duration::from_millis(150) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(if url == "fails" { 403 } else { 200 })
+        }
+        let message = Route::Message(31, None);
+        let file = ("pc-AAAAAAAAAAAAAAAAAAAAAA-0.pcaf".to_owned(), "slot/pc".to_owned());
+        for (url, leaves) in [("arrives", true), ("fails", false)] {
+            let envelope = announcement();
+            let body = serde_json::json!({
+                "content": &envelope, "nonce": "1",
+                "attachments": [{"id": "0", "filename": &file.0, "uploaded_filename": &file.1}],
+            })
+            .to_string();
+            let transfer = Transfer::start_with(vec![Slot::at(&file.1, url)], vec![(file.0.clone(), vec![1])], put);
+            authorize(31, None, &envelope, vec![file.clone()], Some(Arc::clone(&transfer)));
+            assert!(uploading(&envelope).is_some_and(|waited| Arc::ptr_eq(&waited, &transfer)));
+            assert!(uploading(&announcement()).is_none());
+            assert!(transfer.ended().is_none(), "it is asked before the upload is done");
+            assert_eq!(body_allowed(&message, body.as_bytes()), leaves);
+            assert_eq!(transfer.ended().map(|(sent, _)| sent), Some(leaves));
+            assert!(uploading(&envelope).is_none());
+            assert!(!body_allowed(&message, body.as_bytes()), "used once");
+        }
+    }
+
+    #[test]
+    fn what_was_sealed_is_good_for_a_while_after_its_upload() {
+        fn put(_: &str, _: &[u8], going: &(dyn Fn() -> bool + Sync)) -> Result<u32, String> {
+            while going() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err("not wanted".into())
+        }
+        let record = |transfer| Authorized { channel: 1, message: None, digest: [0; 32], files: Vec::new(), transfer, made: Instant::now() };
+        let plain = record(None);
+        assert!(plain.valid(plain.made) && !plain.valid(plain.made + AUTHORIZED_FOR));
+        let slots = vec![crate::drafts::Slot::at("slot", "url")];
+        let transfer = Transfer::start_with(slots, vec![("pc".into(), vec![1])], put);
+        let mut slow = record(Some(Arc::clone(&transfer)));
+        slow.made = Instant::now();
+        assert!(slow.valid(slow.made + AUTHORIZED_FOR * 9), "its upload is not done");
+        std::thread::sleep(Duration::from_millis(20));
+        transfer.abandon();
+        let _ = transfer.wait();
+        let (_, ended) = transfer.ended().unwrap();
+        assert!(slow.valid(slow.made + AUTHORIZED_FOR), "counted from when it was");
+        assert!(!slow.valid(ended + AUTHORIZED_FOR));
     }
 
     #[test]
@@ -2532,7 +2761,7 @@ mod tests {
             assert_eq!(sent["attachments"].as_array().map_or(0, Vec::len), files.len());
             // Only what the gate sealed for this conversation passes, once.
             assert!(!body_allowed(&destination, copy.as_bytes()));
-            authorize(11, None, &envelope, files.clone());
+            authorize(11, None, &envelope, files.clone(), None);
             assert!(body_allowed(&destination, copy.as_bytes()));
             assert!(!body_allowed(&destination, copy.as_bytes()));
         }
@@ -2570,7 +2799,7 @@ mod tests {
         // An envelope nothing sealed for this send is typed text like any
         // other; once sealed for it, it is left as it is.
         assert_eq!(unsealed_text(21, sent.as_object().unwrap()), Some(envelope.as_str()));
-        authorize(21, None, &envelope, Vec::new());
+        authorize(21, None, &envelope, Vec::new(), None);
         assert_eq!(unsealed_text(21, sent.as_object().unwrap()), None);
         assert_eq!(unsealed_text(22, sent.as_object().unwrap()), Some(envelope.as_str()));
         assert!(body_allowed(&destination, sealed.as_bytes()));
@@ -2646,11 +2875,11 @@ mod tests {
         let body = serde_json::json!({"content": &envelope}).to_string();
         assert!(!body_allowed(&edit, body.as_bytes()));
         // Sealed for another message, a new message or another conversation.
-        authorize(4, Some(8), &envelope, Vec::new());
-        authorize(4, None, &envelope, Vec::new());
-        authorize(5, Some(9), &envelope, Vec::new());
+        authorize(4, Some(8), &envelope, Vec::new(), None);
+        authorize(4, None, &envelope, Vec::new(), None);
+        authorize(5, Some(9), &envelope, Vec::new(), None);
         assert!(!body_allowed(&edit, body.as_bytes()));
-        authorize(4, Some(9), &envelope, Vec::new());
+        authorize(4, Some(9), &envelope, Vec::new(), None);
         // Nor can an edit's envelope be sent as a new message.
         assert!(!body_allowed(&Route::Message(6, None), body.as_bytes()));
         assert!(body_allowed(&edit, body.as_bytes()));
@@ -2661,7 +2890,7 @@ mod tests {
         // Without text nothing is said: an embed hidden, the files kept.
         assert!(body_allowed(&edit, br#"{"flags":4}"#));
         assert!(body_allowed(&edit, br#"{"attachments":[{"id":"5"}]}"#));
-        authorize(4, Some(9), &envelope, Vec::new());
+        authorize(4, Some(9), &envelope, Vec::new(), None);
         let kept = serde_json::json!({"content": &envelope, "attachments": [{"id": "5"}]}).to_string();
         assert!(body_allowed(&edit, kept.as_bytes()));
         for body in [

@@ -59,6 +59,9 @@ struct Job {
     author: String,
     bundle: Arc<Bundle>,
     detached: Option<usize>,
+    /// The attachments of the row's message as Phoenix held them when it was
+    /// drawn, if it was.
+    listed: Option<Vec<reader::RemoteFile>>,
     /// 1 once the files were looked up again after a failure.
     attempt: u8,
     /// The Discord attachments, in the bundle's order.
@@ -222,15 +225,14 @@ fn opening_row(
     detached: Option<usize>,
     mut text: String,
     stickers: &[String],
+    listed: Option<&[reader::RemoteFile]>,
     cached: Option<&[reader::RemoteFile]>,
-    history: Option<&[reader::RemoteFile]>,
 ) -> String {
-    // A targeted refresh updates the metadata cache, not the open history
-    // page, and either may be stale. Until one matches, hide the original
-    // opaque file cards.
-    let cards = cached
+    // The row's own message can be older than what was looked up since, or
+    // newer. Until one matches, hide the original opaque file cards.
+    let cards = listed
         .and_then(|rows| opening_cards(bundle, rows, channel, detached))
-        .or_else(|| history.and_then(|rows| opening_cards(bundle, rows, channel, detached)));
+        .or_else(|| cached.and_then(|rows| opening_cards(bundle, rows, channel, detached)));
     // The caption is the message's text; a detached text is not known yet.
     let quote = detached.is_none().then(|| with_stickers(text.clone(), stickers));
     if detached.is_some() && text.is_empty() {
@@ -260,7 +262,7 @@ impl Shared {
         stickers: &[String],
         bundle: Bundle,
         detached: Option<usize>,
-        history: Option<Vec<reader::RemoteFile>>,
+        listed: Option<Vec<reader::RemoteFile>>,
     ) -> Option<String> {
         let bundle = Arc::new(bundle);
         let finished = {
@@ -275,6 +277,7 @@ impl Shared {
                     author: author.to_owned(),
                     bundle: bundle.clone(),
                     detached,
+                    listed: listed.clone(),
                     attempt: 0,
                     rows: OnceLock::new(),
                     opened: Mutex::new(Vec::new()),
@@ -301,7 +304,7 @@ impl Shared {
             }
             None => {
                 let cached = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).get(channel, message);
-                Some(opening_row(&bundle, channel, detached, text, stickers, cached.as_deref(), history.as_deref()))
+                Some(opening_row(&bundle, channel, detached, text, stickers, listed.as_deref(), cached.as_deref()))
             }
         }
     }
@@ -346,21 +349,26 @@ impl Shared {
         if !self.files.lock().unwrap_or_else(PoisonError::into_inner).running.contains(&job.key) {
             return;
         }
-        let had_cached = cached.is_some();
-        let rows = cached
-            .filter(|_| job.attempt == 0)
-            .or_else(|| self.fetch_attachments_cached(epoch, channel, job.message, job.attempt > 0));
+        // Discord is asked only about a message that is not on screen, one
+        // whose list does not match its bundle, and one whose addresses do
+        // not work any more.
+        let fits = |rows: &Vec<reader::RemoteFile>| {
+            job.attempt == 0 && reader::validate_and_order(&job.bundle, rows, channel).is_ok()
+        };
+        // One looked up before that does not match is looked up again.
+        let refresh = cached.is_some();
+        let known = job.listed.clone().filter(fits).or_else(|| cached.filter(fits));
+        let rows = known.or_else(|| self.fetch_attachments_cached(epoch, channel, job.message, refresh || job.attempt > 0));
         let ordered = rows.as_deref().and_then(|rows| {
             reader::validate_and_order(&job.bundle, rows, channel)
                 .ok()
                 .map(|ordered| ordered.into_iter().map(|(id, row)| (id, row.clone())).collect::<Vec<_>>())
         });
         let Some(ordered) = ordered else {
-            if job.attempt == 0 && (had_cached || rows.is_none()) {
-                // An edit may have changed the bundle since the page was
-                // cached, or the lookup failed: look once more before the
-                // row offers Retry. A freshly fetched list that does not
-                // match would not match again.
+            if job.attempt == 0 && rows.is_none() {
+                // The lookup failed: look once more before the row offers
+                // Retry. A freshly fetched list that does not match would
+                // not match again.
                 return self.refresh_files(&job);
             }
             // A fetched list that does not match the bundle stays so; a
@@ -393,6 +401,7 @@ impl Shared {
             author: job.author.clone(),
             bundle: job.bundle.clone(),
             detached: job.detached,
+            listed: None,
             attempt: 1,
             rows: OnceLock::new(),
             opened: Mutex::new(Vec::new()),
@@ -679,6 +688,7 @@ mod tests {
             author: "a".into(),
             bundle: Arc::new(bundle),
             detached: None,
+            listed: None,
             attempt: 0,
             rows: OnceLock::new(),
             opened: Mutex::new(Vec::new()),
@@ -722,8 +732,8 @@ mod tests {
         }
         assert!(opening_cards(&bundle, &rows[..1], channel, None).is_none());
         let stale = Some(&rows[..1]);
-        let loading = |cached| -> Value {
-            serde_json::from_str(&opening_row(&bundle, channel, None, "hi".into(), &[], cached, stale)).unwrap()
+        let loading = |listed| -> Value {
+            serde_json::from_str(&opening_row(&bundle, channel, None, "hi".into(), &[], listed, stale)).unwrap()
         };
         let waiting = loading(None);
         assert_eq!(waiting["replace_attachments"], true);
@@ -733,7 +743,8 @@ mod tests {
         assert_eq!(refreshed["text"], "hi");
         assert_eq!(refreshed["attachments"][0]["filename"], "Decrypting file 1 of 2…");
         assert!(refreshed.get("menu").is_none());
-        // A stale cached list falls back to the history page's.
+        // A row drawn before its files were known falls back to what was
+        // looked up since.
         let fallback: Value = serde_json::from_str(&opening_row(
             &bundle, channel, None, "hi".into(), &[], Some(&rows[..1]), Some(&rows),
         )).unwrap();

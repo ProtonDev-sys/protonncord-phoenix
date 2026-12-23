@@ -146,9 +146,10 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     let path = temp.path().join("pcem").join(user).join("state.bin");
     std::fs::rename(&path, path.with_extension("bak")).unwrap();
     std::fs::create_dir(&path).unwrap();
-    account.history = Some((channel.parse().unwrap(), Vec::new()));
+    account.pending_history.verified =
+        Some((channel.parse().unwrap(), [0; 32], Default::default(), std::time::Instant::now()));
     assert!(account.seal_text(channel, caption).is_err());
-    assert!(account.history.is_none(), "failed save invalidates verified history");
+    assert!(account.pending_history.verified.is_none(), "failed save invalidates verified history");
     assert!(account.write_failed && account.seal_text(channel, caption).is_err());
     // A failed opt-in must not enable previews in the published snapshot.
     let mut attempted = account.state.clone();

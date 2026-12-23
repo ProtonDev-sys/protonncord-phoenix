@@ -108,6 +108,8 @@ pub mod host {
     pub const MESSAGING_RECIPIENTS_AS: u16 = 96;
     pub const MESSAGING_CHANNEL_INFO_AS: u16 = 97;
     pub const MESSAGING_POST_AS: u16 = 98;
+    pub const MESSAGING_ATTACHMENTS: u16 = 99;
+    pub const MESSAGING_SET_FILE_PREPARER: u16 = 106;
 
     pub const QUESTS_HIDE_BAR: u16 = 100;
     pub const QUESTS_ACCOUNT: u16 = 101;

@@ -2764,11 +2764,6 @@ unsafe fn materialize(
         let strong_prep = &*(arc_prep as *const AtomicUsize);
         strong_prep.fetch_add(1, Ordering::Relaxed);
 
-        log(
-            "projection",
-            "INFO",
-            &format!("materialized media={media_len}"),
-        );
         Some((arc_msg as usize, arc_prep as usize))
     }
 }
@@ -3194,6 +3189,9 @@ unsafe fn prepare_row(
             Some(Entry::Skip { generation: g, .. }) if *g == generation
         );
         let ticket = cache.begin(key, generation);
+        // SAFETY: `msg` is the row's live message, readable for its size.
+        let files = unsafe { crate::menus::attachments(msg) };
+        ATTACHED.lock().unwrap_or_else(PoisonError::into_inner).keep((key.channel, key.message), &files);
         enqueue(Job {
             generation,
             key,
@@ -3221,6 +3219,51 @@ unsafe fn prepare_row(
         spend(started.elapsed());
         waited = true;
     }
+}
+
+/// The attachments of the messages the projector was last asked for, as
+/// Phoenix holds them and in the JSON a plugin is given: a row with
+/// encrypted files needs nothing of Discord to start opening them.
+#[derive(Default)]
+struct Attached {
+    rows: HashMap<(u64, u64), String>,
+    order: VecDeque<(u64, u64)>,
+}
+
+static ATTACHED: LazyLock<Mutex<Attached>> = LazyLock::new(Default::default);
+
+impl Attached {
+    /// Remembers what message `row` has attached now, which may be nothing.
+    fn keep(&mut self, row: (u64, u64), files: &[crate::menus::AttachmentTarget]) {
+        if files.is_empty() {
+            if self.rows.remove(&row).is_some() {
+                self.order.retain(|other| *other != row);
+            }
+            return;
+        }
+        let listed: Vec<serde_json::Value> = files
+            .iter()
+            .map(|file| {
+                serde_json::json!({
+                    "id": file.id.to_string(), "filename": file.filename, "size": file.size, "url": file.url,
+                })
+            })
+            .collect();
+        if self.rows.insert(row, serde_json::Value::Array(listed).to_string()).is_none() {
+            self.order.push_back(row);
+        }
+        while self.order.len() > MAX_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.rows.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The attachments of message `message` of `channel`, if the projector was
+/// asked for its row lately and it has any.
+pub(crate) fn attached(channel: u64, message: u64) -> Option<String> {
+    ATTACHED.lock().unwrap_or_else(PoisonError::into_inner).rows.get(&(channel, message)).cloned()
 }
 
 /// The longest the UI thread waits for one new row's projection, and the

@@ -10,6 +10,7 @@ mod menu;
 mod onekey;
 mod page;
 mod parsed;
+mod prepared;
 mod previews;
 mod reader;
 mod replay;
@@ -22,7 +23,7 @@ mod webauthn;
 use protoncord_phoenix_api::{
     COMPOSER_ACTIVE, COMPOSER_CLOSED_EVENT_ID, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_EVENT_ID,
     COMPOSER_HIDDEN, COMPOSER_NEUTRAL, COMPOSER_NOTIFY_CLOSE, COMPOSER_WARNING,
-    Desktop, Devices, FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, SealedFiles, Settings, SettingsItem,
+    Desktop, Devices, FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, PreparedFiles, SealedFiles, Settings, SettingsItem,
     Status, TaskHandle, TimerAction, export_plugin,
 };
 use page::{OPENING, SIGNING_IN};
@@ -263,6 +264,18 @@ impl Keys {
     }
 }
 
+/// The account's own message whose editor is open, as the server has it:
+/// looked up while the user edits, so saving does not wait for it.
+struct Editing {
+    user: u64,
+    channel: u64,
+    message: DiscordMessage,
+    at: Instant,
+}
+
+/// How long the server's copy of a message being edited is believed.
+const EDITING_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// A send must still have the selection it started with after slow work
 /// such as fetching a group roster or preparing an encrypted attachment.
 struct Destination {
@@ -296,7 +309,6 @@ struct Account {
     /// The highest outgoing counter the vault file counts as used. Sends up
     /// to it write nothing.
     reserved: u64,
-    history: Option<(u64, Vec<DiscordMessage>)>,
     pending_history: HistoryRequests,
     legacy_status: LegacyVaultStatus,
 }
@@ -345,7 +357,6 @@ impl Account {
             state,
             keys,
             write_failed: false,
-            history: None,
             pending_history: HistoryRequests::default(),
             legacy_status,
         }
@@ -398,7 +409,6 @@ impl Account {
         if result.is_ok() {
             self.reserved = self.reserved.max(next.send_counter);
         }
-        self.history = None;
         self.pending_history.verified = None;
         self.write_failed = result.is_err();
         result
@@ -591,6 +601,10 @@ struct Shared {
     attachment_cache: Mutex<AttachmentMetaCache>,
     /// Bounded zeroizing RAM cache of recently sent bundles for instant self-projection.
     recent_sent: Mutex<RecentSentBundles>,
+    /// The sealed files of messages that are still being written.
+    prepared: Mutex<prepared::Shelf>,
+    /// The message whose editor opened last, as the server has it.
+    editing: Mutex<Option<Editing>>,
     /// Rows' files being opened, and what the finished ones came to.
     files: Mutex<files::FileJobs>,
     /// Told when a file task is queued.
@@ -775,6 +789,8 @@ impl Shared {
             // The other account's published keys stay: see `Keys`.
             *slot = None;
             self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.prepared.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = None;
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
             let opening = self.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
             for (channel, message) in opening {
@@ -1330,6 +1346,7 @@ impl Shared {
         if channel == 0 || message_id == 0 || author_id == 0 {
             return None;
         }
+        self.note_envelope(channel, message_id, envelope_str);
         let shown = self.user().ok();
         if let Some(user) = shown {
             self.follow(user);
@@ -1354,7 +1371,7 @@ impl Shared {
             Row::Opened(plain) => plain,
             Row::Misplaced => return Some(toned_row_json(MISPLACED, None, 0, "danger")),
         };
-        let row = self.project_opened(channel, message_id, &author, user, &plain)?;
+        let row = self.project_opened(channel, message_id, &author, &plain)?;
         let previews = self.keys.get(user).is_some_and(|state| state.link_previews);
         Some(if previews { with_link_previews(row) } else { row })
     }
@@ -1375,8 +1392,8 @@ impl Shared {
         Some(row)
     }
 
-    /// The row of a message `user` opened as `plain`.
-    fn project_opened(&self, channel: u64, message_id: u64, author: &str, user: u64, plain: &str) -> Option<String> {
+    /// The row of a message that opened as `plain`.
+    fn project_opened(&self, channel: u64, message_id: u64, author: &str, plain: &str) -> Option<String> {
         let content = pcem::attachment::parse(plain).ok()?;
         let Some(bundle) = content.bundle else {
             let text = files::with_stickers(content.text, &content.stickers);
@@ -1396,18 +1413,14 @@ impl Shared {
             let text = files::with_stickers(content.text, &content.stickers);
             return self.project_sent(channel, message_id, text, local_files);
         }
-        // The focused history page can supply loading cards until the
-        // attachment worker fetches current metadata for this message.
-        let mid = message_id.to_string();
-        let history = self.account.try_lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .filter(|account| account.user == user)
-                .and_then(|account| account.history.as_ref())
-                .filter(|(cached_channel, _)| *cached_channel == channel)
-                .and_then(|(_, rows)| rows.iter().find(|row| row.id == mid))
-                .map(|row| row.attachments.clone())
-        });
-        self.project_files(channel, message_id, author, content.text, &content.stickers, bundle, content.detached, history)
+        // What the row's message has attached, as Phoenix holds it: nothing
+        // is asked of Discord for a message that is on screen.
+        let listed = self
+            .messaging
+            .attachments(channel, message_id)
+            .ok()
+            .and_then(|listed| serde_json::from_str::<Vec<reader::RemoteFile>>(&listed).ok());
+        self.project_files(channel, message_id, author, content.text, &content.stickers, bundle, content.detached, listed)
     }
 
     /// A row of files the account just sent, from the copies kept in RAM.
@@ -1488,77 +1501,8 @@ impl Shared {
     /// composer: its text and files become one PCAF bundle whose descriptor
     /// is the PCEM body, as the old client sends them.
     fn seal_files(&self, destination: Destination, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
-        let Destination { user, channel, .. } = destination;
-        if files.iter().any(|file| !pcem::attachment::safe_filename(file.name)) {
-            return Err("A file name cannot be sent. Rename the file and try again");
-        }
-        let normalized_mimes: Vec<String> = files
-            .iter()
-            .map(|file| effective_mime(file.mime, file.name, file.data))
-            .collect();
-        let pcem_files: Vec<_> = files
-            .iter()
-            .zip(normalized_mimes.iter())
-            .map(|(file, mime)| pcem::attachment::File {
-                name: file.name,
-                mime: mime.as_str(),
-                data: file.data,
-                spoiler: file.spoiler,
-            })
-            .collect();
-        let (local, id) = (user.to_string(), channel.to_string());
-        let (descriptor, blobs) =
-            pcem::attachment::seal(&id, &local, text, &pcem_files).map_err(|error| match error {
-                pcem::Error::TooLong => "Encrypted files must total less than 500 MiB",
-                _ => "Cannot encrypt these files",
-            })?;
-        let parsed = pcem::attachment::parse(&descriptor)
-            .map_err(|_| "Cannot encrypt these files")?;
-        let bundle = parsed.bundle.ok_or("Cannot encrypt these files")?;
-        let envelope = self.finish_send(destination, |account, members| {
-            account.check_membership(&id, || members.ok_or(NO_MEMBERS))?;
-            let mentioned = account
-                .state
-                .selected(&id)
-                .map(|recipients| mentions(text, &local, &recipients))
-                .unwrap_or_default();
-            account.seal_body(&id, &descriptor, &mentioned)
-        })?;
-        // Skip the plaintext copy entirely when the cache would reject it.
-        if parsed.detached.is_none()
-            && pcem_files.len() == bundle.count()
-            && RecentSentBundles::fits(files.iter().map(|file| file.data.len()))
-        {
-            let sent: Vec<SentFile> = files
-                .iter()
-                .zip(normalized_mimes)
-                .map(|(file, mime)| {
-                    let dims = if mime.starts_with("image/") {
-                        pcem::attachment::encoded_image_dimensions(file.data)
-                    } else if mime.starts_with("video/") {
-                        video_dimensions(file.data)
-                    } else {
-                        None
-                    };
-                    SentFile {
-                        name: file.name.to_owned(),
-                        mime,
-                        data: zeroize::Zeroizing::new(file.data.to_vec()),
-                        spoiler: file.spoiler,
-                        width: dims.map(|(w, _)| w),
-                        height: dims.map(|(_, h)| h),
-                    }
-                })
-                .collect();
-            self.recent_sent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(channel, bundle.id(), bundle.root_hash(), sent);
-        }
-        Ok(SealedFiles {
-            envelope,
-            files: blobs.into_iter().enumerate().map(|(index, blob)| (bundle.filename(index), blob)).collect(),
-        })
+        let (bundle, files) = prepared::Bundle::seal(destination.user, destination.channel, text, files)?;
+        Ok(SealedFiles { envelope: self.seal_bundle(destination, text, bundle)?, files })
     }
 
     fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
@@ -1571,7 +1515,62 @@ impl Shared {
     /// the account lock. `None` leaves the envelope in the editor.
     fn editable(&self, user: u64, channel: u64, message: u64, envelope: &str) -> Option<String> {
         let state = self.keys.get(user)?;
-        editable_text(&state, &user.to_string(), &channel.to_string(), message, envelope)
+        let text = editable_text(&state, &user.to_string(), &channel.to_string(), message, envelope)?;
+        let shared = self.this.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let envelope = envelope.to_owned();
+        let _ = std::thread::Builder::new().name("secure-messaging-edit".into()).spawn(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.expect_edit(user, channel, message, &envelope);
+            }
+        });
+        Some(text)
+    }
+
+    /// Looks up what saving an edit of `message` needs of Discord, while the
+    /// user is still editing it: the server's copy, if it holds `envelope`
+    /// as the editor does, and who is in the group.
+    fn expect_edit(&self, user: u64, channel: u64, message: u64, envelope: &str) {
+        let editing = |found| *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = found;
+        editing(None);
+        let found = self.server_copy(channel, message).filter(|copy| copy.content == envelope);
+        editing(found.map(|message| Editing { user, channel, message, at: Instant::now() }));
+        let group = self.lock().as_ref().filter(|account| account.user == user).is_some_and(|account| {
+            let chat = account.state.conversations.get(&channel.to_string());
+            chat.is_some_and(|chat| chat.snapshot.kind == Kind::GroupDm)
+        });
+        if group {
+            // The host keeps the answer until the group changes.
+            let _ = self.snapshot(user, channel);
+        }
+    }
+
+    /// Message `message` of `channel` as Discord has it now.
+    fn server_copy(&self, channel: u64, message: u64) -> Option<DiscordMessage> {
+        let page = self.messaging.fetch(channel, message.checked_sub(1)?).ok()?;
+        let rows: Vec<DiscordMessage> = serde_json::from_str(&page).ok()?;
+        let id = message.to_string();
+        rows.into_iter().find(|row| row.id == id)
+    }
+
+    /// The server's copy of a message whose editor just opened, if it was
+    /// looked up then and the message has not changed since. Used once.
+    fn expected_edit(&self, user: u64, channel: u64, message: u64) -> Option<DiscordMessage> {
+        let editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        ((editing.user, editing.channel) == (user, channel)
+            && editing.message.id == message.to_string()
+            && editing.at.elapsed() < EDITING_FOR)
+            .then_some(editing.message)
+    }
+
+    /// A row of `message` holds `envelope`: a copy of the message looked up
+    /// for its editor that holds another is not the message any more.
+    fn note_envelope(&self, channel: u64, message: u64, envelope: &str) {
+        let mut editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner);
+        if editing.as_ref().is_some_and(|editing| {
+            editing.channel == channel && editing.message.id == message.to_string() && editing.message.content != envelope
+        }) {
+            *editing = None;
+        }
     }
 
     /// The envelope that replaces message `message` of `channel` when the user
@@ -1591,13 +1590,10 @@ impl Shared {
         let destination = self.check_destination(user, channel)?;
         // The server's copy decides what is being edited: the files it holds
         // and the counter a peer has already seen for this message.
-        let page = self
-            .messaging
-            .fetch(channel, message.checked_sub(1).ok_or(MISSING)?)
-            .map_err(|_| MISSING)?;
-        let rows: Vec<DiscordMessage> = serde_json::from_str(&page).map_err(|_| MISSING)?;
-        let id = message.to_string();
-        let original = rows.into_iter().find(|row| row.id == id).ok_or(MISSING)?;
+        let original = self
+            .expected_edit(user, channel, message)
+            .or_else(|| self.server_copy(channel, message))
+            .ok_or(MISSING)?;
         self.finish_send(destination, |account, members| {
             account.seal_edit(&channel.to_string(), &original, text, || members.ok_or(NO_MEMBERS))
         })
@@ -1674,9 +1670,6 @@ impl Shared {
         }
         let Some(messages) = messages else {
             account.pending_history.verified = None;
-            if account.history.as_ref().is_some_and(|(cached, _)| *cached == channel) {
-                account.history = None;
-            }
             return unknown();
         };
         let known_participants = {
@@ -1708,7 +1701,6 @@ impl Shared {
             self.set_lacking(channel, !posted && !all_have_key(current, local, channel_id, &known_participants, &accepted));
         }
         if focused && saved {
-            account.history = Some((channel, accepted));
             account.pending_history.verified = Some((channel, digest, known_participants, Instant::now()));
         }
         drop(slot);
@@ -2703,6 +2695,8 @@ impl Plugin for SecureMessaging {
                 channels: Mutex::new(BTreeMap::new()),
                 attachment_cache: Mutex::new(AttachmentMetaCache::default()),
                 recent_sent: Mutex::new(RecentSentBundles::default()),
+                prepared: Default::default(),
+                editing: Default::default(),
                 files: Mutex::new(files::FileJobs::default()),
                 files_ready: Condvar::new(),
                 announced: Mutex::new(keycard::Announcements::default()),
@@ -2759,6 +2753,12 @@ impl Plugin for SecureMessaging {
                 "This ProtonnCord cannot send attachments in protected conversations",
             );
         }
+        // A host without it seals files when their message is sent.
+        let (preparing, finishing) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
+        let _ = self.shared.messaging.set_file_preparer(
+            move |user, channel, files| preparing.upgrade()?.prepare_files(user, channel, files),
+            move |user, channel, number, text| finishing.upgrade()?.finish_files(user, channel, number, text),
+        );
         let forwarding = Arc::downgrade(&self.shared);
         if self
             .shared
@@ -2837,6 +2837,8 @@ impl Plugin for SecureMessaging {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.shared.prepared.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        *self.shared.editing.lock().unwrap_or_else(PoisonError::into_inner) = None;
         // The host forgets every row of a plugin that stops.
         let _ = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.shared

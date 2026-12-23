@@ -19,7 +19,7 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
     WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
 };
 
 /// Allowed Discord CDN hosts for encrypted attachment downloads.
@@ -391,7 +391,9 @@ pub(crate) fn download_cdn_exact(
 }
 
 /// Why a download ended whose `going` said that nobody waits for it.
-const UNWANTED: &str = "the plugin was unloaded";
+const UNWANTED: &str = "nobody waits for it any more";
+/// The most of a request's body given to WinHTTP at once.
+const BODY_PART: usize = 1 << 20;
 
 enum PartError {
     /// The server sent the whole file for a part.
@@ -499,19 +501,29 @@ pub(crate) fn spotify_get(path: &str, token: &str) -> Result<(u32, Vec<u8>), Str
 }
 
 /// One credential-free PUT of an encrypted upload to the slot Discord
-/// reserved. Only Discord's upload bucket is reachable; redirects fail.
-pub(crate) fn upload_put(url: &str, bytes: &[u8]) -> Result<u32, String> {
+/// reserved. Only Discord's upload bucket is reachable; redirects fail. It
+/// ends soon after `going` says that nobody waits for it.
+pub(crate) fn upload_put(url: &str, bytes: &[u8], going: &(dyn Fn() -> bool + Sync)) -> Result<u32, String> {
     let (host, path) = upload_target(url)?;
-    let (status, _) = request_host(
+    let length = u32::try_from(bytes.len()).map_err(|_| "request body is too large")?;
+    let (status, _) = exchange(
         host,
         "PUT",
         path,
-        Some(bytes),
+        bytes,
+        length,
         "Content-Type: application/octet-stream\r\n",
         AGENT,
         64 * 1024,
         120_000,
-    )?;
+        None,
+        Instant::now(),
+        &mut None,
+        false,
+        None,
+        going,
+    )
+    .map_err(|failed| failed.text)?;
     Ok(status)
 }
 
@@ -833,22 +845,41 @@ fn exchange(
         } else {
             (header_wide.as_ptr(), u32::MAX)
         };
-        let body_ptr = if body.is_empty() {
-            std::ptr::null_mut()
+        // A large body goes in parts: each has the send timeout to itself,
+        // and whether anyone still waits is asked between them.
+        let whole = body.len() <= BODY_PART;
+        let (body_ptr, first) = if body.is_empty() || !whole {
+            (std::ptr::null_mut(), 0)
         } else {
-            body.as_ptr().cast_mut().cast()
+            (body.as_ptr().cast_mut().cast(), body_len)
         };
         if WinHttpSendRequest(
             request,
             headers_ptr,
             headers_len,
             body_ptr,
-            body_len,
+            first,
             body_len,
             0,
         ) == 0
         {
             return Err(last_error("cannot send the request"));
+        }
+        for part in body.chunks(BODY_PART).filter(|_| !whole) {
+            let mut left = part;
+            while !left.is_empty() {
+                if !going() {
+                    return Err(UNWANTED.into());
+                }
+                let mut written = 0u32;
+                if WinHttpWriteData(request, left.as_ptr().cast(), left.len() as u32, &mut written) == 0 {
+                    return Err(last_error("cannot send the request's body"));
+                }
+                if written == 0 {
+                    return Err("the connection takes no more of the request's body".into());
+                }
+                left = &left[(written as usize).min(left.len())..];
+            }
         }
         if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
             return Err(last_error("no response"));

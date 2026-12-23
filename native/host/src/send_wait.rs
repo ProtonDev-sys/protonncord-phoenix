@@ -55,9 +55,15 @@ pub(crate) const TWEAK: Tweak = Tweak {
 /// How long the thread rests each time a waiting future is polled, before
 /// its task is woken again: the task is polled in a loop meanwhile.
 const PAUSE: Duration = Duration::from_millis(1);
-/// The longest a message waits. A plugin that takes longer is waited for
-/// in the poll, where the sandbox ends one that does not answer.
+/// The longest a message waits for plugins. One that takes longer is waited
+/// for in the poll, where the sandbox ends one that does not answer.
 const LONGEST: Duration = Duration::from_secs(8);
+/// The longest a message waits for its encrypted files to be uploaded, which
+/// takes as long as the line does.
+const LONGEST_UPLOAD: Duration = Duration::from_secs(60 * 60);
+/// How often a future that waits for an upload is looked at again: Phoenix
+/// may have dropped it, and made another request's where it was.
+const LOOKED_AT: Duration = Duration::from_millis(500);
 /// How long a text the body gate noted is some request's to find.
 const TYPED_FOR: Duration = Duration::from_secs(30);
 /// How long an envelope made ahead is the send's to take.
@@ -101,7 +107,18 @@ static WRONG: AtomicBool = AtomicBool::new(false);
 struct Waiting {
     future: usize,
     since: Instant,
+    longest: Duration,
+    /// For one that may wait long, the text it holds and when it was last
+    /// seen to.
+    text: Option<(String, Instant)>,
     done: Arc<AtomicBool>,
+}
+
+/// What a message waits for before its request starts.
+struct Work {
+    run: Box<dyn FnOnce() + Send>,
+    /// The envelope of a message whose files are being uploaded.
+    uploads: Option<String>,
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
@@ -302,8 +319,20 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     }
     let mut waiting = lock(&WAITING);
     if let Some(index) = waiting.iter().position(|waiting| waiting.future == future) {
-        let (done, waited) = (waiting[index].done.load(Ordering::Acquire), waiting[index].since.elapsed());
-        if !done && waited < LONGEST {
+        let this = &mut waiting[index];
+        if let Some((text, seen)) = &mut this.text
+            && seen.elapsed() >= LOOKED_AT
+        {
+            if holds(future, layout.state, &[text.as_bytes()]).is_none() {
+                // Another request's by now.
+                waiting.swap_remove(index);
+                return false;
+            }
+            *seen = Instant::now();
+        }
+        let (done, waited) = (this.done.load(Ordering::Acquire), this.since.elapsed());
+        let (longest, uploads) = (this.longest, this.text.is_some());
+        if !done && waited < longest {
             drop(waiting);
             if put_off(out, context, layout) {
                 return true;
@@ -313,10 +342,10 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
         }
         waiting.swap_remove(index);
         drop(waiting);
-        note_waited(waited, done);
+        note_waited(waited, done, longest, uploads);
         return false;
     }
-    waiting.retain(|waiting| waiting.since.elapsed() < LONGEST * 4);
+    waiting.retain(|waiting| waiting.since.elapsed() < waiting.longest * 4);
     drop(waiting);
     // Nearly every request ends here: no message was just made.
     let none = {
@@ -331,7 +360,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     if memory::read(future + layout.state, 1).is_none_or(|state| state[0] != 0) {
         return false;
     }
-    let Some(work) = work(future, layout) else { return false };
+    let Some(Work { run, uploads }) = work(future, layout) else { return false };
     if waker(context).is_none() {
         note_once(&NO_WAKER, "the task of a request cannot be woken; plugins work on messages on Discord's thread");
         return false;
@@ -339,14 +368,16 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     let done = Arc::new(AtomicBool::new(false));
     let finished = Arc::clone(&done);
     let spawned = std::thread::Builder::new().name("protoncord-send".into()).spawn(move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         finished.store(true, Ordering::Release);
     });
     if spawned.is_err() {
         return false;
     }
     trace(|| "the request waits for its plugins".to_owned());
-    lock(&WAITING).push(Waiting { future, since: Instant::now(), done });
+    let since = Instant::now();
+    let longest = if uploads.is_some() { LONGEST_UPLOAD } else { LONGEST };
+    lock(&WAITING).push(Waiting { future, since, longest, text: uploads.map(|text| (text, since)), done });
     if put_off(out, context, layout) {
         return true;
     }
@@ -374,9 +405,13 @@ fn note_once(said: &AtomicBool, what: &str) {
 }
 
 /// Says, a few times, how long a message waited.
-fn note_waited(waited: Duration, done: bool) {
+fn note_waited(waited: Duration, done: bool, longest: Duration, uploads: bool) {
     if !done {
-        return log("send", "WARN", &format!("plugins kept a message for over {} s; it goes on without waiting", LONGEST.as_secs()));
+        let what = if uploads { "the upload of its files" } else { "plugins" };
+        return log("send", "WARN", &format!("{what} kept a message for over {} s; it goes on without waiting", longest.as_secs()));
+    }
+    if uploads {
+        return log("send", "INFO", &format!("a message waited {} ms for its files, off Discord's thread", waited.as_millis()));
     }
     if NOTED.fetch_add(1, Ordering::Relaxed) < 4 {
         log("send", "INFO", &format!("a message waited {} ms for its plugins, off Discord's thread", waited.as_millis()));
@@ -412,7 +447,7 @@ fn wrong(what: &str) {
 }
 
 /// The work a request's message needs before its first poll, if any.
-fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
+fn work(future: usize, layout: Layout) -> Option<Work> {
     let Typed { text, open, .. } = {
         let mut typed = lock(&TYPED);
         let texts: Vec<&[u8]> = typed.iter().map(|typed| typed.text.as_bytes()).collect();
@@ -420,10 +455,15 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
         typed.remove(index)?
     };
     trace(|| "a request never polled holds the text of a message just made".to_owned());
-    // An envelope typed by hand, or one the body gate made of a message
-    // with files, is sent as it is.
+    // An envelope typed by hand is sent as it is, and so is one the body
+    // gate made of a message with files, once those are uploaded.
     if send::looks_encrypted(&text) {
-        return None;
+        let transfer = send::uploading(&text)?;
+        let run = Box::new(move || {
+            // How it ended is looked at when the message leaves.
+            let _ = transfer.wait();
+        });
+        return Some(Work { run, uploads: Some(text) });
     }
     // While the list is not known every conversation is protected and
     // nothing can be told apart.
@@ -454,7 +494,7 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
     if sealed && !send::has_preparer() {
         return None;
     }
-    Some(Box::new(move || {
+    let run = Box::new(move || {
         if !sealed {
             return send::ask_ahead(account, channel, &text);
         }
@@ -463,7 +503,8 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
             made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
             made.push(Sealed { account, channel, text, generation, envelope, at: Instant::now() });
         }
-    }))
+    });
+    Some(Work { run, uploads: None })
 }
 
 /// Which of `ids` the future at `future`, `size` bytes of it, holds as a

@@ -117,17 +117,11 @@ fn members(
             Ok(entered) => entered,
             Err(status) => return status,
         };
-        let (kind, value) = match session::dm_channel(account, channel) {
+        // Discord lists the other members; the account asking is not one.
+        let (kind, members) = match session::members(account, channel) {
             Ok(found) => found,
             Err(error) => return failed(context, "read the members of", channel, &error),
         };
-        // Discord lists the other members; the account asking is not one.
-        let members: Vec<u64> = value["recipients"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|user| user["id"].as_str()?.parse().ok())
-            .collect();
         // SAFETY: the output pointers were checked above, and `ids` holds
         // `capacity` entries.
         unsafe {
@@ -412,6 +406,29 @@ fn describe(context: *mut c_void, account: Option<u64>, channel: u64, sink: *con
                 OK
             }
             Err(error) => failed(context, "read", channel, &error),
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn attachments(
+    context: *mut c_void,
+    channel: u64,
+    message: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        if let Err(status) = enter(context, &["messages:read"]) {
+            return status;
+        }
+        match crate::projection::attached(channel, message) {
+            Some(listed) => {
+                write_text(sink, &listed);
+                OK
+            }
+            None => NOT_FOUND,
         }
     })
 }
@@ -705,7 +722,7 @@ impl upload::Authenticated for Upload<'_> {
 
 impl upload::CredentialFree for Upload<'_> {
     fn put(&mut self, permit: upload::Put<'_>) -> Result<u16, upload::Error> {
-        crate::net::upload_put(permit.url(), permit.bytes())
+        crate::net::upload_put(permit.url(), permit.bytes(), &|| true)
             .map(|status| status.min(u32::from(u16::MAX)) as u16)
             .map_err(|_| upload::Error::Failed)
     }
@@ -949,47 +966,129 @@ pub(super) unsafe extern "C" fn set_file_sealer(
         };
         let seal: send::SealFiles = Box::new(move |account, channel, text, files| {
             let _guard = generation.try_enter()?;
-            let raw: Vec<PcFileV1> = files
-                .iter()
-                .map(|file| PcFileV1 {
-                    name: PcStr::from_borrowed(file.name),
-                    mime: PcStr::from_borrowed(file.mime),
-                    data: PcBytes::from_borrowed(file.data),
-                    spoiler: u8::from(file.spoiler),
-                })
-                .collect();
-            let (mut texts, mut blobs) = (Vec::<String>::new(), Vec::<Vec<u8>>::new());
-            let names = TextSinkV1 {
-                context: (&raw mut texts).cast(),
-                write: collect_text,
-            };
-            let bytes = BytesSinkV1 {
-                context: (&raw mut blobs).cast(),
-                write: collect_bytes,
-            };
-            // SAFETY: the plugin registered `function` with `user`; the text,
-            // files and sinks outlive the call.
-            let sealed = unsafe {
-                (sealer.function)(
-                    sealer.user as *mut c_void,
-                    account,
-                    channel,
-                    PcStr::from_borrowed(text),
-                    raw.as_ptr(),
-                    raw.len(),
-                    &names,
-                    &bytes,
-                )
-            };
-            let mut texts = texts.into_iter();
-            let envelope = texts.next()?;
-            let names: Vec<String> = texts.collect();
-            (sealed == 1 && names.len() == blobs.len() && names.len() == files.len()).then(|| send::Sealed {
-                envelope,
-                files: names.into_iter().zip(blobs).collect(),
-            })
+            let (envelope, files) = sealed_by(files, |raw, names, bytes| {
+                // SAFETY: the plugin registered `function` with `user`; the
+                // text, files and sinks outlive the call.
+                unsafe {
+                    (sealer.function)(
+                        sealer.user as *mut c_void,
+                        account,
+                        channel,
+                        PcStr::from_borrowed(text),
+                        raw.as_ptr(),
+                        raw.len(),
+                        names,
+                        bytes,
+                    )
+                }
+            })?;
+            Some(send::Sealed { envelope, files })
         });
         match send::set_sealer(context.generation.id(), seal) {
+            Ok(()) => OK,
+            Err(error) => {
+                context.logger.line("messaging", "ERROR", &error);
+                UNSUPPORTED
+            }
+        }
+    })
+}
+
+/// What a plugin's sealing call writes: a first text, then each encrypted
+/// file's name and bytes, if it sealed exactly `count` files. `call` is
+/// given the files as the plugin takes them, and both sinks.
+fn sealed_by(
+    files: &[send::File],
+    call: impl FnOnce(&[PcFileV1], &TextSinkV1, &BytesSinkV1) -> u8,
+) -> Option<(String, Vec<(String, Vec<u8>)>)> {
+    let raw: Vec<PcFileV1> = files
+        .iter()
+        .map(|file| PcFileV1 {
+            name: PcStr::from_borrowed(file.name),
+            mime: PcStr::from_borrowed(file.mime),
+            data: PcBytes::from_borrowed(file.data),
+            spoiler: u8::from(file.spoiler),
+        })
+        .collect();
+    let (mut texts, mut blobs) = (Vec::<String>::new(), Vec::<Vec<u8>>::new());
+    let names = TextSinkV1 {
+        context: (&raw mut texts).cast(),
+        write: collect_text,
+    };
+    let bytes = BytesSinkV1 {
+        context: (&raw mut blobs).cast(),
+        write: collect_bytes,
+    };
+    let sealed = call(&raw, &names, &bytes);
+    let mut texts = texts.into_iter();
+    let first = texts.next()?;
+    let names: Vec<String> = texts.collect();
+    (sealed == 1 && names.len() == blobs.len() && names.len() == files.len())
+        .then(|| (first, names.into_iter().zip(blobs).collect()))
+}
+
+pub(super) unsafe extern "C" fn set_file_preparer(
+    context: *mut c_void,
+    prepare: Option<SealFilesFn>,
+    finish: Option<EditFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let Ok((context, _guard)) = enter(context, &["messages:rewrite", "messages:files"]) else {
+            return DENIED;
+        };
+        let (prepare, finish) = match (prepare, finish) {
+            (Some(prepare), Some(finish)) => (prepare, finish),
+            (None, None) => {
+                send::clear_file_preparer(context.generation.id());
+                return OK;
+            }
+            _ => return INVALID_ARGUMENT,
+        };
+        let user = user as usize;
+        let (preparing, finishing) = (context.generation.clone(), context.generation.clone());
+        let preparer = send::FilePreparer {
+            prepare: Box::new(move |account, channel, files| {
+                let _guard = preparing.try_enter()?;
+                let (number, files) = sealed_by(files, |raw, names, bytes| {
+                    // SAFETY: the plugin registered `prepare` with `user`; the
+                    // files and sinks outlive the call.
+                    unsafe {
+                        prepare(
+                            user as *mut c_void,
+                            account,
+                            channel,
+                            PcStr::from_borrowed(""),
+                            raw.as_ptr(),
+                            raw.len(),
+                            names,
+                            bytes,
+                        )
+                    }
+                })?;
+                Some(send::Prepared { number: number.parse().ok()?, files })
+            }),
+            finish: Box::new(move |account, channel, number, text, sink| {
+                let Some(_guard) = finishing.try_enter() else {
+                    return false;
+                };
+                let mut output = String::new();
+                let host_sink = TextSinkV1 {
+                    context: (&raw mut output).cast(),
+                    write: write_sink,
+                };
+                // SAFETY: the plugin registered `finish` with `user`; the
+                // text and sink outlive the call.
+                let wrote = unsafe {
+                    finish(user as *mut c_void, account, channel, number, PcStr::from_borrowed(text), &host_sink)
+                };
+                if wrote == 1 {
+                    sink(&output);
+                }
+                wrote == 1
+            }),
+        };
+        match send::set_file_preparer(context.generation.id(), preparer) {
             Ok(()) => OK,
             Err(error) => {
                 context.logger.line("messaging", "ERROR", &error);

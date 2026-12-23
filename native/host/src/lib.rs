@@ -39,6 +39,7 @@ mod notifications;
 mod palette;
 mod plugins;
 mod policy;
+mod presealed;
 mod presence;
 mod probe;
 mod lists;
