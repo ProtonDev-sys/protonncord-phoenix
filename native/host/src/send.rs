@@ -2338,16 +2338,31 @@ fn keep_nonce(original: &str, answer: &str) -> Option<String> {
     (answer.len() <= MAX_SEND_BODY).then_some(answer)
 }
 
+/// The most spaces a new body is padded with. A long text in a file leaves
+/// a body of a few hundred bytes where megabytes were, and those would all
+/// be sent.
+const MOST_PADDING: usize = 4096;
+
 /// Puts `body` where Phoenix's serialized body is: the `Bytes` whose
-/// pointer and length are at `at`, with its data word after them. A body no
-/// longer than the old one is written over it, padded with spaces; a longer
-/// one goes in a new buffer from Phoenix's allocator.
+/// pointer and length are at `at`, with its data word after them. A body a
+/// little shorter than the old one is written over it, padded with spaces;
+/// any other goes in a new buffer.
 fn put_body(at: usize, pointer: usize, length: usize, body: &str) -> Result<(), String> {
-    if body.len() <= length {
-        let mut bytes = body.as_bytes().to_vec();
-        bytes.resize(length, b' ');
-        return crate::requests::write_heap(pointer, &bytes);
+    let spare = length.checked_sub(body.len());
+    if spare.is_none_or(|spare| spare > MOST_PADDING) {
+        let moved = move_body(at, pointer, length, body);
+        if moved.is_ok() || spare.is_none() {
+            return moved;
+        }
     }
+    let mut bytes = body.as_bytes().to_vec();
+    bytes.resize(length, b' ');
+    crate::requests::write_heap(pointer, &bytes)
+}
+
+/// Puts `body` in a new buffer from Phoenix's allocator, for `put_body`.
+/// Nothing is changed when it fails.
+fn move_body(at: usize, pointer: usize, length: usize, body: &str) -> Result<(), String> {
     let data = memory::read_usize(at + 16).ok_or("its body cannot be read")?;
     let buffer = settings::phoenix_alloc(body.len()).ok_or("Phoenix's allocator is not found")? as usize;
     // SAFETY: the new buffer holds `body.len()` bytes; the old one is

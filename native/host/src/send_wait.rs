@@ -21,10 +21,10 @@
 //! poll. The body gate notes the text of each message as it is made, and
 //! the conversation open then ([`typed`]); the request whose future holds
 //! that text is the message's. Its conversation is the one whose ID the
-//! future holds, of the open one and those that are protected: a message
-//! is sealed ahead for a protected conversation, and given to hooks ahead
-//! only for the open one, and only when the future names no protected
-//! one. Where any of this cannot be told nothing waits, and the gates do
+//! future holds, of the open one and those that are protected, or the open
+//! one if it holds several and that is protected: a message is sealed ahead
+//! for a protected conversation, and given to hooks ahead only for the open
+//! one, and only when the future names no protected one. Where any of this cannot be told nothing waits, and the gates do
 //! the work in the poll, as they always did.
 //!
 //! A message with encrypted files waits here too, for their upload: its
@@ -563,10 +563,15 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
             named.iter().filter(|channel| protected.contains(channel)).count()
         )
     });
-    // One conversation, and no doubt which: a request that names a
-    // protected one beside the open one is given to nobody ahead.
-    let [channel] = named[..] else {
-        note_once(&UNNAMED, "a message's conversation cannot be told before its request starts; its plugins work on Discord's thread");
+    let Some(channel) = conversation(&named, open, &protected) else {
+        note_once(
+            &UNNAMED,
+            &format!(
+                "a message's conversation cannot be told before its request starts (it names {} of {}); its plugins work on Discord's thread",
+                named.len(),
+                known.len()
+            ),
+        );
         return None;
     };
     let account = send::sender_in(future, channel)?;
@@ -593,6 +598,19 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
     });
     let longest = if held.len() > SHORT_TEXT { LONGEST_UPLOAD } else { LONGEST_SEALING };
     Some(Work { run, longest, text: Some(held) })
+}
+
+/// The conversation of a message whose request names `named`, of those it
+/// could be for. Beside its own a request can come upon another's ID, in
+/// what it points at: it is then the open one's if that is protected.
+/// Sealed for the wrong one it would go nowhere, as a send takes only what
+/// was made for its own conversation. But a request that names a protected
+/// one beside an open one that is not is given to no hook ahead.
+fn conversation(named: &[u64], open: u64, protected: &[u64]) -> Option<u64> {
+    match *named {
+        [channel] => Some(channel),
+        _ => Some(open).filter(|open| named.contains(open) && protected.contains(open)),
+    }
 }
 
 /// The work of a request that holds `text`, which was checked but is no new
@@ -854,6 +872,17 @@ mod tests {
         both.sort_unstable();
         assert_eq!(both, [protected, open]);
         assert!(ids_held(future.as_ptr() as usize, size, &[other]).is_empty());
+    }
+
+    #[test]
+    fn a_message_is_for_the_one_conversation_named_or_the_open_protected_one() {
+        let protected = [1, 2];
+        assert_eq!(conversation(&[], 1, &protected), None);
+        assert_eq!(conversation(&[2], 1, &protected), Some(2));
+        assert_eq!(conversation(&[3], 3, &protected), Some(3));
+        assert_eq!(conversation(&[2, 1], 1, &protected), Some(1));
+        assert_eq!(conversation(&[1, 2], 3, &protected), None);
+        assert_eq!(conversation(&[1, 3], 3, &protected), None, "a hook must not be given it");
     }
 
     #[test]
