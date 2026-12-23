@@ -27,12 +27,11 @@
     "title": "Questify",
     "description": "Completes the Quests you pick, one at a time.",
     "items": [
-      {"kind": "section", "title": "Options"},
       {"kind": "switch", "id": "hide-quest-bar", "title": "Hide the Quest Bar", "checked": false},
       {"kind": "switch", "id": "auto-complete", "title": "Complete automatically", "checked": false},
       {"kind": "switch", "id": "notify", "title": "Notifications", "checked": true},
       {"kind": "section", "title": "Quests"},
-      {"kind": "button", "id": "check", "title": "Check for quests", "label": "Check now", "subtitle": "Every 10 minutes"}
+      {"kind": "text", "title": "Your quests show here"}
     ]
   }
 }

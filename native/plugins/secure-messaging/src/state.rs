@@ -1,16 +1,19 @@
 //! Trust, conversation selection and replay records. The serialized fields
 //! shared with the old client keep the same names for read-only import.
 
-use protonncord_pcem::{self as pcem, Envelope, Identity, PublicIdentity};
+use crate::{
+    parsed::{Memo, Parsed},
+    replay::{self, Mark, Records, Replay},
+};
+use protonncord_pcem::{self as pcem, Identity, PublicIdentity};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use zeroize::Zeroizing;
 
 const MAX_HISTORY: usize = 4;
 const MAX_PEERS: usize = 2000;
 const MAX_CONVERSATIONS: usize = 2000;
-const MAX_REPLAY: usize = 4096;
 const MAX_PENDING: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,109 +171,46 @@ pub struct Candidate {
     seen_at: u64,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Replay {
-    channel_id: String,
-    content_digest: String,
-    counter: u64,
-    discord_message_id: String,
-    envelope_id: String,
-    edited_at: Option<u64>,
-    seen_at: u64,
-    sender_fingerprint: String,
-    sender_user_id: String,
-}
-
-/// The replay records. Nearly all of a `State` is these, and every change
-/// copies it twice, to save and to publish: the copies share the records
-/// until one of them adds to its own.
-#[derive(Clone, Default)]
-struct Records(Arc<VecDeque<Replay>>);
-
-impl std::ops::Deref for Records {
-    type Target = VecDeque<Replay>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Records {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl Serialize for Records {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Records {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        VecDeque::deserialize(deserializer).map(|records| Self(Arc::new(records)))
-    }
-}
-
-impl Replay {
-    fn matches(&self, input: &Incoming<'_>, envelope: &Envelope, digest: &str) -> bool {
-        self.channel_id == input.channel
-            && self.sender_user_id == input.author
-            && self.sender_fingerprint == envelope.fingerprint()
-            && self.counter == envelope.counter()
-            && self.envelope_id == envelope.id()
-            && self.content_digest == digest
-            && self.edited_at == input.edited
-    }
-}
-
 /// The projector runs concurrently and can see rows before a history page.
 /// Bind authenticated envelopes immediately, without writing on every draw.
 /// All published snapshots of one open vault share this bounded window.
 #[derive(Default)]
 struct LiveRows {
-    order: VecDeque<(String, u64, String, u64)>,
-    counters: HashMap<(String, u64), (u64, [u8; 32])>,
-    ids: HashSet<(String, String)>,
-    latest: HashMap<(String, u64), u64>,
+    order: VecDeque<(Mark, u64)>,
+    counters: HashMap<([u8; 32], u64), (u64, [u8; 32])>,
+    ids: HashSet<([u8; 32], replay::EnvelopeId)>,
+    latest: HashMap<([u8; 32], u64), u64>,
 }
 
 impl LiveRows {
     // Some(true) is a redraw, Some(false) is a conflicting record.
-    fn known(&self, message: u64, envelope: &Envelope, wire: &str) -> Option<bool> {
-        let sender = envelope.fingerprint().to_owned();
-        let counter = envelope.counter();
-        if self.latest.get(&(sender.clone(), message)).is_some_and(|seen| *seen > counter) {
+    fn known(&self, message: u64, envelope: &Parsed) -> Option<bool> {
+        let Mark { sender, counter, id } = envelope.mark;
+        if self.latest.get(&(sender, message)).is_some_and(|seen| *seen > counter) {
             return Some(false);
         }
-        if let Some((id, digest)) = self.counters.get(&(sender.clone(), counter)) {
-            return Some(*id == message && *digest == <[u8; 32]>::from(Sha256::digest(wire.as_bytes())));
+        if let Some((id, digest)) = self.counters.get(&(sender, counter)) {
+            return Some(*id == message && *digest == envelope.digest);
         }
-        self.ids.contains(&(sender, envelope.id().to_owned())).then_some(false)
+        self.ids.contains(&(sender, id)).then_some(false)
     }
 
-    fn claim(&mut self, message: u64, envelope: &Envelope, wire: &str) -> bool {
-        if let Some(allowed) = self.known(message, envelope, wire) {
+    fn claim(&mut self, message: u64, envelope: &Parsed) -> bool {
+        if let Some(allowed) = self.known(message, envelope) {
             return allowed;
         }
-        let sender = envelope.fingerprint().to_owned();
-        let counter = envelope.counter();
-        let id = envelope.id().to_owned();
-        let digest: [u8; 32] = Sha256::digest(wire.as_bytes()).into();
-        let row = (sender.clone(), message);
-        let key = (sender.clone(), counter);
-        self.counters.insert(key, (message, digest));
-        self.ids.insert((sender.clone(), id.clone()));
-        self.latest.insert(row, counter);
-        self.order.push_back((sender, counter, id, message));
-        if self.order.len() > MAX_REPLAY {
-            let (sender, counter, id, message) = self.order.pop_front().unwrap();
-            self.counters.remove(&(sender.clone(), counter));
-            self.ids.remove(&(sender.clone(), id));
-            let row = (sender, message);
-            if self.latest.get(&row) == Some(&counter) {
-                self.latest.remove(&row);
+        let Mark { sender, counter, id } = envelope.mark;
+        self.counters.insert((sender, counter), (message, envelope.digest));
+        self.ids.insert((sender, id));
+        self.latest.insert((sender, message), counter);
+        self.order.push_back((envelope.mark, message));
+        if self.order.len() > replay::MOST
+            && let Some((Mark { sender, counter, id }, message)) = self.order.pop_front()
+        {
+            self.counters.remove(&(sender, counter));
+            self.ids.remove(&(sender, id));
+            if self.latest.get(&(sender, message)) == Some(&counter) {
+                self.latest.remove(&(sender, message));
             }
         }
         true
@@ -291,6 +231,10 @@ pub struct State {
     replay_cache: Records,
     #[serde(skip)]
     live_rows: Arc<Mutex<LiveRows>>,
+    /// The envelopes read last. Every copy of the state shares it: it holds
+    /// nothing that what the account trusts could change.
+    #[serde(skip)]
+    memo: Arc<Memo>,
     #[serde(default)]
     candidates: BTreeMap<String, Candidate>,
     #[serde(default)]
@@ -318,9 +262,28 @@ impl Incoming<'_> {
         self.edited.unwrap_or(self.created)
     }
 
-    fn predates(&self, envelope: &Envelope, retirement: u64) -> bool {
+    fn predates(&self, envelope: &Parsed, retirement: u64) -> bool {
         self.published() < retirement && envelope.timestamp() < retirement
     }
+
+    /// The record of this message, once `envelope`, which it holds, was
+    /// read. None if Discord's IDs are no numbers.
+    fn record(&self, envelope: &Parsed) -> Option<Replay> {
+        Some(Replay {
+            channel: self.channel.parse().ok()?,
+            message: self.message.parse().ok()?,
+            author: self.author.parse().ok()?,
+            mark: envelope.mark,
+            digest: envelope.digest,
+            edited_at: self.edited,
+            seen_at: pcem::now(),
+        })
+    }
+}
+
+/// Whether two records are of the same message, unchanged.
+fn same_record(a: &Replay, b: &Replay) -> bool {
+    Replay { seen_at: 0, ..*a } == Replay { seen_at: 0, ..*b }
 }
 
 fn fingerprint(value: &str) -> bool {
@@ -342,6 +305,7 @@ impl State {
             peer_identity_history: BTreeMap::new(),
             replay_cache: Records::default(),
             live_rows: Default::default(),
+            memo: Default::default(),
             candidates: BTreeMap::new(),
             shared_identity: false,
             link_previews: false,
@@ -356,7 +320,7 @@ impl State {
             || self.conversations.len() > MAX_CONVERSATIONS
             || self.identity_history.len() > MAX_HISTORY
             || self.peer_identity_history.len() > MAX_PEERS
-            || self.replay_cache.len() > MAX_REPLAY
+            || self.replay_cache.len() > replay::MOST
             || self.candidates.len() > MAX_PENDING
         {
             return Err(pcem::Error::Format);
@@ -433,23 +397,8 @@ impl State {
                 return Err(pcem::Error::Format);
             }
         }
-        for replay in self.replay_cache.iter() {
-            if !pcem::snowflake(&replay.channel_id)
-                || !pcem::snowflake(&replay.discord_message_id)
-                || !pcem::snowflake(&replay.sender_user_id)
-                || !(1..=pcem::MAX_COUNTER).contains(&replay.counter)
-                || !pcem::timestamp(replay.seen_at)
-                || replay
-                    .edited_at
-                    .is_some_and(|edited| !pcem::timestamp(edited))
-                || !fingerprint(&replay.content_digest)
-                || !fingerprint(&replay.sender_fingerprint)
-                || !(pcem::decode_fixed::<16>(&replay.envelope_id).is_ok()
-                    || replay.envelope_id.len() == 36
-                        && uuid::Uuid::parse_str(&replay.envelope_id).is_ok())
-            {
-                return Err(pcem::Error::Format);
-            }
+        if !self.replay_cache.iter().all(Replay::valid) {
+            return Err(pcem::Error::Format);
         }
         Ok(())
     }
@@ -767,25 +716,12 @@ impl State {
             let Candidate { identity, announced_at, published_at, seen_at } = candidate.clone();
             imported.observe_announcement(identity, announced_at, published_at, seen_at);
         }
-        for replay in self.replay_cache.iter() {
-            if !imported.replay_cache.iter().any(|entry| {
-                entry.discord_message_id == replay.discord_message_id
-                    && entry.content_digest == replay.content_digest
-            }) {
-                imported.replay_cache.push_back(replay.clone());
-            }
-        }
-        imported
-            .replay_cache
-            .make_contiguous()
-            .sort_by_key(|entry| entry.seen_at);
-        while imported.replay_cache.len() > MAX_REPLAY {
-            imported.replay_cache.pop_front();
-        }
+        imported.replay_cache = imported.replay_cache.merged(&self.replay_cache);
         imported
             .validate(local)
             .map_err(|_| "The combined Secure Messaging state is invalid or exceeds its limits")?;
         imported.live_rows = self.live_rows.clone();
+        imported.memo = self.memo.clone();
         *self = imported;
         Ok(())
     }
@@ -925,19 +861,24 @@ impl State {
         senders
     }
 
+    /// `wire` as `author`'s message in `channel`, if it is an envelope.
+    pub fn parse(&self, wire: &str, channel: &str, author: &str) -> Result<Arc<Parsed>, pcem::Error> {
+        self.memo.parse(wire, channel, author)
+    }
+
     pub fn open_message(
         &self,
         local: &str,
         input: &Incoming<'_>,
-        envelope: &Envelope,
-    ) -> Result<String, pcem::Error> {
-        let own = self.identity.public(local)?;
+        envelope: &Parsed,
+    ) -> Result<Zeroizing<String>, pcem::Error> {
         let historical = self
             .identity_history
             .values()
             .filter(|entry| input.predates(envelope, entry.retired_at))
             .map(|entry| &entry.identity);
         if input.author == local {
+            let own = self.identity.public(local)?;
             if envelope.fingerprint() == own.fingerprint {
                 return envelope.decrypt(&self.identity, local, &own);
             }
@@ -971,17 +912,33 @@ impl State {
             .ok_or(pcem::Error::Authentication)
     }
 
+    /// The key `fingerprint` of `user`, this account or a trusted peer: the
+    /// one in use or an earlier one.
+    pub fn key_of(&self, local: &str, user: &str, fingerprint: &str) -> Option<PublicIdentity> {
+        if user == local {
+            let identity = match self.identity_history.get(fingerprint) {
+                Some(entry) => &entry.identity,
+                None => &self.identity,
+            };
+            return identity.public(local).ok().filter(|own| own.fingerprint == fingerprint);
+        }
+        let current = self.trusted_peers.get(user).map(|peer| &peer.identity);
+        current
+            .filter(|identity| identity.fingerprint == fingerprint)
+            .or_else(|| self.peer_identity_history.get(user)?.get(fingerprint).map(|entry| &entry.identity))
+            .cloned()
+    }
+
     /// Whether `author` sealed `wire` to the key this account uses now.
     pub fn sealed_to_current_key(&self, local: &str, channel: &str, author: &str, wire: &str) -> bool {
         let Some(peer) = self.trusted_peers.get(author) else { return false };
-        Envelope::parse(wire, channel, author).is_ok_and(|envelope| {
-            envelope.decrypt(&self.identity, local, &peer.identity).map(zeroize::Zeroizing::new).is_ok()
-        })
+        self.parse(wire, channel, author)
+            .is_ok_and(|envelope| envelope.decrypt(&self.identity, local, &peer.identity).is_ok())
     }
 
     /// Why `wire`, which `author` posted in `channel`, did not open.
     pub fn closed(&self, local: &str, channel: &str, author: &str, wire: &str) -> Closed {
-        let Ok(envelope) = Envelope::parse(wire, channel, author) else { return Closed::Damaged };
+        let Ok(envelope) = self.parse(wire, channel, author) else { return Closed::Damaged };
         let known = self.senders(local, envelope.fingerprint()).iter().any(|sender| sender == author);
         if author == local {
             return if known { Closed::Damaged } else { Closed::OwnOtherKey };
@@ -998,37 +955,37 @@ impl State {
 
     /// Editors consult the live window but cannot claim a new row until
     /// the projector or authenticated history actually observes it.
-    pub fn live_conflict(&self, message: u64, envelope: &Envelope, wire: &str) -> bool {
+    pub fn live_conflict(&self, message: u64, envelope: &Parsed) -> bool {
         self.live_rows.lock().unwrap_or_else(PoisonError::into_inner)
-            .known(message, envelope, wire) == Some(false)
+            .known(message, envelope) == Some(false)
     }
 
-    pub fn claim_row(&self, message: u64, envelope: &Envelope, wire: &str) -> bool {
-        self.live_rows.lock().unwrap_or_else(PoisonError::into_inner).claim(message, envelope, wire)
+    pub fn claim_row(&self, message: u64, envelope: &Parsed) -> bool {
+        self.live_rows.lock().unwrap_or_else(PoisonError::into_inner).claim(message, envelope)
     }
 
     /// A row has a message ID but no edit timestamp. Use the verified edit
     /// time when available and reject known copies, counter reuse and old
     /// versions. Unseen messages and newer edits still need authentication.
-    pub fn check_row(&self, input: &mut Incoming<'_>, envelope: &Envelope) -> bool {
+    pub fn check_row(&self, input: &mut Incoming<'_>, envelope: &Parsed) -> bool {
+        let Some(row) = input.record(envelope) else { return false };
         let mut latest = true;
-        for entry in self.replay_cache.iter().rev() {
-            let same_message = entry.discord_message_id == input.message;
-            let same_key = entry.sender_fingerprint == envelope.fingerprint();
+        for entry in self.replay_cache.related(row.message, &row.mark) {
+            let same_message = entry.message == row.message;
+            let same_key = entry.mark.sender == row.mark.sender;
             if same_message && latest {
-                if entry.channel_id != input.channel || entry.sender_user_id != input.author {
+                if entry.channel != row.channel || entry.author != row.author {
                     return false;
                 }
                 input.edited = input.edited.or(entry.edited_at);
-                if same_key && entry.envelope_id == envelope.id() {
-                    let digest = pcem::encode(Sha256::digest(input.content.as_bytes()));
-                    return entry.matches(input, envelope, &digest);
+                if same_key && entry.mark.id == row.mark.id {
+                    return same_record(entry, &Replay { edited_at: input.edited, ..row });
                 }
                 latest = false;
             }
-            if same_key && (entry.envelope_id == envelope.id()
-                || entry.counter == envelope.counter()
-                || (same_message && entry.counter > envelope.counter()))
+            if same_key && (entry.mark.id == row.mark.id
+                || entry.mark.counter == row.mark.counter
+                || (same_message && entry.mark.counter > row.mark.counter))
             {
                 return false;
             }
@@ -1039,18 +996,13 @@ impl State {
     /// Whether `envelope` is the current version of its Discord record in
     /// the replay cache.
     #[cfg(test)]
-    pub fn current_record(&self, input: &Incoming<'_>, envelope: &Envelope) -> bool {
+    pub fn current_record(&self, input: &Incoming<'_>, envelope: &Parsed) -> bool {
+        let row = input.record(envelope).unwrap();
         self.replay_cache
             .iter()
             .rev()
-            .find(|e| e.discord_message_id == input.message)
-            .is_some_and(|e| {
-                e.matches(
-                    input,
-                    envelope,
-                    &pcem::encode(Sha256::digest(input.content.as_bytes())),
-                )
-            })
+            .find(|entry| entry.message == row.message)
+            .is_some_and(|entry| same_record(entry, &row))
     }
 
     /// Call after authenticating and before revealing. Exact re-fetches of
@@ -1059,51 +1011,32 @@ impl State {
     pub fn record(
         &mut self,
         input: &Incoming<'_>,
-        envelope: &Envelope,
+        envelope: &Parsed,
     ) -> Result<bool, &'static str> {
-        let digest = pcem::encode(Sha256::digest(input.content.as_bytes()));
-        let same_id = self
-            .replay_cache
-            .iter()
-            .filter(|entry| entry.discord_message_id == input.message);
-        let current = same_id.clone().last();
-        if current.is_some_and(|entry| entry.matches(input, envelope, &digest)) {
-            return Ok(false);
+        const REJECTED: &str = "Secure Messaging replay or edit rollback rejected";
+        let row = input.record(envelope).ok_or("Invalid Discord message ID")?;
+        let (mut current, mut conflict) = (None, false);
+        for entry in self.replay_cache.related(row.message, &row.mark) {
+            let same_key = entry.mark.sender == row.mark.sender;
+            if entry.message == row.message {
+                if current.is_none() {
+                    current = Some(*entry);
+                    if same_record(entry, &row) {
+                        return Ok(false);
+                    }
+                    conflict |= entry.channel != row.channel
+                        || entry.author != row.author
+                        || row.edited_at.is_none()
+                        || entry.edited_at.zip(row.edited_at).is_some_and(|(before, after)| before >= after);
+                }
+                conflict |= same_key && entry.mark.counter >= row.mark.counter;
+            }
+            conflict |= same_key && (entry.mark.id == row.mark.id || entry.mark.counter == row.mark.counter);
         }
-        if self.replay_cache.iter().any(|entry| {
-            entry.sender_fingerprint == envelope.fingerprint()
-                && (entry.envelope_id == envelope.id() || entry.counter == envelope.counter())
-        }) || current.is_some_and(|entry| {
-            entry.channel_id != input.channel
-                || entry.sender_user_id != input.author
-                || input.edited.is_none()
-                || entry
-                    .edited_at
-                    .zip(input.edited)
-                    .is_some_and(|(before, after)| before >= after)
-        }) || same_id.into_iter().any(|entry| {
-            entry.sender_fingerprint == envelope.fingerprint()
-                && entry.counter >= envelope.counter()
-        }) {
-            return Err("Secure Messaging replay or edit rollback rejected");
+        if conflict || !self.claim_row(row.message, envelope) {
+            return Err(REJECTED);
         }
-        if !self.claim_row(input.message.parse().map_err(|_| "Invalid Discord message ID")?, envelope, input.content) {
-            return Err("Secure Messaging replay or edit rollback rejected");
-        }
-        self.replay_cache.push_back(Replay {
-            channel_id: input.channel.into(),
-            content_digest: digest,
-            counter: envelope.counter(),
-            discord_message_id: input.message.into(),
-            envelope_id: envelope.id().into(),
-            edited_at: input.edited,
-            seen_at: pcem::now(),
-            sender_fingerprint: envelope.fingerprint().into(),
-            sender_user_id: input.author.into(),
-        });
-        if self.replay_cache.len() > MAX_REPLAY {
-            self.replay_cache.pop_front();
-        }
+        self.replay_cache.push(row);
         Ok(true)
     }
 }
@@ -1278,6 +1211,121 @@ mod tests {
         waiting.validate(ALICE).unwrap();
     }
 
+    /// `State::check_row` as a look through every record, which it was.
+    fn check_every(state: &State, row: &Replay, edited: &mut Option<u64>) -> bool {
+        let mut latest = true;
+        for entry in state.replay_cache.iter().rev() {
+            let same_message = entry.message == row.message;
+            let same_key = entry.mark.sender == row.mark.sender;
+            if same_message && latest {
+                if entry.channel != row.channel || entry.author != row.author {
+                    return false;
+                }
+                *edited = edited.or(entry.edited_at);
+                if same_key && entry.mark.id == row.mark.id {
+                    return same_record(entry, &Replay { edited_at: *edited, ..*row });
+                }
+                latest = false;
+            }
+            if same_key
+                && (entry.mark.id == row.mark.id
+                    || entry.mark.counter == row.mark.counter
+                    || (same_message && entry.mark.counter > row.mark.counter))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `State::record` took the row, by a look through every record,
+    /// which it was: Ok(false) for one already there.
+    fn record_every(state: &State, row: &Replay) -> Result<bool, ()> {
+        let same_id = || state.replay_cache.iter().filter(|entry| entry.message == row.message);
+        let current = same_id().next_back();
+        if current.is_some_and(|entry| same_record(entry, row)) {
+            return Ok(false);
+        }
+        let reused = state.replay_cache.iter().any(|entry| {
+            entry.mark.sender == row.mark.sender && (entry.mark.id == row.mark.id || entry.mark.counter == row.mark.counter)
+        });
+        let not_after = current.is_some_and(|entry| {
+            entry.channel != row.channel
+                || entry.author != row.author
+                || row.edited_at.is_none()
+                || entry.edited_at.zip(row.edited_at).is_some_and(|(before, after)| before >= after)
+        });
+        let rolled_back =
+            same_id().any(|entry| entry.mark.sender == row.mark.sender && entry.mark.counter >= row.mark.counter);
+        if reused || not_after || rolled_back { Err(()) } else { Ok(true) }
+    }
+
+    #[test]
+    fn rows_are_judged_as_by_a_look_through_every_record() {
+        const CHANNELS: [&str; 2] = [CHANNEL, "1250000000000000009"];
+        let now = pcem::now();
+        let senders = [(ALICE, identity()), (BOB, identity())];
+        // Few envelopes, some under one counter, met by few messages, so
+        // that every rule is broken often and kept often.
+        let envelopes: Vec<_> = (0..60)
+            .map(|index| {
+                let (author, key) = &senders[index % 2];
+                let channel = CHANNELS[index / 2 % 2];
+                let counter = 1 + index as u64 / 3;
+                (channel, *author, pcem::encrypt(key, author, channel, &[], "hi", &[], now, counter).unwrap())
+            })
+            .collect();
+        let mut state = State::new(identity());
+        let mut seed = 7u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        };
+        let (mut taken, mut refused, mut known) = (0, 0, 0);
+        // The rows taken, which are met again as they were.
+        let mut read = Vec::new();
+        for round in 0..6000 {
+            if round % 100 == 0 {
+                state.replay_cache = Records::default();
+                state.live_rows = Default::default();
+                read.clear();
+            }
+            let (chosen, message, edited) = match next(4) {
+                0 if !read.is_empty() => read[next(read.len())],
+                _ => (next(envelopes.len()), next(12) as u64, (next(3) > 0).then(|| now + next(40) as u64)),
+            };
+            let (channel, author, wire) = &envelopes[chosen];
+            let place = (chosen, message, edited);
+            let message = (1_250_000_000_000_000_100 + message).to_string();
+            let mut input = Incoming { channel, author, message: &message, content: wire, created: now, edited };
+            let envelope = Parsed::parse(wire, channel, author).unwrap();
+            let row = input.record(&envelope).unwrap();
+            let mut expected_edit = edited;
+            let expected = check_every(&state, &row, &mut expected_edit);
+            assert_eq!(state.check_row(&mut input, &envelope), expected, "round {round}");
+            assert_eq!(input.edited, expected_edit, "round {round}");
+
+            let input = Incoming { edited, ..input };
+            let expected = record_every(&state, &row);
+            let claims = state.live_rows.lock().unwrap().known(row.message, &envelope) != Some(false);
+            let recorded = state.record(&input, &envelope);
+            match expected {
+                Ok(false) => assert_eq!(recorded, Ok(false), "round {round}"),
+                Ok(true) => assert_eq!(recorded.is_ok(), claims, "round {round}"),
+                Err(()) => assert!(recorded.is_err(), "round {round}"),
+            }
+            match recorded {
+                Ok(true) => {
+                    taken += 1;
+                    read.push(place);
+                }
+                Ok(false) => known += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(taken > 300 && refused > 1000 && known > 300, "{taken} taken, {refused} refused, {known} known");
+    }
+
     #[test]
     fn rejects_copies_reused_counters_and_edit_rollbacks() {
         let now = pcem::now();
@@ -1314,7 +1362,7 @@ mod tests {
             edited,
         };
         let mut accept = |input: Incoming<'_>| {
-            let parsed = Envelope::parse(input.content, input.channel, input.author).unwrap();
+            let parsed = Parsed::parse(input.content, input.channel, input.author).unwrap();
             state.open_message(ALICE, &input, &parsed).unwrap();
             state.record(&input, &parsed)
         };

@@ -47,6 +47,8 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::LONG_MESSAGES_TWEAK,
     &crate::client::EXPERIMENTS_TWEAK,
     &crate::client::EXPAND_ROLES_TWEAK,
+    &crate::message_limit::LIMIT,
+    &crate::message_limit::COUNT,
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
     &crate::reactions::TWEAK,
@@ -120,8 +122,6 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         b"history: opened for a jump",
         b"PresenceUpdatestatussinceactivitiesafk",
         b"op 3 presence update",
-        b"UserProfileuseruser_profilebadges",
-        b"useruser_profilebadges",
         b"profile.roles-toggle",
         &REACTION_KEY_TEMPLATE,
         b"\x1a/me/player/play?device_id=\xc0",
@@ -129,6 +129,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         crate::quests::TILE_ANCHOR,
     ];
     needles.extend(crate::events::event_needles());
+    needles.extend(crate::profiles::needles());
     needles
 }
 
@@ -137,6 +138,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
 pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
     let mut patterns = vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH, crate::members::VALUE_HASH];
     patterns.extend(crate::client::MULTI_VOICE_LOCKS);
+    patterns.extend(crate::message_limit::PATTERNS);
     patterns
 }
 

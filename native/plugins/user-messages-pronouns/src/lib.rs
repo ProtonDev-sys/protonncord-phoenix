@@ -6,7 +6,7 @@
 use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, TimerAction, export_plugin};
 use protonncord_plugin_kit::{
     authors::{Profiled, pronouns},
-    header::{Decoration, headed},
+    header::{Decoration, author_of},
 };
 use std::{
     collections::HashSet,
@@ -18,6 +18,8 @@ const NAME: &str = "UserMessagesPronouns";
 const DESCRIPTION: &str = "Shows people's pronouns on their messages once you have opened their profile.";
 /// How often authors without pronouns yet are asked about again.
 const RECHECK: Duration = Duration::from_secs(3);
+/// How many authors' pronouns are logged.
+const LOGGED: usize = 5;
 
 /// The tag for pronouns as the profile writes them.
 fn tag(pronouns: &str) -> Option<String> {
@@ -43,9 +45,10 @@ impl Plugin for UserMessagesPronouns {
         let logged = Mutex::new(HashSet::new());
         let decorating = Arc::clone(&seen);
         host.header()?.set(move |line| {
-            let line = headed(line.json)?;
-            let tag = tag(&decorating.get(profiles, line.message.author.id)??)?;
-            if logged.lock().unwrap_or_else(PoisonError::into_inner).insert(line.message.author.id) {
+            let author = author_of(line.json)?;
+            let tag = tag(&decorating.get(profiles, author)??)?;
+            let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+            if logged.len() < LOGGED && logged.insert(author) {
                 host.log(LogLevel::INFO, &format!("showed an author's pronouns \"{tag}\""));
             }
             Decoration::tag(tag).answer()

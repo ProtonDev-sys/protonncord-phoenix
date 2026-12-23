@@ -19,7 +19,8 @@
     "title": "InvisibleChat",
     "description": "Hides an encrypted message inside an ordinary-looking one.",
     "items": [
-      {"kind": "input", "id": "passwords", "title": "Passwords", "subtitle": "The first hides your messages", "value": "password, Password"}
+      {"kind": "input", "id": "password", "title": "Password", "value": "password"},
+      {"kind": "input", "id": "others", "title": "Also open with", "value": "", "shape": "table Password"}
     ]
   }
 }

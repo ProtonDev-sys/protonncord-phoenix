@@ -12,4 +12,4 @@ crate-type = ["cdylib"]
 protoncord-phoenix-api.workspace = true
 protonncord-plugin-kit.workspace = true
 regex.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Time"] }

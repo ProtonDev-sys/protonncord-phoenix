@@ -189,7 +189,7 @@ pub(super) fn main_colours() -> Option<(u32, u32, Option<u32>)> {
 }
 
 /// The font families Windows has, read again now and then.
-fn families() -> Arc<Vec<String>> {
+pub(super) fn families() -> Arc<Vec<String>> {
     static FAMILIES: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
     let mut known = FAMILIES.lock().unwrap_or_else(PoisonError::into_inner);
     match known.as_ref() {
@@ -202,6 +202,23 @@ fn families() -> Arc<Vec<String>> {
     }
 }
 
+/// What a dropdown of fonts offers: the names, empty for `none`, what each
+/// is shown as, and which one `current` is. One that is chosen and that
+/// Windows does not have is among them.
+pub(super) fn fonts_from(families: &[String], current: &str, none: &str) -> (Vec<String>, Vec<String>, usize) {
+    let current = current.trim();
+    let mut names = vec![String::new()];
+    let mut shown = vec![none.to_owned()];
+    if !current.is_empty() && !families.iter().any(|family| family.eq_ignore_ascii_case(current)) {
+        names.push(current.to_owned());
+        shown.push(format!("{current} (not installed)"));
+    }
+    names.extend(families.iter().cloned());
+    shown.extend(families.iter().cloned());
+    let chosen = names.iter().position(|name| name.eq_ignore_ascii_case(current)).unwrap_or(0);
+    (names, shown, chosen)
+}
+
 /// The dropdown that says which colours are listed chose `group`.
 pub(super) fn set_group(group: usize) {
     GROUP.store(group.min(GROUPS.len() - 1), AtomicOrdering::Release);
@@ -209,7 +226,7 @@ pub(super) fn set_group(group: usize) {
 }
 
 /// What a slider's track shows.
-enum Track {
+pub(super) enum Track {
     /// How far along it is, filled.
     Level,
     /// The colours along it, each running into the next.
@@ -326,11 +343,11 @@ impl Builders {
     /// A slider for `key` at `value` between the ends of `range`, which
     /// ends with its step: Discord's own, or where that was not found the
     /// one drawn here.
-    fn scale(&self, key: &'static str, value: f32, range: (f32, f32, f32), width: f32, track: &Track) -> Div {
+    pub(super) fn scale(&self, key: &'static str, value: f32, range: (f32, f32, f32), width: f32, track: &Track, told: fn(&'static str, f32, bool)) -> Div {
         let native = || {
             let controls = crate::settings::native::controls()?;
             let child_any = controls.child_any()?;
-            let mut slider = controls.slider(key, value, range, theme_editor::slid_to)?;
+            let mut slider = controls.slider(key, value, range, told)?;
             let holder = self.column(0.0);
             self.fixed(&holder, width);
             Some(self.child_any(child_any, holder, &mut slider))
@@ -339,30 +356,30 @@ impl Builders {
         native().unwrap_or_else(|| self.slider(key, (value - low) / (high - low), width, track))
     }
 
-    /// Discord's own colour picker for the colour at `path`, which is
-    /// `colour` now. `None` where it was not found in this Phoenix.
-    fn colour_picker(&self, path: &'static str, colour: u32) -> Option<Div> {
+    /// Discord's own colour picker, `key`, for a colour which is `colour`
+    /// now: `told` hears of what is picked. `None` where it was not found
+    /// in this Phoenix.
+    pub(super) fn colour_picker(&self, key: &str, colour: u32, told: fn(&'static str, u32, bool)) -> Option<Div> {
         let controls = crate::settings::native::controls()?;
         let child_any = controls.child_any()?;
-        let key = intern(&format!("{}{path}", theme_editor::PICKED));
-        let mut picker = controls.picker(key, colour >> 8, theme_editor::picked)?;
+        let mut picker = controls.picker(intern(key), colour >> 8, told)?;
         Some(self.child_any(child_any, self.column(0.0), &mut picker))
     }
 
     /// A few words `width` wide: what a slider is at, beside it.
-    fn value(&self, text: &str, width: f32) -> Div {
+    pub(super) fn value(&self, text: &str, width: f32) -> Div {
         let holder = self.map(self.flex, self.div());
         self.fixed(&holder, width);
         self.child(holder, self.small(text))
     }
 
-    /// The colour at `path` as a block that opens its sliders: one of
-    /// Phoenix's buttons under the colour itself.
-    fn swatch(&self, path: &'static str, colour: Option<u32>, open: bool) -> Div {
+    /// A colour, called `path`, as a block that opens its picker with
+    /// `press`: one of Phoenix's buttons under the colour itself.
+    pub(super) fn swatch(&self, path: &'static str, colour: Option<u32>, open: bool, press: Action) -> Div {
         let holder = self.column(0.0);
         self.fixed(&holder, SWATCH);
         self.set_edges(&holder, self.found.corner_radii, 8.0);
-        let holder = self.child_button(holder, self.under(&format!("protonncord-swatch-{path}"), Action::PickColour { path }));
+        let holder = self.child_button(holder, self.under(&format!("protonncord-swatch-{path}"), press));
         let cover = |colour: [u32; 4]| {
             let cover = self.div();
             self.over(&cover);
@@ -430,10 +447,10 @@ fn picker(ui: &Builders, picker: &Picker, shown: Option<u32>) -> Div {
     let percent = |value: f32| format!("{:.0}%", value * 100.0);
     let seen = Track::Stops(vec![hsla(hue, saturation, lightness, 0.0), hsla(hue, saturation, lightness, 1.0)]);
     let opacity = || {
-        let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_SLIDER, &seen);
+        let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_SLIDER, &seen, theme_editor::slid_to);
         picker_row(ui, "Opacity", &percent(picker.alpha), slider)
     };
-    if let Some(own) = ui.colour_picker(picker.path, shown.unwrap_or_else(|| picker.colour())) {
+    if let Some(own) = ui.colour_picker(&format!("{}{}", theme_editor::PICKED, picker.path), shown.unwrap_or_else(|| picker.colour()), theme_editor::picked) {
         // Taffy's JustifyContent::FlexEnd.
         const END: u8 = 3;
         let block = ui.child(block, own);
@@ -443,7 +460,7 @@ fn picker(ui: &Builders, picker: &Picker, shown: Option<u32>) -> Div {
             // Its name and what it is at, over a slider as wide as the
             // picker.
             let head = ui.child(ui.child(ui.row(8.0), ui.small("Opacity")), ui.small(&percent(picker.alpha)));
-            let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_WIDTH, &seen);
+            let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_WIDTH, &seen, theme_editor::slid_to);
             ui.child(ui.child(block, head), slider)
         };
         // The card is as wide as the picker, under the swatch that opened
@@ -486,7 +503,7 @@ fn colour_row(ui: &Builders, view: &View, theme: &ThemeEntry, title: &str, detai
     let row = ui.child(ui.row(10.0), words);
     let row = ui.child(row, ui.reset(path, own.is_some() && theme_editor::optional(path)));
     let picked = view.picker.filter(|picker| picker.path == path);
-    let row = ui.child(row, ui.swatch(path, shown, picked.is_some()));
+    let row = ui.child(row, ui.swatch(path, shown, picked.is_some(), Action::PickColour { path }));
     let row = ui.child(row, ui.theme_field(key, "#rrggbb", HEX_FIELD));
     match picked {
         Some(picked) => ui.child(ui.child(ui.column(12.0), row), picker(ui, &picked, shown)),
@@ -502,7 +519,7 @@ fn number_row(ui: &Builders, view: &View, number: &Number, title: &str, detail: 
     let set = crate::theme_edit::value(&view.manifest, number.path).is_some();
     let row = ui.child(row, ui.reset(number.path, set));
     let range = (number.low, number.high, number.step);
-    let row = ui.child(row, ui.scale(number.key, number.value(&view.manifest), range, SLIDER, &Track::Level));
+    let row = ui.child(row, ui.scale(number.key, number.value(&view.manifest), range, SLIDER, &Track::Level, theme_editor::slid_to));
     ui.child(row, ui.value(at, VALUE))
 }
 
@@ -697,22 +714,9 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
 
     let families = families();
     let font = |title: &str, detail: &str, path: &'static str| {
-        let current = crate::theme_edit::value(manifest, path).and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
-        let mut options = vec!["Default".to_owned()];
-        let mut values = vec![None];
-        // One the theme names that Windows does not have is still listed.
-        if let Some(current) = current.filter(|current| !families.iter().any(|family| family.eq_ignore_ascii_case(current))) {
-            options.push(format!("{current} (not installed)"));
-            values.push(Some(Value::from(current).to_string()));
-        }
-        for family in families.iter() {
-            options.push(family.clone());
-            values.push(Some(Value::from(family.as_str()).to_string()));
-        }
-        let chosen = match current {
-            None => 0,
-            Some(current) => options.iter().skip(1).position(|option| option.eq_ignore_ascii_case(current)).map_or(1, |at| at + 1),
-        };
+        let current = crate::theme_edit::value(manifest, path).and_then(Value::as_str).unwrap_or_default();
+        let (names, options, chosen) = fonts_from(&families, current, "Default");
+        let values: Vec<Option<String>> = names.iter().map(|name| (!name.is_empty()).then(|| Value::from(name.as_str()).to_string())).collect();
         choice_row(ui, title, detail, path, &options, chosen, &values)
     };
     let fonts = vec![
@@ -850,7 +854,18 @@ fn whole(ui: &Builders, id: &'static str, readable: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH, TokenBrowse};
+    use super::{BATCH, TokenBrowse, fonts_from};
+
+    #[test]
+    fn a_font_that_is_gone_is_still_the_one_chosen() {
+        let families = ["Arial", "Consolas"].map(str::to_owned);
+        let (names, shown, chosen) = fonts_from(&families, "", "Default");
+        assert_eq!((names[0].as_str(), shown[0].as_str(), names.len(), chosen), ("", "Default", 3, 0));
+        let (names, _, chosen) = fonts_from(&families, " consolas ", "Default");
+        assert_eq!(names[chosen], "Consolas");
+        let (names, shown, chosen) = fonts_from(&families, "Old Font", "Default");
+        assert_eq!((names[chosen].as_str(), shown[chosen].as_str()), ("Old Font", "Old Font (not installed)"));
+    }
 
     #[test]
     fn browsing_expands_until_all_matches_fit_and_new_filters_start_over() {

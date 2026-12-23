@@ -42,6 +42,9 @@ pub(crate) type Decorator = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + 
 
 struct Registered {
     owner: u64,
+    /// The plugin's ID. Plugins are asked in its order, so what two of them
+    /// make of the same line does not depend on which started first.
+    plugin: String,
     decorate: Arc<Decorator>,
 }
 
@@ -64,13 +67,14 @@ const MAX_TAGS: usize = 4;
 const MAX_ENTRIES: usize = 1024;
 const WORKERS: usize = 2;
 
-pub(crate) fn set_decorator(owner: u64, decorate: Option<Decorator>) {
+pub(crate) fn set_decorator(owner: u64, plugin: &str, decorate: Option<Decorator>) {
     let mut decorators = DECORATORS.write().unwrap_or_else(PoisonError::into_inner);
     let had = decorators.iter().any(|entry| entry.owner == owner);
     decorators.retain(|entry| entry.owner != owner);
     let set = decorate.is_some();
     if let Some(decorate) = decorate {
-        decorators.push(Registered { owner, decorate: Arc::new(decorate) });
+        decorators.push(Registered { owner, plugin: plugin.to_owned(), decorate: Arc::new(decorate) });
+        decorators.sort_by(|a, b| a.plugin.cmp(&b.plugin));
     }
     ACTIVE.store(!decorators.is_empty(), Ordering::Release);
     drop(decorators);
@@ -92,7 +96,7 @@ pub(crate) fn revoke(owner: u64) {
         .iter()
         .any(|entry| entry.owner == owner);
     if had {
-        set_decorator(owner, None);
+        set_decorator(owner, "", None);
     }
 }
 
@@ -561,8 +565,24 @@ struct Decoration {
     time: Option<String>,
 }
 
+/// The tags of every plugin that answered, no word twice and at most `most`:
+/// each plugin's first before any plugin's second, so one with many does not
+/// push the others' out.
+pub(crate) fn share_tags(answers: &[Vec<String>], most: usize) -> Vec<String> {
+    let mut shared: Vec<String> = Vec::new();
+    let longest = answers.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..longest {
+        for tag in answers.iter().filter_map(|tags| tags.get(turn)) {
+            if shared.len() < most && !shared.iter().any(|known| known.to_lowercase() == tag.to_lowercase()) {
+                shared.push(tag.clone());
+            }
+        }
+    }
+    shared
+}
+
 /// Asks each decorator in turn, each told the name and time the one
-/// before it left.
+/// before it left. The first colour given stays.
 fn combine(question: &Question, decorators: &[Arc<Decorator>], utc_offset: i32) -> Decoration {
     let mut name = question.name.clone();
     let mut time = question.time.clone();
@@ -585,17 +605,10 @@ fn combine(question: &Question, decorators: &[Arc<Decorator>], utc_offset: i32) 
             time = text;
             time_changed = true;
         }
-        if let Some(rgb) = output.color.as_deref().and_then(parse_color) {
-            color = Some(rgb);
-        }
-        for tag in output.tags {
-            if tags.len() < MAX_TAGS
-                && let Some(tag) = line(&tag, MAX_TAG)
-            {
-                tags.push(tag);
-            }
-        }
+        color = color.or_else(|| output.color.as_deref().and_then(parse_color));
+        tags.push(output.tags.iter().filter_map(|tag| line(tag, MAX_TAG)).collect());
     }
+    let tags = share_tags(&tags, MAX_TAGS);
     let time = (time_changed || !tags.is_empty()).then(|| {
         let mut shown = String::new();
         for tag in &tags {
@@ -1273,6 +1286,16 @@ mod tests {
         assert_eq!(decoration.name.as_deref(), Some("Nick"));
         assert_eq!(decoration.color, Some(0xff0000));
         assert_eq!(decoration.time.as_deref(), Some("BOT · OWNER · 12:00:01"));
+    }
+
+    #[test]
+    fn the_first_colour_stays_and_every_plugin_gets_a_tag() {
+        let many = decorator(|_| Some(r##"{"color":"#ff0000","tags":["Owner","Admin","Mod","Staff","Bot"]}"##.into()));
+        let one = decorator(|_| Some(r##"{"color":"#00ff00","tags":["he/him"]}"##.into()));
+        let again = decorator(|_| Some(r#"{"tags":["OWNER"]}"#.into()));
+        let decoration = combine(&question(), &[many, one, again], 0);
+        assert_eq!(decoration.color, Some(0xff0000));
+        assert!(decoration.time.unwrap().starts_with("Owner · he/him · Admin · Mod · "));
     }
 
     #[test]

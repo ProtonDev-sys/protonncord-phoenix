@@ -99,8 +99,13 @@ enum {
     /* A line of text the user types, label holding it; checked marks a
        secret, whose text is never shown. A second line of label is what
        an empty one says is typed in it; one without a title and subtitle is
-       as wide as the page. Leaving it changed sends its id with value 0;
-       input_text reads the text. Since 1.9. */
+       as wide as the page. A third line is how it is set by hand, not
+       typed: "slider <low> <high> <step> [unit]", "colour",
+       "colour optional", "font", "table <column>|<column>" for rows
+       parted by U+001E with cells parted by U+001F, or any of "people
+       blocked chats channels servers" for IDs picked by name, with a
+       fourth line for the item their menus have. Leaving it changed sends its id with value 0; input_text
+       reads the text. Since 1.9. */
     PC_SETTINGS_ITEM_INPUT = 4,
     /* 2 to 16 options, the lines of label, with the one numbered checked
        chosen. Choosing one sends its id with the option's number. Since 1.9. */
@@ -426,7 +431,9 @@ typedef struct pc_messaging_api_v1 {
      * most 256 KiB. Use row_only for private text and captions. With
      * link_previews true the host sends the links in text to Discord's link
      * preview service and shows the embeds it makes. Legacy embed_urls are
-     * ignored. */
+     * ignored. A row another account signed in here would see otherwise names
+     * the account it is for in account (its ID, a string): it is projected
+     * again when Phoenix shows another. */
     pc_status (PC_CALL *set_projector)(void *context, void *project, void *user);
     pc_status (PC_CALL *serve_media)(void *context, uint64_t channel, uint64_t message, size_t index, pc_str name, pc_str mime, pc_bytes data, const pc_text_sink_v1 *sink);
     /* Registers the sealer for messages sent with attachments in a
@@ -468,6 +475,40 @@ typedef struct pc_messaging_api_v1 {
     /* Appended after reproject. Check struct_size first. Pass NULL to clear. */
     pc_status (PC_CALL *set_notification_preview)(
         void *context, pc_notification_preview_fn preview, void *user);
+    /* recipients, channel_info and post as `account`, which must be signed
+     * in. Several accounts signed in to one Discord may be in the same
+     * conversation: the calls above ask as the one its window shows. Appended
+     * after set_notification_preview. Check struct_size first. */
+    pc_status (PC_CALL *recipients_as)(
+        void *context, uint64_t account, uint64_t channel, uint8_t *group, uint64_t *ids, size_t capacity, size_t *required);
+    pc_status (PC_CALL *channel_info_as)(
+        void *context, uint64_t account, uint64_t channel, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *post_as)(void *context, uint64_t account, uint64_t channel, pc_str text);
+    /* Appended after post_as: check struct_size first. The attachments of a
+     * message whose row the projector was asked for, as Phoenix holds them:
+     * a JSON array of {"id", "filename", "size", "url"}. Nothing is asked of
+     * Discord. PC_NOT_FOUND for a message whose row was not drawn, or long
+     * ago. */
+    pc_status (PC_CALL *attachments)(void *context, uint64_t channel, uint64_t message, const pc_text_sink_v1 *sink);
+    /* Registers what seals a message's files as soon as the user has added
+     * them (see MessagingSetFilePreparerFn in the Rust SDK), so that they
+     * are uploaded by the time it is sent. `prepare` is a SealFilesFn given
+     * an empty text, and writes a number of its own for the sealed files, in
+     * decimal and not 0, where a file sealer writes the envelope. `finish`
+     * is an EditFn given that number in the message's place and the text of
+     * the message, and writes its envelope. A message whose files are not
+     * the ones prepared, or that `finish` returns 0 for, goes to the file
+     * sealer whole. Only the plugin that holds the file sealer may. Pass
+     * NULL for both to clear. */
+    pc_status (PC_CALL *set_file_preparer)(void *context, void *prepare, void *finish, void *user);
+    /* Registers what seals an edit that changes the files of its message
+     * (SealEditFn in the Rust SDK): asked for an edit that the editor's
+     * sealing hook returned 0 for. It is given the account, channel, message
+     * and new text and answers as a file sealer does, and the message then
+     * has exactly those files, or none. A text too long for an envelope can
+     * so become a file, and one that fits again none. Only the plugin that
+     * holds the editor may. Pass NULL to clear. */
+    pc_status (PC_CALL *set_edit_sealer)(void *context, void *seal, void *user);
 } pc_messaging_api_v1;
 
 #define PC_MAX_OPENED_PREFIX (1u << 20)
@@ -1757,7 +1798,10 @@ static_assert(offsetof(pc_messaging_api_v1, set_editor) == 144, "unexpected mess
 static_assert(offsetof(pc_messaging_api_v1, set_forwarder) == 152, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, open_sealed) == 160, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 200, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
+static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
+static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
@@ -1822,7 +1866,10 @@ _Static_assert(sizeof(pc_storage_api_v1) == 72, "unexpected pc_storage_api_v1 la
 _Static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout");
 _Static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
 _Static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
-_Static_assert(sizeof(pc_messaging_api_v1) == 200, "unexpected pc_messaging_api_v1 layout");
+_Static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
+_Static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
+_Static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+_Static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 _Static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 _Static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 _Static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

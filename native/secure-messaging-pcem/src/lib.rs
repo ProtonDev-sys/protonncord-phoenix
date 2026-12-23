@@ -206,6 +206,11 @@ impl Identity {
     pub fn public(&self, user: &str) -> Result<PublicIdentity> {
         PublicIdentity::new(user, &self.signing_public_key, &self.hpke_public_key)
     }
+
+    /// The public key messages to this identity are sealed to.
+    pub fn encryption_key(&self) -> &str {
+        &self.hpke_public_key
+    }
 }
 
 impl PublicIdentity {
@@ -519,6 +524,19 @@ impl Envelope {
         self.body.m.as_deref().unwrap_or_default()
     }
 
+    /// Whether `sender` signed this envelope as `author`'s message in
+    /// `channel`. A signature covers both, so an envelope is signed for one
+    /// author in one conversation at most, whichever it was found under. The
+    /// oldest format names its own on the wire: `parse` compares them.
+    pub fn signed_in(&self, channel: &str, author: &str, sender: &PublicIdentity) -> bool {
+        let f = &self.body.fields;
+        sender.user_id == author
+            && self.fingerprint() == sender.fingerprint
+            && (f.v != 1 || (f.c == channel && f.s == author))
+            && sender.validate().is_ok()
+            && verify(&self.z, &sender.signing_public_key, self.body.signed_for(channel, author).as_bytes()).is_ok()
+    }
+
     fn valid_fields(&self) -> bool {
         let f = &self.body.fields;
         let id_valid = match f.v {
@@ -659,13 +677,18 @@ impl UnsignedEnvelope {
     }
 
     fn signed(&self) -> String {
+        self.signed_for(&self.fields.c, &self.fields.s)
+    }
+
+    /// What is signed for `author`'s message in `channel`.
+    fn signed_for(&self, channel: &str, author: &str) -> String {
         let f = &self.fields;
         match &self.m {
             Some(mentions) => json(&(
                 MESSAGE,
                 &f.i,
-                &f.c,
-                &f.s,
+                channel,
+                author,
                 f.d,
                 f.q,
                 &f.k,
@@ -677,8 +700,8 @@ impl UnsignedEnvelope {
             None if f.v == 2 => json(&(
                 PREVIOUS,
                 &f.i,
-                &f.c,
-                &f.s,
+                channel,
+                author,
                 f.d,
                 f.q,
                 &f.k,

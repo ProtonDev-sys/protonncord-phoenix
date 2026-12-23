@@ -50,6 +50,38 @@ pub(crate) fn type_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path:
     Ui { window, captures: captures.to_path_buf(), phoenix }.type_beside(row, text, name)
 }
 
+/// What the page that is open reads, looked at closely as well.
+pub(crate) fn read_page(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, name: &str) -> Result<Vec<Line>> {
+    let ui = Ui { window, captures: captures.to_path_buf(), phoenix };
+    let (capture, mut lines) = ui.read(name)?;
+    lines.extend(ui.read_closely(&capture)?);
+    Ok(lines)
+}
+
+/// Types `text` in the field that shows `field`, in place of what it holds.
+pub(crate) fn type_in(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, field: &Line, text: &str) {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.type_parts(field, &[text]);
+}
+
+/// On the plugin page that is open, types `text` in the last cell of a
+/// table that is empty and says `hint`, and leaves it with Enter.
+pub(crate) fn type_in_cell(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, hint: &str, text: &str, name: &str) -> Result {
+    let ui = Ui { window, captures: captures.to_path_buf(), phoenix };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (capture, mut lines) = ui.read(name)?;
+        lines.extend(ui.read_closely(&capture)?);
+        if let Some(cell) = lines.iter().filter(|line| loose(&line.text).starts_with(&loose(hint))).max_by_key(|line| line.y) {
+            ui.type_parts(cell, &[text]);
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(ui.failure(&format!("no empty cell says {hint}"), name, &lines));
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+}
+
 /// As [`type_in_row`], stopping between the `parts` for longer than a field
 /// waits before it tells its plugin what is typed.
 pub(crate) fn type_slowly_in_row(
@@ -874,6 +906,24 @@ impl Ui<'_> {
         Ok(())
     }
 
+    /// The middle of the gear on the tile of the plugin titled `title`, two
+    /// to a row, if it has one.
+    fn gear_on(&self, name: &str, title: &str) -> Result<Option<(i32, i32)>> {
+        /// From where a tile's name starts to the middle of its gear, and
+        /// half of the gear.
+        const GEAR: i32 = 243;
+        const HALF: i32 = 9;
+        let found = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
+        let capture = screen::capture(self.window)?;
+        let (x, y) = (found.x + GEAR, found.center().1);
+        let ground = capture.pixel(x - 2 * HALF, y);
+        let inked = (x - HALF..x + HALF)
+            .flat_map(|x| (y - HALF..y + HALF).map(move |y| (x, y)))
+            .filter(|&(x, y)| capture.pixel(x, y).iter().zip(ground).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 60)
+            .count();
+        Ok((inked > 30).then_some((x, y)))
+    }
+
     /// The middle of an icon at the end of the row that has the page's title
     /// `title`: the last one for 0, the one before it for 1.
     fn icon_at_end(&self, title: &str, from_end: i32, name: &str) -> Result<(i32, i32)> {
@@ -1369,7 +1419,7 @@ fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
 
 /// Whether a line is one the Plugins page alone has: its search with nothing
 /// in it, or the category beside it.
-fn plugins_page(text: &str) -> bool {
+pub(crate) fn plugins_page(text: &str) -> bool {
     shows(text, "Search plugins") || loose(text).starts_with(&loose("All categories")) || text == "None installed"
 }
 
@@ -1457,13 +1507,11 @@ pub fn shots() -> Result {
         }
     };
     let lines = grid("plugins-grid", false)?;
-    let mut buttons: Vec<i32> = lines.iter().filter(|line| loose(&line.text) == "settings").map(|line| line.y).collect();
-    buttons.sort_unstable();
-    buttons.dedup_by(|a, b| (*a - *b).abs() < 12);
-    if buttons.len() != 1 {
-        return Err(ui.failure(&format!("{} plugins have a Settings button, where one is on", buttons.len()), "plugins-grid", &lines));
+    let gears = |title: &str| ui.gear_on("plugins-grid", title).map(|gear| gear.is_some());
+    if !gears("Translate")? || gears("Agents")? || gears("AlwaysTrust")? {
+        return Err(ui.failure("a gear is not on the one plugin that is on, alone", "plugins-grid", &lines));
     }
-    println!("The plugins that are on come first, and only they have a Settings button.");
+    println!("The plugins that are on come first, and only they have a gear.");
     let (x, y) = ui.icon_at_end("Plugins", 1, "plugins-layout")?;
     screen::hover(ui.window, x, y);
     thread::sleep(Duration::from_millis(1500));
@@ -1634,8 +1682,10 @@ pub fn shots() -> Result {
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     ui.open("Plugins")?;
-    // Its button and the rest of its tile lead to the same page.
-    ui.press("Settings", "plugins")?;
+    // Its gear and the rest of its tile lead to the same page.
+    ui.wait_for(plugins_page, "the Plugins page", "plugins")?;
+    let (x, y) = ui.gear_on("plugins", "Translate")?.ok_or("no gear on Translate's tile")?;
+    screen::click(ui.window, x, y);
     ui.wait_for(|text| text == "Permissions", "Translate's page", "translate-settings")?;
     screen::mouse_history(ui.window, false);
     ui.wait_for(plugins_page, "mouse Back to Plugins", "plugins-mouse-back")?;

@@ -36,7 +36,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | Plugin | What it does | Status |
 |---|---|---|
 | TextReplace | Find/replace and regex rules | done |
-| SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone, and a composer button puts the time now in the message box | done |
+| SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone, and a composer button puts any time you type there | done |
 | SilentTyping | Toggle functionality of your own typing indicator globally | done |
 | SilentMessageToggle | A composer button that sends without notifying anyone | done |
 | NoReplyMention | Replies do not ping by default | done |
@@ -124,8 +124,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | FindReply | Jump to the first reply to a message from its menu | done |
 | RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
-| HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
-| HideMessages | Hide Message on a message's menu takes it out of chat until Phoenix restarts, or for good. Hiding DMs from the list is not done yet | done |
+| HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds, and brings them back. Upstream HideMedia | done |
+| HideMessages | Hide Message on a message's menu takes it out of chat until its settings page shows it again. Hiding DMs from the list is not done yet | done |
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
 | UnsuppressEmbeds | Allows you to unsuppress embeds in messages | done |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
@@ -135,10 +135,10 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
 | TabComplete | Tab, Shift+Tab and Enter indent code blocks in the message box as an editor does, and a list completes code from built-in lists or a language server (luau-lsp, clangd, rust-analyzer, pyright, TypeScript) installed from its settings. ProtonnCord's own | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
-| CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
-| ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
+| CopyFileContents | Copy File Contents on a message's menu copies what its text files say, up to 1 MB. Upstream puts a button on the file | done |
+| ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archives and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers can colour a link's text and background but not add a card or other element |
-| UrlHighlighter | URL patterns to highlight using glob patterns | done |
+| UrlHighlighter | Links matching your patterns get a background colour | done |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
 | PinIcon | Puts a pin on the author line of pinned messages | done |
@@ -147,7 +147,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
 | ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | done: the hover bar shows the buttons it shows with Shift; Delete still asks first, as without Shift |
 | QuickMention | Adds a quick mention button to the message actions bar | planned: the hover bar draws only its own button kinds (0 to 7, see phoenix-internals.md), each with Phoenix's icon, label and action; a plugin's button needs an element the host builds, which nothing does yet |
-| JumpTo | Jump to the start or the end of a conversation from its menu | done |
+| JumpTo | Jump to the start or the end of a conversation from a message's menu | done |
 | LastActive | Jump to someone's newest message in a conversation | done |
 | AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned: needs Phoenix's jump to new messages found |
 | NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned: a check needs a message from a blocked user, and tests may not block anyone |
@@ -162,12 +162,12 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | BlockKeywords | Hides messages holding words or patterns you block | done |
 | MessageBurst | Merge quick follow-up messages into the one before | planned: plugins can edit the last message now (`protoncord.chat`), but the follow-up must then not be sent, and the send path can only empty a message, which Phoenix shows as failed; it needs Phoenix's pending message dropped without a trace |
 | Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned: needs a mark beside names; left to the author-line work |
-| ExportMessages | Export Message on a message's menu saves it as a line of text, or as JSON, where you choose | done |
+| ExportMessages | Export Message on a message's menu saves it as text, or as JSON, where you choose | done |
 | MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |
 | Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned: needs a message drawn to a picture; no interface draws off screen |
 | CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
 | CopyAttachmentLinks | Copy Attachment Links and Copy as Markdown Links on the menu of a message with files | done |
-| DownloadAllAttachments | Download All Attachments on a message's menu saves its one file, or all of them in a ZIP archive, up to 256 MB. Upstream uses a button on the message | done |
+| DownloadAllAttachments | Download All Attachments on a message's menu saves its one file, or all of them in a ZIP archive, up to 192 MB. Upstream uses a button on the message | done |
 | ReverseImageSearch | Adds ImageSearch to image context menus | done |
 | ReplaceGoogleSearch | Name of the custom search engine | planned: `desktop: links` opens the search now; needs the selected text in a message menu's target |
 
@@ -180,7 +180,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headings, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet (a heading of the member list has a title but no colour of its own) |
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned: Phoenix builds the role dot with the name on author lines, but where it picks the dot or the coloured name is not found |
-| CustomUserColors | Draws the names of users you list in colours you pick | done |
+| CustomUserColors | Draws the names of people you pick in colours of your choice | done |
 | MentionAvatars | Avatars beside user mentions | planned: needs an image beside each mention; renderers can change and colour message text but not put images in it |
 | ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
 | UserMessagesPronouns | Shows the author's pronouns after their name on the author line | done: from the profile once Phoenix has loaded it, which it does when the profile is opened |
@@ -201,13 +201,13 @@ Needs: `events`, which has notifications
 | Plugin | What it does | Status |
 |---|---|---|
 | KeywordNotify | A notification and an inbox for messages that match your keywords | done |
-| MessageNotifier | Comma separated list of user ids to get message toasts for | done |
+| MessageNotifier | A notification for each message of the people you pick | done |
 | PingNotifications | Notify when friends send messages in servers | done |
 | RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | done |
 | BetterSessions | New sign-in alerts | done: a notification for each device that signs in, read every ten minutes; renaming devices is not ported |
 | BypassStatus | Pings through Do Not Disturb | planned: needs Phoenix to notify during Do Not Disturb; the hook Phoenix asks can stop a notification, but it says no for muted and focused conversations too, so saying yes there is not sound |
 | OnePingPerDM | Select the type of DM for the plugin to affect | done |
-| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
+| SilenceUsers | The people you pick never ping you or count toward badges | done |
 | NotificationTitle | Makes desktop notifications more informative | planned: Phoenix builds the Windows notification from the message's text lines and a header title in one function, now found; a check cannot make a notification arrive, which needs another account to message the test account |
 | NotificationVolume | Plays notification sounds, and their previews in settings, at a volume you set | done |
 | ToastNotifications | Show notifications as toasts inside the client | done |
@@ -227,7 +227,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ShowHiddenChannels | List channels you cannot view | planned: `protoncord.lists` renames the rows Phoenix makes, but channels without View Channel are left out before any row is made, in a step not found yet |
 | ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned: each moderator-only view is its own place in Phoenix, and none is mapped yet |
 | ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned: `protoncord.lists` renames the rows Phoenix makes, but the channels behind the server's resources are left out before any row is made, in a step not found yet |
-| PermissionsViewer | See which roles grant someone each permission | done: **Server Permissions** on a server's menu lists each role and what it allows; **Permissions** on someone's menu lists, for the server open, the roles that give them each permission (channel overwrites not counted) |
+| PermissionsViewer | See which roles grant someone each permission | done: **View Server Permissions** on a server's menu lists each role and what it allows; **View Permissions** on someone's menu lists, for the server open, the roles that give them each permission (channel overwrites not counted) |
 | AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
 | PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
 | BetterRoleContext | Copy a role's colour, icon or ID from its menu | done: Copy Role Color on a role's menu, and Phoenix's own menu has Copy Role ID; viewing the role's icon is not done, as the host does not read it yet |
@@ -235,7 +235,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | InRole | See who has a role from its menu | done: View Members in Role lists the members Phoenix knows of; the `/inrole` command is not done, as command options cannot be a role yet |
 | AlwaysExpandRoles | Show all of someone's roles in their profile | done: the client tweak `expand-roles`; Phoenix draws no arrow, so the hide-arrow option is not needed |
 | NoRoleHeaders | Member list without role headings | planned: the role groups and their headings come from Discord in `GUILD_MEMBER_LIST_UPDATE`, whose later updates name rows by their place in the list; leaving the headings out means rewriting that dispatch and every later update's places, which the host does not do yet |
-| ServerInfo | A server's details from its menu | done: **Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
+| ServerInfo | A server's details from its menu | done: **View Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
 | MemberCount | Show member count on the server tooltip | planned: the server tooltip (`features_ui\guild_tooltip_activity.rs`) is not mapped yet; a server's member count is in `protoncord.channels` once Phoenix has shown its member list |
 | BetterFolders | Display servers from folder on dedicated sidebar | planned: Phoenix's server list rows (`RailRows`, see Server and channel lists in phoenix-internals.md) are found on 0.1.0.2208 only, and Phoenix builds them again only when servers or folders change, so a plugin's change would not show until then |
 | PlainFolderIcon | Dont show the small guild icons in folders | planned: Phoenix's server list rows (`RailRows`, see Server and channel lists in phoenix-internals.md) are found on 0.1.0.2208 only, and Phoenix builds them again only when servers or folders change, so a plugin's change would not show until then; a folder's icon is drawn by the rail's item renderer, not mapped further |
@@ -322,7 +322,7 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned: the events are there, but plugins have no speech output |
 | CallTimer | How long you have been in a call | planned: the events are there, but plugins cannot draw in the call panel |
 | FollowVoiceUser | Only follow the user when you are in a voice channel | planned: joins voice by design, which checks may not do |
-| VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | done |
+| VoiceChannelLog | Lists who joined, left and moved between voice channels, the latest 100 changes | done |
 | VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned: the buttons are on the voice call panel: needs a call to prove, and checks may not join voice |
 | VoiceChatUtils | Mute, move or disconnect everyone at once | planned: mutes, moves or disconnects others in voice: needs a call to prove, and checks may not join voice |
 | VoiceRejoin | Rejoin voice after a disconnect | planned: joins voice by design, which checks may not do |

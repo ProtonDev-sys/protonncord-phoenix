@@ -15,7 +15,7 @@
     "title": "MessageColors",
     "description": "Shows the colour of colour codes in messages.",
     "items": [
-      {"kind": "switch", "id": "tint", "title": "Colour the code itself", "checked": false}
+      {"kind": "choice", "id": "tint", "title": "Show the colour as", "options": ["A square", "Coloured text"], "chosen": 0}
     ]
   }
 }

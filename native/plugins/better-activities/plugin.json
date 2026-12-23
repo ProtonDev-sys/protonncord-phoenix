@@ -17,7 +17,6 @@
     "items": [
       {"kind": "switch", "id": "icons", "title": "Icons", "subtitle": "🎮 🎧 📺 🏆 📡", "checked": true},
       {"kind": "switch", "id": "all", "title": "List every activity", "checked": true},
-      {"kind": "switch", "id": "special_first", "title": "Spotify and Twitch first", "checked": true},
       {"kind": "switch", "id": "no_games", "title": "Leave out games", "checked": false}
     ]
   }

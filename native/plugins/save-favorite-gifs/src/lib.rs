@@ -1,29 +1,37 @@
 //! SaveFavoriteGIFs: Equicord's plugin of the same name for Phoenix. A
-//! button on its page downloads every favourite GIF of the account and
-//! asks where to save them, in one ZIP archive. A GIF whose host it may
-//! not reach is listed by its link in `favorites.txt` in the archive.
+//! button on its page downloads every favourite GIF of the account, a few at
+//! a time, and asks where to save them, in one ZIP archive. The button's row
+//! counts them, and stops it. `favorites.txt` in the archive has the link of
+//! each, for those whose host it may not reach.
 
 use protoncord_phoenix_api::{
     FAVORITE_GIFS, Host, LogLevel, PcStr, Plugin, Request, SettingsItem, Status, export_plugin,
 };
-use protonncord_plugin_kit::zip;
+use protonncord_plugin_kit::{
+    fetch,
+    zip::{self, Archive},
+};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     ffi::c_void,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const DESCRIPTION: &str = "Save all your favourite GIFs at once, in one ZIP archive.";
 /// The hosts the manifest lets it download from.
 const HOSTS: &str = include_str!("../plugin.json");
-/// The most bytes of one GIF, and of all of them: the host saves at most
-/// 192 MiB at a time, and the archive needs a little room of its own.
+/// The most bytes of one GIF, and the most the host saves at once.
 const MAX_ONE: usize = 64 << 20;
-const MAX_TOTAL: usize = 184 << 20;
+const MAX_SAVE: u64 = 192 << 20;
+const LINKS: &str = "favorites.txt";
+/// How long after it starts the button does not stop it: the second click of
+/// a double click on Save All is not one on Stop.
+const DOUBLE_CLICK: Duration = Duration::from_secs(1);
 
 /// One favourite GIF: where Discord links it and where its media is.
 #[derive(Debug, PartialEq, Eq)]
@@ -83,89 +91,129 @@ fn file_name(index: usize, gif: &Gif, used: &mut HashSet<String>) -> String {
     name
 }
 
+/// How a save ended: what the log says of it, and what its row says.
+type Ending = (String, String);
+
+/// The row's text for `got` of `all` GIFs saved.
+fn saved(got: usize, all: usize) -> String {
+    if got == all {
+        format!("Saved all {all}")
+    } else {
+        format!("Saved {got} of {all}. The links of the others are in {LINKS}")
+    }
+}
+
 struct State {
     host: Host,
-    status: Mutex<String>,
     busy: AtomicBool,
+    /// When the save began.
+    began: Mutex<Instant>,
+    /// Whether the GIFs are being downloaded, which the button then stops.
+    running: AtomicBool,
+    stop: AtomicBool,
+    /// How far it is, or how it ended.
+    status: Mutex<String>,
 }
 
 impl State {
     fn publish(&self) -> Result<(), Status> {
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut items = vec![SettingsItem::Button {
-            id: "save",
-            title: "Favourite GIFs",
-            subtitle: "",
-            label: "Save All",
-        }];
-        if !status.is_empty() {
-            items.push(SettingsItem::Text { title: "Latest", subtitle: &status });
-        }
-        self.host.settings()?.set_items(&items)
+        let label = if self.running.load(Ordering::Acquire) { "Stop" } else { "Save All" };
+        self.host.settings()?.set_items(&[SettingsItem::Button { id: "save", title: "Favourite GIFs", subtitle: &status, label }])
     }
 
-    fn report(&self, line: String, level: LogLevel) {
-        self.host.log(level, &line);
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = line;
+    fn show(&self, running: bool, status: String) {
+        self.running.store(running, Ordering::Release);
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
         let _ = self.publish();
     }
 
-    fn save(&self) -> Result<String, String> {
-        let expressions = self.host.expressions().map_err(|status| format!("cannot read favourites: {status}"))?;
-        let json = expressions.favorites(FAVORITE_GIFS).map_err(|status| format!("could not read your favourite GIFs: {status}"))?;
+    /// The button: starts a save, or stops the one that downloads.
+    fn clicked(&self) {
+        let began = || self.began.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.busy.swap(true, Ordering::AcqRel) {
+            if self.running.load(Ordering::Acquire) && began().elapsed() > DOUBLE_CLICK {
+                self.stop.store(true, Ordering::Release);
+            }
+            return;
+        }
+        *began() = Instant::now();
+        self.stop.store(false, Ordering::Release);
+        self.host.log(LogLevel::INFO, "downloading your favourite GIFs");
+        let (level, (log, shown)) = match self.save() {
+            Ok(ending) => (LogLevel::INFO, ending),
+            Err(ending) => (LogLevel::WARN, ending),
+        };
+        self.host.log(level, &log);
+        self.show(false, shown);
+        self.busy.store(false, Ordering::Release);
+    }
+
+    fn save(&self) -> Result<Ending, Ending> {
+        let unread = |status: Status| {
+            (format!("could not read your favourite GIFs: {status}"), "Your favourite GIFs could not be read".to_owned())
+        };
+        let json = self.host.expressions().map_err(unread)?.favorites(FAVORITE_GIFS).map_err(unread)?;
         let list = gifs(&json);
         if list.is_empty() {
-            return Ok("you have no favourite GIFs to save".into());
+            return Ok(("you have no favourite GIFs to save".into(), "You have no favourite GIFs".into()));
         }
-        let net = self.host.net().map_err(|status| format!("cannot download: {status}"))?;
+        let all = list.len();
+        self.show(true, format!("0 of {all}"));
+        let net = self.host.net().map_err(|status| (format!("cannot download: {status}"), "They could not be downloaded".to_owned()))?;
         let hosts = allowed_hosts();
-        let (mut files, mut used, mut listed, mut total) = (Vec::new(), HashSet::new(), String::new(), 0usize);
-        let (mut skipped, mut elsewhere) = (0, std::collections::BTreeSet::new());
-        for (index, gif) in list.iter().enumerate() {
-            listed.push_str(&gif.url);
-            listed.push_str("\r\n");
-            let reachable = host_of(&gif.src).is_some_and(|host| hosts.iter().any(|allowed| allowed == host));
-            let bytes = if !reachable {
-                elsewhere.insert(host_of(&gif.src).unwrap_or("a link that is not HTTPS").to_owned());
-                None
-            } else {
-                let request = Request { max_response: MAX_ONE, ..Request::get(&gif.src) };
-                match net.request(&request) {
-                    Ok((200, bytes)) if total + bytes.len() <= MAX_TOTAL => Some(bytes),
-                    Ok((200, _)) => None,
-                    Ok((code, _)) => {
-                        self.host.log(LogLevel::WARN, &format!("favourite GIF {} answered HTTP {code}", index + 1));
-                        None
-                    }
-                    Err(status) => {
-                        self.host.log(LogLevel::WARN, &format!("could not download favourite GIF {}: {status}", index + 1));
-                        None
-                    }
-                }
-            };
-            match bytes {
-                Some(bytes) => {
-                    total += bytes.len();
-                    files.push((file_name(index, gif, &mut used), bytes));
-                }
-                None => skipped += 1,
-            }
-        }
+        let reachable = |gif: &Gif| host_of(&gif.src).is_some_and(|host| hosts.iter().any(|allowed| allowed == host));
+        let elsewhere: BTreeSet<&str> =
+            list.iter().filter(|gif| !reachable(gif)).map(|gif| host_of(&gif.src).unwrap_or("a link that is not HTTPS")).collect();
         if !elsewhere.is_empty() {
-            let hosts: Vec<&str> = elsewhere.iter().map(String::as_str).collect();
-            self.host.log(LogLevel::INFO, &format!("some favourite GIFs are on hosts it may not download from: {}", hosts.join(", ")));
+            let hosts: Vec<&str> = elsewhere.into_iter().collect();
+            self.host.log(LogLevel::INFO, &format!("some GIFs are on hosts it may not download from: {}", hosts.join(", ")));
         }
-        let got = files.len();
-        files.push(("favorites.txt".into(), listed.into_bytes()));
-        let archive = zip::stored(&files).ok_or("too much for one ZIP archive")?;
-        let desktop = self.host.desktop().map_err(|status| format!("could not save: {status}"))?;
-        if !desktop.save_file("favorite-gifs.zip", &archive).map_err(|status| format!("could not save: {status}"))? {
-            return Ok("saved nothing: no place was chosen".into());
+        let get = |gif: &Gif| -> Option<Result<Vec<u8>, String>> {
+            reachable(gif).then(|| match net.request(&Request { max_response: MAX_ONE, ..Request::get(&gif.src) }) {
+                Ok((200, bytes)) => Ok(bytes),
+                Ok((code, _)) => Err(format!("answered HTTP {code}")),
+                Err(status) => Err(format!("could not be downloaded: {status}")),
+            })
+        };
+        let links: String = list.iter().map(|gif| format!("{}\r\n", gif.url)).collect();
+        let most = MAX_SAVE - zip::room(LINKS, links.len() as u64);
+        let (mut archive, mut used) = (Archive::default(), HashSet::new());
+        fetch::in_order(&list, get, |at, bytes| {
+            match bytes.flatten() {
+                Some(Ok(bytes)) => {
+                    let name = file_name(at, &list[at], &mut used);
+                    if archive.size_with(&name, bytes.len() as u64) > most || !archive.add(&name, &bytes) {
+                        self.host.log(LogLevel::WARN, &format!("favourite GIF {} does not fit in the archive", at + 1));
+                    }
+                }
+                Some(Err(why)) => self.host.log(LogLevel::WARN, &format!("favourite GIF {} {why}", at + 1)),
+                None => {}
+            }
+            if (at + 1).is_multiple_of(fetch::AT_ONCE) {
+                self.show(true, format!("{} of {all}", at + 1));
+            }
+            !self.stop.load(Ordering::Acquire)
+        });
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(("stopped downloading your favourite GIFs".into(), String::new()));
         }
-        Ok(match skipped {
-            0 => format!("saved all {got} favourite GIFs"),
-            _ => format!("saved {got} of {} favourite GIFs; the others are listed by link", list.len()),
-        })
+        // Past stopping: the dialog has its own Cancel.
+        self.show(false, format!("{all} of {all}"));
+        let got = archive.files();
+        archive.add(LINKS, links.as_bytes());
+        let unsaved = |why: String| (why, "They could not be saved".to_owned());
+        let archive = archive.finish().ok_or_else(|| unsaved("too much for one ZIP archive".into()))?;
+        let desktop = self.host.desktop().map_err(|status| unsaved(format!("could not save: {status}")))?;
+        if !desktop.save_file("favorite-gifs.zip", &archive).map_err(|status| unsaved(format!("could not save: {status}")))? {
+            return Ok(("saved nothing: no place was chosen".into(), String::new()));
+        }
+        let log = if got == all {
+            format!("saved all {got} favourite GIFs")
+        } else {
+            format!("saved {got} of {all} favourite GIFs; the others are listed by link")
+        };
+        Ok((log, saved(got, all)))
     }
 }
 
@@ -175,15 +223,9 @@ unsafe extern "C" fn on_settings(user: *mut c_void, id: PcStr, _: u64, _: u8) {
         // host delivers no event after that.
         let state = unsafe { &*user.cast::<Arc<State>>() };
         let Ok(id) = (unsafe { id.as_str() }) else { return };
-        if id != "save" || state.busy.swap(true, Ordering::AcqRel) {
-            return;
+        if id == "save" {
+            state.clicked();
         }
-        state.report("downloading your favourite GIFs".into(), LogLevel::INFO);
-        match state.save() {
-            Ok(line) => state.report(line, LogLevel::INFO),
-            Err(line) => state.report(line, LogLevel::WARN),
-        }
-        state.busy.store(false, Ordering::Release);
     });
 }
 
@@ -191,7 +233,14 @@ struct SaveFavoriteGifs(Arc<State>);
 
 impl Plugin for SaveFavoriteGifs {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self(Arc::new(State { host, status: Mutex::new(String::new()), busy: AtomicBool::new(false) })))
+        Ok(Self(Arc::new(State {
+            host,
+            busy: AtomicBool::new(false),
+            began: Mutex::new(Instant::now()),
+            running: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            status: Mutex::new(String::new()),
+        })))
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -202,6 +251,11 @@ impl Plugin for SaveFavoriteGifs {
         // SAFETY: the plugin owns the Arc until it stops, and the host
         // drains settings events before unloading it.
         unsafe { settings.set_handler(Some(on_settings), user) }
+    }
+
+    fn stop(&mut self) -> Result<(), Status> {
+        self.0.stop.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -242,6 +296,12 @@ mod tests {
         assert_eq!(file_name(2, &gif("https://h/clip", true), &mut used), "003-clip.mp4");
         assert_eq!(file_name(2, &gif("https://h/clip", true), &mut used), "003-1-clip.mp4");
         assert_eq!(file_name(3, &gif("https://h/..", false), &mut used), "004-gif.gif");
+    }
+
+    #[test]
+    fn the_row_says_how_many_were_saved() {
+        assert_eq!(saved(12, 12), "Saved all 12");
+        assert_eq!(saved(9, 12), "Saved 9 of 12. The links of the others are in favorites.txt");
     }
 
     #[test]

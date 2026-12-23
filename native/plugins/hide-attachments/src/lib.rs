@@ -1,10 +1,11 @@
 //! HideAttachments: Equicord's HideMedia for Phoenix. Hide Media on a
-//! message's menu draws it without its attachments and embeds, and Show
-//! Media brings them back. Which messages is saved.
+//! message's menu draws it without its attachments and embeds, and the same
+//! item brings them back. Which messages is saved.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, Row},
+    Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_EMBEDS, MENU_MESSAGE, MenuClick, MenuItem, PcStr,
+    Plugin, Status, export_plugin,
+    options::{Options, Row},
 };
 use protonncord_plugin_kit::{
     clicked_message, id_field,
@@ -18,12 +19,10 @@ use std::{
 
 const NAMESPACE: &str = "hidden";
 const KEY: &[u8] = b"media";
-const HIDE: &str = "hide";
-const SHOW: &str = "show";
+const ATTACHMENTS: &str = "attachments";
+const EMBEDS: &str = "embeds";
 /// The line drawn where the media was.
 const HIDDEN: &str = "Media hidden";
-
-const OPTIONS: &[Opt] = &[Opt::section("Hidden media", "")];
 
 /// The IDs as saved: each as eight little-endian bytes.
 fn encode(ids: &HashSet<u64>) -> Vec<u8> {
@@ -36,12 +35,14 @@ fn decode(bytes: &[u8]) -> HashSet<u64> {
     bytes.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect()
 }
 
-/// The renderer's answer for the message described by `json`: one with
-/// media to hide is drawn without it.
-fn answer(hidden: &HashSet<u64>, json: &str) -> Option<String> {
+/// The renderer's answer for the message `id`, described by `json`: one
+/// with media to hide is drawn without it.
+fn answer(hidden: &HashSet<u64>, id: u64, json: &str) -> Option<String> {
+    if !hidden.contains(&id) {
+        return None;
+    }
     let message = message(json)?;
-    let has_media = message.attachments > 0 || message.embeds > 0;
-    if !has_media || !hidden.contains(&message.id) {
+    if message.attachments == 0 && message.embeds == 0 {
         return None;
     }
     Change { hide_media: true, accessories: vec![HIDDEN.into()], ..Change::default() }.answer()
@@ -72,15 +73,13 @@ impl Shared {
         }
     }
 
-    /// Hides `id`'s media, or with `hide` false shows it again.
-    fn set(&self, id: u64, hide: bool) {
+    /// Hides `id`'s media, or shows it again.
+    fn toggle(&self, id: u64) {
         let mut hidden = self.hidden.write().unwrap_or_else(PoisonError::into_inner);
-        let changed = if hide { hidden.insert(id) } else { hidden.remove(&id) };
+        let hides = !hidden.remove(&id) && hidden.insert(id);
         drop(hidden);
-        if changed {
-            self.host.log(LogLevel::INFO, if hide { "hid a message's media" } else { "showed a message's media" });
-            self.changed();
-        }
+        self.host.log(LogLevel::INFO, if hides { "hid a message's media" } else { "showed a message's media" });
+        self.changed();
     }
 
     fn show_all(&self) {
@@ -96,47 +95,42 @@ impl Shared {
         self.show();
     }
 
-    /// The menu's items, Show Media only while some media is hidden, and
-    /// the settings row that shows it all again.
+    /// The menu's item, on messages with media, and once some is hidden the
+    /// settings row that shows it all again.
     fn show(&self) {
         let count = self.hidden.read().unwrap_or_else(PoisonError::into_inner).len();
-        let mut items = vec![MenuItem { menu: MENU_MESSAGE, id: HIDE, label: "Hide Media", flags: 0, icon: MENU_ICON_NONE }];
-        if count > 0 {
-            items.push(MenuItem { menu: MENU_MESSAGE, id: SHOW, label: "Show Media", flags: 0, icon: MENU_ICON_NONE });
-        }
+        // An item is the same on every message, so while some are hidden it
+        // says both of what it does.
+        let label = if count == 0 { "Hide Media" } else { "Hide or Show Media" };
+        let item = |id, flags| MenuItem { menu: MENU_MESSAGE, id, label, flags, icon: MENU_ICON_NONE };
+        let items = [item(ATTACHMENTS, MENU_ITEM_NEEDS_ATTACHMENT), item(EMBEDS, MENU_ITEM_NEEDS_EMBEDS)];
         if let Err(status) = self.host.menus().and_then(|menus| menus.set_items(&items)) {
             self.host.log(LogLevel::WARN, &format!("could not set the menu items: {status}"));
         }
-        let row = match count {
-            0 => Row::Text { title: "None hidden".into(), subtitle: String::new() },
-            count => Row::Button {
+        let rows = match count {
+            0 => Vec::new(),
+            count => vec![Row::Button {
                 id: "show".into(),
                 title: if count == 1 { "1 message without its media".into() } else { format!("{count} messages without their media") },
                 subtitle: String::new(),
                 label: "Show all".into(),
-            },
+            }],
         };
-        let _ = self.options.set_extra(vec![row]);
+        let _ = self.options.set_extra(rows);
     }
 
-    fn setting(&self, id: &str, value: u8) {
-        match id {
-            "show" => self.show_all(),
-            _ => {
-                let _ = self.options.handle(id, value);
-            }
+    fn setting(&self, id: &str) {
+        if id == "show" {
+            self.show_all();
         }
     }
 }
 
 fn clicked(shared: &Shared, click: &MenuClick<'_>) {
-    let hide = match click.item {
-        HIDE => true,
-        SHOW => false,
-        _ => return,
-    };
-    if let Some(id) = clicked_message(click.target).and_then(|message| id_field(&message, "id")) {
-        shared.set(id, hide);
+    if matches!(click.item, ATTACHMENTS | EMBEDS)
+        && let Some(id) = clicked_message(click.target).and_then(|message| id_field(&message, "id"))
+    {
+        shared.toggle(id);
     }
 }
 
@@ -146,7 +140,7 @@ struct HideAttachments {
 
 impl Plugin for HideAttachments {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, options: Options::load(host, OPTIONS)?, hidden: RwLock::default() };
+        let shared = Shared { host, options: Options::load(host, &[])?, hidden: RwLock::default() };
         Ok(Self { shared: Arc::new(shared) })
     }
 
@@ -159,7 +153,7 @@ impl Plugin for HideAttachments {
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         let render = Arc::clone(shared);
-        shared.host.render()?.set(move |shown| answer(&render.hidden.read().unwrap_or_else(PoisonError::into_inner), shown.json))?;
+        shared.host.render()?.set(move |shown| answer(&render.hidden.read().unwrap_or_else(PoisonError::into_inner), shown.message, shown.json))?;
         let menu = Arc::clone(shared);
         shared.host.menus()?.set_handler(move |click| clicked(&menu, click))?;
         shared.show();
@@ -167,12 +161,12 @@ impl Plugin for HideAttachments {
     }
 }
 
-unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
+unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, _value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() } {
-            shared.setting(id, value);
+            shared.setting(id);
         }
     });
 }
@@ -189,9 +183,9 @@ export_plugin! {
 mod tests {
     use super::*;
 
-    fn json(id: u64, attachments: usize, embeds: usize) -> String {
+    fn json(attachments: usize, embeds: usize) -> String {
         format!(
-            r#"{{"id":"{id}","channel_id":"2","author":{{"id":"3"}},"content":"x","attachments":{attachments},"embeds":{embeds}}}"#
+            r#"{{"id":"7","channel_id":"2","author":{{"id":"3"}},"content":"x","attachments":{attachments},"embeds":{embeds}}}"#
         )
     }
 
@@ -204,9 +198,9 @@ mod tests {
     #[test]
     fn only_marked_messages_with_media_lose_it() {
         let hidden: HashSet<u64> = [7].into();
-        assert_eq!(answer(&hidden, &json(7, 1, 0)).as_deref(), Some(r#"{"accessories":["Media hidden"],"hide_media":true}"#));
-        assert_eq!(answer(&hidden, &json(7, 0, 2)).as_deref(), Some(r#"{"accessories":["Media hidden"],"hide_media":true}"#));
-        assert_eq!(answer(&hidden, &json(7, 0, 0)), None);
-        assert_eq!(answer(&hidden, &json(8, 1, 1)), None);
+        assert_eq!(answer(&hidden, 7, &json(1, 0)).as_deref(), Some(r#"{"accessories":["Media hidden"],"hide_media":true}"#));
+        assert_eq!(answer(&hidden, 7, &json(0, 2)).as_deref(), Some(r#"{"accessories":["Media hidden"],"hide_media":true}"#));
+        assert_eq!(answer(&hidden, 7, &json(0, 0)), None);
+        assert_eq!(answer(&hidden, 8, &json(1, 1)), None);
     }
 }

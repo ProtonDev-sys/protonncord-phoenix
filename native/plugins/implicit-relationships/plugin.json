@@ -15,6 +15,7 @@
     "title": "ImplicitRelationships",
     "description": "Lists the people you have a DM with who are not your friends.",
     "items": [
+      {"kind": "section", "title": "Not your friends"},
       {"kind": "text", "title": "Waiting for Discord to connect"}
     ]
   }

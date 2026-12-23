@@ -15,6 +15,7 @@ pub(crate) mod locate;
 mod overlay;
 mod placed;
 mod remembered;
+pub(crate) mod shaped;
 mod sidebar;
 mod slider;
 mod theme_editor;
@@ -38,6 +39,7 @@ pub(crate) fn developer_icon() -> u16 {
 use crate::sites::Sites;
 use protoncord_hook::Image;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     path::{Path, PathBuf},
@@ -166,6 +168,13 @@ pub(crate) struct Look {
     /// An input that is a search bar.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) search: bool,
+    /// How an input is set, where it is not typed in.
+    #[serde(skip_serializing_if = "shaped::Shape::is_line")]
+    pub(crate) shape: shaped::Shape,
+    /// For a list: the item in the menu of what it lists that puts that on
+    /// the list and takes it off.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) menu: String,
 }
 
 /// A row of a plugin's settings page.
@@ -245,6 +254,29 @@ impl PageItem {
         }
     }
 
+    /// The row with whom and what its words mention by name.
+    pub(crate) fn with_names(&self) -> Cow<'_, Self> {
+        let (Self::Text { title, subtitle, .. }
+        | Self::Section { title, subtitle }
+        | Self::Button { title, subtitle, .. }
+        | Self::Switch { title, subtitle, .. }
+        | Self::Input { title, subtitle, .. }
+        | Self::Choice { title, subtitle, .. }) = self;
+        let (Cow::Borrowed(_), Cow::Borrowed(_)) = (shaped::named(title), shaped::named(subtitle)) else {
+            let mut item = self.clone();
+            let (Self::Text { title, subtitle, .. }
+            | Self::Section { title, subtitle }
+            | Self::Button { title, subtitle, .. }
+            | Self::Switch { title, subtitle, .. }
+            | Self::Input { title, subtitle, .. }
+            | Self::Choice { title, subtitle, .. }) = &mut item;
+            *title = shaped::named(title).into_owned();
+            *subtitle = shaped::named(subtitle).into_owned();
+            return Cow::Owned(item);
+        };
+        Cow::Borrowed(self)
+    }
+
     /// Whether it folds away under the row above it.
     pub(crate) fn is_under(&self) -> bool {
         self.look().is_some_and(|look| look.under)
@@ -265,21 +297,81 @@ fn input_of(key: &str) -> Option<(&str, u64, &str)> {
 
 /// Sends an input row's new text to its plugin: the row's ID, which it
 /// answers by reading the text.
-pub(crate) fn commit_input(key: &str, _: &str) {
-    if let Some((plugin, channel, id)) = input_of(key)
-        && !dispatch(plugin, id, channel, 0)
-    {
-        set_action_error(Some("The plugin is not responding to its settings.".into()));
+pub(crate) fn commit_input(key: &str, text: &str) {
+    if shaped::write_cell(key, text) {
+        return;
     }
+    if let Some((plugin, channel, id)) = input_of(key) {
+        HANDED.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        if !dispatch(plugin, id, channel, 0) && !(channel == 0 && write_later(plugin, id, text)) {
+            set_action_error(Some("The plugin is not responding to its settings.".into()));
+        }
+    }
+}
+
+/// What was typed while a plugin was away, by the field's key, from when
+/// the plugin is told until it reads it: by then it may have published the
+/// text it had before.
+static HANDED: LazyLock<Mutex<BTreeMap<String, String>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// What the host last filled in on the page of each plugin that is not
+/// running, by the field's key.
+static FILLED: LazyLock<Mutex<BTreeMap<String, String>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Fills in the fields of a page whose plugin is not there to do it. One is
+/// filled again only when what is remembered for it is something else: it
+/// may be on its way to being changed.
+pub(crate) fn fill_inputs(plugin: &str, items: &[PageItem]) {
+    for item in items {
+        if let PageItem::Input { id, value, look, .. } = item {
+            let key = input_key(plugin, 0, id);
+            if FILLED.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), value.clone()).as_ref() != Some(value) {
+                show_text(&key, value, look);
+            }
+        }
+    }
+}
+
+fn show_text(key: &str, value: &str, look: &Look) {
+    field::set_text(key, value);
+    if let shaped::Shape::Table(columns) = &look.shape {
+        shaped::fill(key, value, columns.len());
+    }
+}
+
+/// The account's friends, servers and conversations are known now: a page
+/// that lists them is drawn again.
+pub(crate) fn names_known() {
+    native::redraw_soon();
 }
 
 /// Shows the text `items` give their input rows, as a plugin publishes
 /// them; a field being typed in keeps what is typed.
 pub(crate) fn show_inputs(plugin: &str, channel: u64, items: &[PageItem]) {
     for item in items {
-        if let PageItem::Input { id, value, .. } = item {
-            field::set_text(&input_key(plugin, channel, id), value);
+        if let PageItem::Input { id, value, look, .. } = item {
+            let key = input_key(plugin, channel, id);
+            if !look.shape.is_line() && shaped::is_past(&key, value) {
+                shaped::hold(&key, value);
+                continue;
+            }
+            shaped::let_go(&key);
+            show_text(&key, value, look);
+            FILLED.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
         }
+    }
+    if channel == 0 {
+        shaped::offer_in_menus(plugin, items);
+    }
+}
+
+/// A slider the host draws was moved: one of a plugin's page, or one of the
+/// theme editor.
+pub(crate) fn slid(key: &'static str, along: f32, done: bool) {
+    if input_of(key).is_some() {
+        shaped::slid_along(key, along, done);
+    } else {
+        theme_editor::slid(key, along, done);
     }
 }
 
@@ -295,7 +387,11 @@ pub(crate) fn input_text(plugin: &str, channel: u64, id: &str) -> Option<String>
             .get(&(plugin.to_owned(), channel))
             .is_some_and(|menu| has(&menu.items))
     };
-    found.then(|| field::text(&input_key(plugin, channel, id)))
+    found.then(|| {
+        let key = input_key(plugin, channel, id);
+        let handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+        handed.unwrap_or_else(|| field::text(&key))
+    })
 }
 
 /// Delivers a plugin's UI event: item ID, channel and value. Returns at
@@ -556,13 +652,27 @@ pub(crate) fn register_provider(id: &str, provider: SettingsProvider) {
 
 /// A running plugin has published its page, changed its rows or set its
 /// handler: the page is remembered for when the plugin is not running, and
-/// the plugin is told of the switches changed while it was away.
+/// the plugin is told of what was changed on it while it was away.
 pub(crate) fn page_changed(id: &str) {
     let Some(page) = extension_page(id) else {
         return;
     };
     let heard = HANDLERS.read().unwrap_or_else(PoisonError::into_inner).contains_key(id);
-    for (item, value) in remembered::published(id, &page, heard) {
+    for (item, due) in remembered::published(id, &page, heard) {
+        let value = match due {
+            remembered::Due::Value(value) => value,
+            remembered::Due::Text(text) => {
+                let key = input_key(id, 0, &item);
+                if let Some(look) = page.items.iter().find_map(|row| match row {
+                    PageItem::Input { id, look, .. } if *id == item => Some(look),
+                    _ => None,
+                }) {
+                    show_text(&key, &text, look);
+                }
+                HANDED.lock().unwrap_or_else(PoisonError::into_inner).insert(key, text);
+                0
+            }
+        };
         dispatch(id, &item, 0, value);
     }
 }
@@ -575,12 +685,50 @@ fn declared_page(id: &str) -> Option<ExtensionPage> {
 
 /// A plugin's settings page as it is to be shown, and whether the plugin
 /// is there to act on it: its own while it runs, otherwise the one it last
-/// published, and before it has ever run the one its manifest declares.
+/// published, and before it has ever run the one its manifest declares,
+/// with what can be set without it.
 fn shown_page(id: &str) -> Option<(ExtensionPage, bool)> {
     match extension_page(id) {
         Some(page) => Some((page, true)),
-        None => remembered::page(id).or_else(|| declared_page(id)).map(|page| (page, false)),
+        None => remembered::page(id).or_else(|| declared_page(id)).map(|page| {
+            let items = settable(&page.items);
+            (ExtensionPage { items, ..page }, false)
+        }),
     }
+}
+
+/// The rows of a page that can be set while its plugin is not running, with
+/// the headings over them. A button has nobody to press it for, a line of
+/// text says how things stood, a search has nothing to look through, and a
+/// secret is not kept for later.
+fn settable(items: &[PageItem]) -> Vec<PageItem> {
+    let sets = |item: &PageItem| match item {
+        PageItem::Switch { .. } | PageItem::Choice { .. } => true,
+        PageItem::Input { secret, look, .. } => !secret && !look.search,
+        PageItem::Text { .. } | PageItem::Section { .. } | PageItem::Button { .. } => false,
+    };
+    let mut kept: Vec<PageItem> = Vec::new();
+    // The heading, and the row others fold under, once something under
+    // them is kept.
+    let (mut heading, mut opens) = (None, None);
+    for item in items {
+        match item {
+            PageItem::Section { .. } => (heading, opens) = (Some(item.clone()), None),
+            _ if sets(item) => {
+                kept.extend(heading.take());
+                let opener = opens.take();
+                if item.is_under() {
+                    kept.extend(opener);
+                }
+                kept.push(item.clone());
+            }
+            PageItem::Text { title, .. } | PageItem::Button { title, .. } | PageItem::Input { title, .. } if !item.is_under() => {
+                opens = Some(PageItem::Text { title: title.clone(), subtitle: String::new(), look: Look::default() });
+            }
+            _ => {}
+        }
+    }
+    kept
 }
 
 /// Sets a switch of a page whose plugin is not running: the plugin is told
@@ -595,9 +743,17 @@ fn choose_later(id: &str, item: &str, index: u8) -> bool {
     remembered::chose(id, declared_page(id).as_ref(), item, index)
 }
 
+/// Keeps `text` for a field of a page whose plugin is not running: the
+/// plugin is told when it next runs. `false` if the page has no such field,
+/// or it is a secret.
+fn write_later(id: &str, item: &str, text: &str) -> bool {
+    remembered::wrote(id, declared_page(id).as_ref(), item, text)
+}
+
 /// Removes an unloaded plugin's settings page, UI handler and composer
 /// buttons. What the page held stays remembered.
 pub(crate) fn unregister_provider(id: &str) {
+    crate::menus::set_lists(id, Vec::new());
     PAGES
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1697,6 +1853,69 @@ pub(crate) fn action_error() -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_page_of_a_plugin_that_is_off_has_what_can_be_set() {
+        let page: ExtensionPage = serde_json::from_str(
+            r#"{ "title": "Example", "items": [
+                { "kind": "text", "title": "Nothing yet" },
+                { "kind": "input", "id": "words", "title": "Words" },
+                { "kind": "section", "title": "Try it" },
+                { "kind": "button", "id": "go", "title": "Go", "label": "Go" },
+                { "kind": "section", "title": "Account" },
+                { "kind": "input", "id": "key", "title": "Key", "secret": true },
+                { "kind": "input", "id": "find", "title": "", "search": true },
+                { "kind": "switch", "id": "on", "title": "On" },
+                { "kind": "button", "id": "more", "title": "More", "subtitle": "3 of them", "label": "Add" },
+                { "kind": "switch", "id": "one", "title": "One", "under": true },
+                { "kind": "button", "id": "drop", "title": "Drop", "label": "Drop", "under": true }
+            ] }"#,
+        )
+        .unwrap();
+        let titles = |items: &[PageItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| match item {
+                    PageItem::Text { title, subtitle, .. } | PageItem::Section { title, subtitle } => format!("{title}{subtitle}"),
+                    PageItem::Button { title, .. } | PageItem::Switch { title, .. } | PageItem::Input { title, .. } | PageItem::Choice { title, .. } => title.clone(),
+                })
+                .collect()
+        };
+        // No heading over nothing, and the row that opens others only opens.
+        assert_eq!(titles(&settable(&page.items)), ["Words", "Account", "On", "More", "One"]);
+        assert!(settable(&page.items[2..4]).is_empty());
+    }
+
+    #[test]
+    fn what_was_typed_while_a_plugin_was_away_is_what_it_reads_when_told() {
+        let id = "test.typed-away";
+        let page = |value: &str| -> ExtensionPage {
+            serde_json::from_value(serde_json::json!({
+                "title": "Example",
+                "items": [{ "kind": "input", "id": "words", "title": "Words", "value": value }],
+            }))
+            .unwrap()
+        };
+        let provider: SettingsProvider = Arc::new(RwLock::new(Some(page("old"))));
+        register_provider(id, provider.clone());
+        unregister_provider(id);
+        let key = input_key(id, 0, "words");
+        field::set_text(&key, "new");
+        commit_input(&key, "new");
+        let (shown, running) = shown_page(id).unwrap();
+        assert!(!running && matches!(&shown.items[0], PageItem::Input { value, .. } if value == "new"));
+        // It comes back, saying what it had, and is told once.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let hears = told.clone();
+        register_provider(id, provider);
+        show_inputs(id, 0, &page("old").items);
+        set_handler(id, Some(Arc::new(move |item: &str, _, _| hears.lock().unwrap().push(item.to_owned()))));
+        show_inputs(id, 0, &page("old").items);
+        page_changed(id);
+        assert_eq!(*told.lock().unwrap(), ["words"]);
+        assert_eq!(input_text(id, 0, "words").as_deref(), Some("new"));
+        unregister_provider(id);
+    }
 
     #[test]
     fn a_button_without_a_menu_hears_every_click() {

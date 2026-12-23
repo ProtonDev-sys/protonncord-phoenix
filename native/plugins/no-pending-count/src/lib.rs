@@ -3,13 +3,12 @@
 //! beside Message Requests, as the user picks.
 
 use protoncord_phoenix_api::{
-    Client, Host, PcStr, Plugin, Status, TWEAK_NO_PENDING_COUNT, UNSUPPORTED, export_plugin,
+    Client, Host, PcStr, Plugin, Status, TWEAK_NO_PENDING_COUNT, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Hide", ""),
     Opt::switch("friends", "Friend requests", "", true),
     Opt::switch("requests", "Message requests", "", true),
 ];
@@ -31,16 +30,11 @@ struct NoPendingCount {
 
 impl NoPendingCount {
     fn apply(&self) -> Result<(), Status> {
-        let result = match value(self.options.on("friends"), self.options.on("requests")) {
+        match value(self.options.on("friends"), self.options.on("requests")) {
             Some(value) => self.client.set(TWEAK_NO_PENDING_COUNT, value),
             None => self.client.clear(TWEAK_NO_PENDING_COUNT),
-        };
-        match result {
-            Err(UNSUPPORTED) => self.options.set_notice("This Phoenix build's DM list was not found; the counts still show."),
-            Err(_) => self.options.set_notice("Could not hide the counts."),
-            Ok(()) => self.options.set_notice(""),
         }
-        result
+        .inspect_err(|_| self.options.set_notice("Could not hide the counts."))
     }
 }
 
@@ -54,11 +48,9 @@ impl Plugin for NoPendingCount {
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED) => Ok(()),
-            result => result,
-        }
+        // A build whose DM list the host does not know leaves the plugin
+        // nothing to do: the page then says it needs an update.
+        self.apply()
     }
 }
 

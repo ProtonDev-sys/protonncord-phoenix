@@ -8,14 +8,13 @@
   "enabled": false,
   "capabilities": ["header", "profiles", "settings", "storage", "tasks"],
   "permissions": { "messages": ["read", "display"], "account": ["profiles"] },
-  "description": "Shows people's profile badges on their messages.",
+  "description": "Shows people's badges on their messages once you have opened their profile.",
   "tags": ["Appearance", "Chat"],
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "ShowBadgesInChat",
-    "description": "Shows people's profile badges on their messages.",
+    "description": "Shows people's badges on their messages once you have opened their profile.",
     "items": [
-      {"kind": "section", "title": "Badges", "subtitle": "Shown once you have opened the person's profile"},
       {"kind": "switch", "id": "nitro", "title": "Nitro", "checked": true},
       {"kind": "switch", "id": "boosting", "title": "Server boosting", "checked": true},
       {"kind": "switch", "id": "other", "title": "Other badges", "checked": true}

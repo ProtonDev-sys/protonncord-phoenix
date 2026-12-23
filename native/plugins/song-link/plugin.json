@@ -15,7 +15,6 @@
     "title": "SongLink",
     "description": "Links to a song show the same song on other streaming services.",
     "items": [
-      {"kind": "section", "title": "Under song links"},
       {"kind": "switch", "id": "title", "title": "Title and artist", "checked": true},
       {"kind": "section", "title": "Services"},
       {"kind": "switch", "id": "spotify", "title": "Spotify", "checked": true},

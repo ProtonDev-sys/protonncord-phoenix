@@ -15,7 +15,7 @@
     "title": "WriteUpperCase",
     "description": "Starts each sentence you send with a capital letter.",
     "items": [
-      {"kind": "input", "id": "blocked", "title": "Leave sentences starting with", "hint": "http, www", "value": "http, https, ok"}
+      {"kind": "input", "id": "blocked", "title": "Never capitalise", "hint": "iPhone, eBay"}
     ]
   }
 }

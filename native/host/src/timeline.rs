@@ -109,8 +109,10 @@ mod tests {
         step("one");
         step("two");
         step("three");
-        for (name, wait) in [("quick", 1), ("slow", 30)] {
-            part("install", name, || std::thread::sleep(Duration::from_millis(wait)));
+        assert_eq!(part("check", "counted", || 7), 7);
+        // Slower than any other test's, on a PC however busy.
+        for (name, hours) in [("quick", 1), ("slow", 2)] {
+            PARTS.lock().unwrap().push(("install", name, Duration::from_secs(hours * 60 * 60)));
         }
         let lines = lines();
         assert!(lines[0].contains("ms from the process to the host, two "), "{}", lines[0]);

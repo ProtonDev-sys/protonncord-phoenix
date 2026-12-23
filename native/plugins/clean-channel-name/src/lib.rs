@@ -5,19 +5,17 @@
 //!
 //! Only the list changes; the channels keep their names everywhere else,
 //! and nothing is sent. A channel's menu has **Keep Original Name**, which
-//! leaves that channel as it is (or cleans it again); the settings page
-//! lists those channels.
+//! leaves that channel as it is; the settings page lists those channels.
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{
     CodePointMapData, CodePointSetData,
-    props::{ExtendedPictographic, GeneralCategory, GeneralCategoryGroup},
+    props::{ExtendedPictographic, GeneralCategory},
 };
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MenuItem, PcStr, Plugin, Status, export_plugin,
+    CHANNELS, Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::{clicked_id, ids};
 use std::{
     ffi::c_void,
     sync::{
@@ -26,9 +24,7 @@ use std::{
     },
 };
 
-const OPTIONS: &[Opt] =
-    &[Opt::field("kept", "Leave as they are", "Channel IDs", "")];
-const KEEP_ITEM: &str = "keep-original-name";
+const OPTIONS: &[Opt] = &[Opt::list("kept", "Keep original names", CHANNELS, "Keep Original Name")];
 
 /// Discord's small capitals and the letters they stand for, as Equicord
 /// maps them.
@@ -47,18 +43,39 @@ fn pictographic(c: char) -> bool {
     CodePointSetData::new::<ExtendedPictographic>().contains(c)
 }
 
-fn letter(c: char) -> bool {
-    GeneralCategoryGroup::Letter.contains(CodePointMapData::<GeneralCategory>::new().get(c))
+/// Whether `c` is written in words: a letter, a digit, or a mark on one,
+/// without which Hindi or Thai cannot be read. The marks that pick how a
+/// character is drawn are none of these.
+fn in_words(c: char) -> bool {
+    use GeneralCategory::{
+        DecimalNumber, LowercaseLetter, ModifierLetter, NonspacingMark, OtherLetter, SpacingMark, TitlecaseLetter, UppercaseLetter,
+    };
+    let drawn = matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    !drawn
+        && matches!(
+            CodePointMapData::<GeneralCategory>::new().get(c),
+            UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter | NonspacingMark | SpacingMark | DecimalNumber
+        )
 }
 
-/// Replaces each `-?X-?`, where `is_x` says what X is, with `separator`.
-fn separate(chars: &[char], is_x: impl Fn(char) -> bool, separator: char) -> Vec<char> {
+/// Whether the character at `at` is decoration. A joiner inside a word, as
+/// Persian has, is not.
+fn decoration(chars: &[char], at: usize) -> bool {
+    let word = |at: Option<usize>| at.and_then(|at| chars.get(at)).is_some_and(|&c| in_words(c));
+    match chars[at] {
+        '\u{200c}' | '\u{200d}' => !(word(at.checked_sub(1)) && word(Some(at + 1))),
+        c => !printable(c) && !in_words(c),
+    }
+}
+
+/// Replaces each `-?X-?`, where `is_x` says where an X is, with `separator`.
+fn separate(chars: &[char], is_x: impl Fn(usize) -> bool, separator: char) -> Vec<char> {
     let mut out = Vec::with_capacity(chars.len());
     let mut at = 0;
     while at < chars.len() {
-        let start = if chars[at] == '-' && chars.get(at + 1).is_some_and(|&c| is_x(c)) {
+        let start = if chars[at] == '-' && at + 1 < chars.len() && is_x(at + 1) {
             Some(at + 1)
-        } else if is_x(chars[at]) {
+        } else if is_x(at) {
             Some(at)
         } else {
             None
@@ -81,12 +98,14 @@ fn separate(chars: &[char], is_x: impl Fn(char) -> bool, separator: char) -> Vec
 }
 
 /// Takes out each `[^ -~]?\p{Extended_Pictographic}[^ -~]?`: an emoji with
-/// the joiner or variation selector beside it.
+/// the joiner or variation selector beside it, though not a letter of the
+/// word beside it, which Equicord's pattern takes where it is not Latin.
 fn without_emoji(chars: &[char]) -> Vec<char> {
+    let beside = |c: char| !printable(c) && !in_words(c);
     let mut out = Vec::with_capacity(chars.len());
     let mut at = 0;
     while at < chars.len() {
-        let emoji = if !printable(chars[at]) && chars.get(at + 1).is_some_and(|&c| pictographic(c)) {
+        let emoji = if beside(chars[at]) && chars.get(at + 1).is_some_and(|&c| pictographic(c)) {
             Some(at + 1)
         } else if pictographic(chars[at]) {
             Some(at)
@@ -96,7 +115,7 @@ fn without_emoji(chars: &[char]) -> Vec<char> {
         match emoji {
             Some(emoji) => {
                 at = emoji + 1;
-                if chars.get(at).is_some_and(|&c| !printable(c)) {
+                if chars.get(at).is_some_and(|&c| beside(c)) {
                     at += 1;
                 }
             }
@@ -121,29 +140,17 @@ fn clean(name: &str, kind: u64) -> String {
         .map(|c| SMALL_CAPS.iter().find(|(small, _)| *small == c).map_or(c, |(_, plain)| *plain))
         .collect();
     let chars = without_emoji(&chars);
-    let chars = separate(&chars, |c| c == '|', separator);
-    let chars = separate(&chars, |c| !letter(c) && !printable(c), separator);
+    let chars = separate(&chars, |at| chars[at] == '|', separator);
+    let chars = separate(&chars, |at| decoration(&chars, at), separator);
     let mut text = String::with_capacity(chars.len());
     for c in chars {
-        if !(c == '-' && text.ends_with('-')) {
+        if !(matches!(c, '-' | ' ') && text.ends_with(c)) {
             text.push(c);
         }
     }
     let text = text.strip_prefix('-').unwrap_or(&text);
     let text = text.strip_suffix('-').unwrap_or(text).trim();
     if text.is_empty() { name.to_owned() } else { text.to_owned() }
-}
-
-/// `kept` with `channel` added, or taken out when it is there already.
-fn toggled(kept: &str, channel: u64) -> String {
-    let mut channels: Vec<u64> = ids(kept).into_iter().filter(|&id| id != 0).collect();
-    if let Some(at) = channels.iter().position(|&id| id == channel) {
-        channels.remove(at);
-    } else {
-        channels.push(channel);
-    }
-    channels.sort_unstable();
-    channels.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// Cleaned names logged, for the check: the first few only.
@@ -164,7 +171,7 @@ impl Shared {
     }
 
     fn name(&self, channel: u64, json: &str) -> Option<String> {
-        if ids(&self.options.text("kept")).contains(&channel) {
+        if self.options.ids("kept").contains(&channel) {
             return None;
         }
         let listed: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -198,26 +205,6 @@ impl Plugin for CleanChannelName {
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         let namer = Arc::clone(shared);
         shared.host.lists()?.set_channel_namer(move |listed| namer.name(listed.channel, listed.json))?;
-        let clicked = Arc::clone(shared);
-        let menus = shared.host.menus()?;
-        menus.set_handler(move |click| {
-            if click.item != KEEP_ITEM {
-                return;
-            }
-            let Some(channel) = clicked_id(click.target, "channel") else { return };
-            let kept = toggled(&clicked.options.text("kept"), channel);
-            if clicked.options.set_text("kept", &kept).is_ok() {
-                clicked.host.log(LogLevel::INFO, "changed the channels left as they are");
-                clicked.refresh();
-            }
-        })?;
-        menus.set_items(&[MenuItem {
-            menu: MENU_CHANNEL,
-            id: KEEP_ITEM,
-            label: "Keep Original Name",
-            flags: 0,
-            icon: MENU_ICON_NONE,
-        }])?;
         shared.host.log(LogLevel::INFO, "cleaning channel names in the channel list");
         Ok(())
     }
@@ -230,6 +217,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         if let Ok(id) = unsafe { id.as_str() }
             && shared.options.handle(id, value) == Ok(true)
         {
+            shared.host.log(LogLevel::INFO, "changed the channels left as they are");
             shared.refresh();
         }
     });
@@ -240,7 +228,7 @@ export_plugin! {
     id: "protonncord.clean-channel-name",
     name: "CleanChannelName",
     version: "0.1.0",
-    capabilities: ["lists", "menus", "settings", "storage"]
+    capabilities: ["lists", "settings", "storage"]
 }
 
 #[cfg(test)]
@@ -276,17 +264,25 @@ mod tests {
         assert_eq!(clean("Town Hall General", 4), "Town Hall General");
         assert_eq!(clean("общий-чат", 0), "общий-чат");
         assert_eq!(clean("雑談", 0), "雑談");
+        // Marks on letters, digits of their own, and a joiner in a word.
+        for name in ["हिंदी-चैट", "ห้องแชท-๑๒", "می\u{200c}خواهم", "دردشة-٣"] {
+            let normal = ComposingNormalizerBorrowed::new_nfkc().normalize(name);
+            assert_eq!(clean(name, 0), normal);
+        }
+    }
+
+    #[test]
+    fn an_emoji_leaves_the_word_beside_it_whole() {
+        assert_eq!(clean("💬чат", 0), "чат");
+        assert_eq!(clean("雑談💬", 0), "雑談");
+        assert_eq!(clean("💬हिंदी", 0), "हिंदी");
+        assert_eq!(clean("1\u{fe0f}\u{20e3}-rules", 0), "1-rules");
+        assert_eq!(clean("👨\u{200d}💻-code", 0), "code");
+        assert_eq!(clean("General 🎮 Chat", 2), "General Chat");
     }
 
     #[test]
     fn a_name_of_only_emoji_is_left() {
         assert_eq!(clean("🎉", 0), "🎉");
-    }
-
-    #[test]
-    fn the_menu_item_adds_and_takes_out_a_channel() {
-        assert_eq!(toggled("", 5), "5");
-        assert_eq!(toggled("7, 5", 6), "5, 6, 7");
-        assert_eq!(toggled("5, 7", 5), "7");
     }
 }

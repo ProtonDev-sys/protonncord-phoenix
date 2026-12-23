@@ -15,14 +15,15 @@
     "title": "IgnoreActivities",
     "description": "Hides chosen games and activities from your status.",
     "items": [
-      {"kind": "section", "title": "Hide every activity of a type"},
+      {"kind": "section", "title": "Hide"},
+      {"kind": "text", "title": "What you play or listen to shows here"},
+      {"kind": "input", "id": "another", "title": "Another", "hint": "Its name"},
+      {"kind": "section", "title": "Hide every"},
       {"kind": "switch", "id": "playing", "title": "Playing", "checked": false},
       {"kind": "switch", "id": "streaming", "title": "Streaming", "checked": false},
       {"kind": "switch", "id": "listening", "title": "Listening", "checked": false},
       {"kind": "switch", "id": "watching", "title": "Watching", "checked": false},
-      {"kind": "switch", "id": "competing", "title": "Competing", "checked": false},
-      {"kind": "section", "title": "Hide by name"},
-      {"kind": "input", "id": "names", "title": "Hidden activities", "hint": "Names or application IDs"}
+      {"kind": "switch", "id": "competing", "title": "Competing", "checked": false}
     ]
   }
 }

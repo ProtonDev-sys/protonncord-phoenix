@@ -241,6 +241,7 @@ pub(super) unsafe extern "C" fn desktop_set_clipboard_text(context: *mut c_void,
             return DENIED;
         }
         if desktop::set_clipboard_text(crate::window::handle(), text) {
+            crate::overlay::copied();
             OK
         } else {
             ERROR

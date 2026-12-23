@@ -15,22 +15,34 @@ use std::{
 const NAME: &str = "FriendshipRanks";
 const DESCRIPTION: &str = "Shows how long you have been friends on friends' profiles.";
 
-/// A rank: its title, what it says, and the days a friendship must have
-/// lasted, more than, to reach it. Equicord's ranks.
-const RANKS: &[(&str, &str, f64)] = &[
-    ("Sprout", "Your friendship is just starting", 0.0),
-    ("Blooming", "Your friendship is getting there! (1 Month)", 30.0),
-    ("Burning", "Your friendship has reached terminal velocity (3 Months)", 90.0),
-    ("Fighter", "Your friendship is strong (6 Months)", 182.5),
-    ("Star", "Your friendship has been going on for a WHILE (1 Year)", 365.0),
-    ("Royal", "Your friendship has gone through thick and thin- a whole 2 years!", 730.0),
-    ("Besties", "How do you even manage this??? (5 Years)", 1826.25),
+/// A rank: its title, and the days a friendship must have lasted, more
+/// than, to reach it. Equicord's ranks.
+const RANKS: &[(&str, f64)] = &[
+    ("Sprout", 0.0),
+    ("Blooming", 30.0),
+    ("Burning", 90.0),
+    ("Fighter", 182.5),
+    ("Star", 365.0),
+    ("Royal", 730.0),
+    ("Besties", 1826.25),
 ];
 
 /// The rank of a friendship that has lasted `days` whole days.
-fn rank(days: i64) -> Option<(&'static str, &'static str)> {
+fn rank(days: i64) -> Option<&'static str> {
     let days = days as f64;
-    RANKS.iter().rev().find(|&&(_, _, needs)| days > needs).map(|&(title, says, _)| (title, says))
+    RANKS.iter().rev().find(|&&(_, needs)| days > needs).map(|&(title, _)| title)
+}
+
+/// `days` as people say it: `12 days`, `5 months`, `2 years and 1 month`.
+fn length(days: i64) -> String {
+    let count = |number: i64, what: &str| format!("{number} {what}{}", if number == 1 { "" } else { "s" });
+    let (years, months) = (days / 365, (days % 365 / 30).min(11));
+    match (years, months) {
+        (0, 0) => count(days, "day"),
+        (0, months) => count(months, "month"),
+        (years, 0) => count(years, "year"),
+        (years, months) => format!("{} and {}", count(years, "year"), count(months, "month")),
+    }
 }
 
 /// Days since 1970-01-01 of a date.
@@ -82,8 +94,8 @@ fn now() -> i64 {
 
 /// The line under a friend's bio.
 fn profile_line(since: i64, now: i64) -> Option<String> {
-    let (title, says) = rank((now - since).div_euclid(86_400))?;
-    Some(format!("**{title}**: {says}"))
+    let days = (now - since).div_euclid(86_400);
+    Some(format!("**{}**: friends for {}", rank(days)?, length(days)))
 }
 
 struct FriendshipRanks {
@@ -129,13 +141,13 @@ mod tests {
     #[test]
     fn ranks_need_more_than_their_days() {
         assert_eq!(rank(0), None);
-        assert_eq!(rank(1).map(|(title, _)| title), Some("Sprout"));
-        assert_eq!(rank(30).map(|(title, _)| title), Some("Sprout"));
-        assert_eq!(rank(31).map(|(title, _)| title), Some("Blooming"));
-        assert_eq!(rank(182).map(|(title, _)| title), Some("Burning"));
-        assert_eq!(rank(183).map(|(title, _)| title), Some("Fighter"));
-        assert_eq!(rank(366).map(|(title, _)| title), Some("Star"));
-        assert_eq!(rank(1827).map(|(title, _)| title), Some("Besties"));
+        assert_eq!(rank(1), Some("Sprout"));
+        assert_eq!(rank(30), Some("Sprout"));
+        assert_eq!(rank(31), Some("Blooming"));
+        assert_eq!(rank(182), Some("Burning"));
+        assert_eq!(rank(183), Some("Fighter"));
+        assert_eq!(rank(366), Some("Star"));
+        assert_eq!(rank(1827), Some("Besties"));
         assert_eq!(rank(-5), None);
     }
 
@@ -153,7 +165,15 @@ mod tests {
     #[test]
     fn a_profile_line_names_the_rank() {
         let day = 86_400;
-        assert_eq!(profile_line(0, 400 * day).as_deref(), Some("**Star**: Your friendship has been going on for a WHILE (1 Year)"));
+        assert_eq!(profile_line(0, 400 * day).as_deref(), Some("**Star**: friends for 1 year and 1 month"));
         assert_eq!(profile_line(0, day / 2), None);
+    }
+
+    #[test]
+    fn a_length_is_said_as_people_do() {
+        let said = [(1, "1 day"), (29, "29 days"), (31, "1 month"), (91, "3 months"), (183, "6 months"), (364, "11 months")];
+        for (days, length_said) in said.into_iter().chain([(366, "1 year"), (731, "2 years"), (800, "2 years and 2 months")]) {
+            assert_eq!(length(days), length_said, "{days} days");
+        }
     }
 }

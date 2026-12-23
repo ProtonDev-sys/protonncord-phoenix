@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["menus", "actions", "settings", "storage"],
+  "capabilities": ["menus", "actions", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["read_selected", "send"] },
   "description": "Sends a message again from its menu.",
   "authors": ["ProtonnCord"],

@@ -6,40 +6,68 @@ use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::render::{Change, message};
-use regex::{Regex, RegexBuilder};
+use protonncord_plugin_kit::{
+    render::{Change, message},
+    saved::{listed, table, take_over},
+};
+use regex::{RegexSet, RegexSetBuilder};
 use std::{
     ffi::c_void,
     sync::{Arc, PoisonError, RwLock},
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::field("words", "Trigger words", "spider, blood", ""),
+    Opt::table("triggers", "", &["Word or phrase"]),
     Opt::switch("name", "Say which words it holds", "", true),
 ];
 
-/// One trigger word, matched whole and in any case.
-fn word(word: &str) -> Option<(String, Regex)> {
+/// The trigger words, and what finds them in a message.
+#[derive(Default)]
+struct Triggers {
+    words: Vec<String>,
+    set: Option<RegexSet>,
+}
+
+/// A trigger word as a pattern: matched whole where its ends are word
+/// characters.
+fn pattern(word: &str) -> String {
     let word_char = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let start = if word_char(word.chars().next()) { r"\b" } else { "" };
     let end = if word_char(word.chars().last()) { r"\b" } else { "" };
-    let regex = RegexBuilder::new(&format!("{start}{}{end}", regex::escape(word))).case_insensitive(true).build().ok()?;
-    Some((word.to_owned(), regex))
+    format!("{start}{}{end}", regex::escape(word))
 }
 
-fn words(list: &str) -> Vec<(String, Regex)> {
-    list.split(',').map(str::trim).filter(|entry| !entry.is_empty()).filter_map(word).collect()
+impl Triggers {
+    fn new<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let words: Vec<String> = words.into_iter().map(str::trim).filter(|word| !word.is_empty()).map(str::to_owned).collect();
+        if words.is_empty() {
+            return Self::default();
+        }
+        // Room for as many words as the table can hold.
+        let set = RegexSetBuilder::new(words.iter().map(|word| pattern(word))).case_insensitive(true).size_limit(16 << 20).build().ok();
+        Self { words, set }
+    }
+
+    /// The trigger words `text` holds, in the table's order.
+    fn held(&self, text: &str) -> Vec<&str> {
+        let Some(set) = &self.set else { return Vec::new() };
+        set.matches(text).iter().filter_map(|at| self.words.get(at)).map(String::as_str).collect()
+    }
 }
 
-/// The trigger words `text` holds, in the list's order.
-fn held<'a>(text: &str, words: &'a [(String, Regex)]) -> Vec<&'a str> {
-    words.iter().filter(|(_, regex)| regex.is_match(text)).map(|(word, _)| word.as_str()).collect()
-}
-
-/// `text` as one spoiler. Spoiler bars inside it are escaped so they
-/// cannot end it early.
+/// `text` as one spoiler. What is in it cannot end it early, nor keep its
+/// end from being one: bars are escaped, and a last backslash is parted
+/// from the bars after it.
 fn spoiler(text: &str) -> String {
-    format!("||{}||", text.replace("||", r"\|\|"))
+    let mut inside = text.replace("||", r"\|\|");
+    if let Some(rest) = inside.strip_suffix('|')
+        && !rest.ends_with('\\')
+    {
+        inside = format!(r"{rest}\|");
+    } else if inside.ends_with('\\') {
+        inside.push(' ');
+    }
+    format!("||{inside}||")
 }
 
 /// `word` with markdown's own characters escaped, to name it as written.
@@ -54,7 +82,7 @@ fn plain(word: &str) -> String {
     out
 }
 
-type Shared = Arc<RwLock<Vec<(String, Regex)>>>;
+type Shared = Arc<RwLock<Triggers>>;
 
 struct ContentWarning {
     host: Host,
@@ -64,12 +92,15 @@ struct ContentWarning {
 
 impl ContentWarning {
     fn load_words(&self) {
-        *self.words.write().unwrap_or_else(PoisonError::into_inner) = words(&self.options.text("words"));
+        let rows = self.options.rows("triggers");
+        let triggers = Triggers::new(rows.iter().flatten().map(String::as_str));
+        *self.words.write().unwrap_or_else(PoisonError::into_inner) = triggers;
     }
 }
 
 impl Plugin for ContentWarning {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "triggers", &["words"], |old| table("triggers", &listed(old.text("words"))));
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), words: Shared::default() })
     }
 
@@ -83,11 +114,9 @@ impl Plugin for ContentWarning {
         let options = Arc::clone(&self.options);
         self.host.render()?.set(move |shown| {
             let words = words.read().unwrap_or_else(PoisonError::into_inner);
-            if words.is_empty() {
-                return None;
-            }
+            words.set.as_ref()?;
             let message = message(shown.json)?;
-            let held = held(&message.content, &words);
+            let held = words.held(&message.content);
             if held.is_empty() {
                 return None;
             }
@@ -131,14 +160,24 @@ mod tests {
 
     #[test]
     fn whole_words_in_any_case() {
-        let list = words("spider, ,c++");
-        assert_eq!(held("A SPIDER and c++", &list), ["spider", "c++"]);
-        assert!(held("spiders everywhere", &list).is_empty());
+        let triggers = Triggers::new(["spider", " ", "c++ ", "big dog"]);
+        assert_eq!(triggers.held("A SPIDER and c++"), ["spider", "c++"]);
+        assert_eq!(triggers.held("a Big Dog"), ["big dog"]);
+        assert!(triggers.held("spiders everywhere").is_empty());
+        assert!(Triggers::new([]).held("anything").is_empty());
     }
 
     #[test]
     fn the_text_becomes_one_spoiler() {
         assert_eq!(spoiler("a ||b|| c"), r"||a \|\|b\|\| c||");
         assert_eq!(plain("c++_x"), r"c++\_x");
+    }
+
+    #[test]
+    fn the_end_of_the_text_cannot_undo_the_spoiler() {
+        assert_eq!(spoiler(r"blood \"), r"||blood \ ||");
+        assert_eq!(spoiler("blood |"), r"||blood \|||");
+        assert_eq!(spoiler("blood ||"), r"||blood \|\|||");
+        assert_eq!(spoiler(r"blood \|"), r"||blood \|||");
     }
 }

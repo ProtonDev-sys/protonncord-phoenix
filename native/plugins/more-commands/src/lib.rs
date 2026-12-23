@@ -4,8 +4,11 @@
 //! `/wordcount` shows its count to you alone.
 
 use protoncord_phoenix_api::{
-    Command, CommandOption, CommandReply, Host, Invocation, Plugin, Status, export_plugin,
-    options::Options,
+    Command, CommandOption, CommandReply, Host, Invocation, LogLevel, MAX_COMMAND_REPLY, Plugin, Status, export_plugin,
+};
+use protonncord_plugin_kit::{
+    commands::set_untaken,
+    text::{fixed_parts, reversed},
 };
 use std::{
     collections::hash_map::RandomState,
@@ -65,10 +68,6 @@ fn mocked(text: &str) -> String {
     out
 }
 
-fn reversed(text: &str) -> String {
-    text.chars().rev().collect()
-}
-
 /// The choices in a comma-separated list, without empty ones.
 fn choices(list: &str) -> Vec<&str> {
     list.split(',').map(str::trim).filter(|choice| !choice.is_empty()).collect()
@@ -88,21 +87,39 @@ fn word_count(text: &str) -> String {
     format!("{}, {}.", plural(words, "word", "words"), plural(characters, "character", "characters"))
 }
 
+/// `text` changed, but for its links, mentions and server emojis, which
+/// work only as they are written.
+fn worded(text: &str, change: impl Fn(&str) -> String) -> String {
+    fixed_parts(text).into_iter().map(|(fixed, part)| if fixed { part.to_owned() } else { change(part) }).collect()
+}
+
+/// Sends `text`, or says why there is nothing to send: what a command
+/// answers with nothing in it, or too much, is dropped with the message.
+fn send(text: String) -> CommandReply {
+    if text.trim().is_empty() {
+        CommandReply::Notice("There is no text to change.".into())
+    } else if text.len() > MAX_COMMAND_REPLY {
+        CommandReply::Notice("That is too long for a command to send.".into())
+    } else {
+        CommandReply::Send(text)
+    }
+}
+
 fn run(invocation: &Invocation) -> CommandReply {
     let message = invocation.text("message");
     let text = message.unwrap_or_default();
     match invocation.name.as_str() {
-        "lenny" => CommandReply::Send(with_face(message, "( ͡° ͜ʖ ͡°)")),
-        "disapprove" => CommandReply::Send(with_face(message, "ಠ_ಠ")),
-        "mock" => CommandReply::Send(mocked(text)),
-        "reverse" => CommandReply::Send(reversed(text)),
-        "uppercase" => CommandReply::Send(text.to_uppercase()),
-        "lowercase" => CommandReply::Send(text.to_lowercase()),
+        "lenny" => send(with_face(message, "( ͡° ͜ʖ ͡°)")),
+        "disapprove" => send(with_face(message, "ಠ_ಠ")),
+        "mock" => send(worded(text, mocked)),
+        "reverse" => send(reversed(text)),
+        "uppercase" => send(worded(text, str::to_uppercase)),
+        "lowercase" => send(worded(text, str::to_lowercase)),
         "choose" => {
             let choices = choices(invocation.text("choices").unwrap_or_default());
             match choices.len() {
                 0 => CommandReply::Notice("Give the choices, separated by commas.".into()),
-                count => CommandReply::Send(choices[random_below(count)].to_owned()),
+                count => send(choices[random_below(count)].to_owned()),
             }
         }
         "wordcount" => CommandReply::Notice(word_count(invocation.text("text").unwrap_or_default())),
@@ -112,17 +129,19 @@ fn run(invocation: &Invocation) -> CommandReply {
 
 struct MoreCommands {
     host: Host,
-    options: Options,
 }
 
 impl Plugin for MoreCommands {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Options::load(host, &[])? })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish(TITLE, DESCRIPTION)?;
-        self.host.commands()?.set(COMMANDS, run)
+        self.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
+        for taken in set_untaken(self.host.commands()?, COMMANDS, run)? {
+            self.host.log(LogLevel::INFO, &format!("/{} is left out: there is one already", COMMANDS[taken].name));
+        }
+        Ok(())
     }
 }
 
@@ -131,7 +150,7 @@ export_plugin! {
     id: "protonncord.more-commands",
     name: "MoreCommands",
     version: "0.1.0",
-    capabilities: ["commands", "settings", "storage"]
+    capabilities: ["commands", "settings"]
 }
 
 #[cfg(test)]
@@ -160,6 +179,16 @@ mod tests {
         assert_eq!(invoke("reverse", &[("message", "abc déf")]), CommandReply::Send("féd cba".into()));
         assert_eq!(invoke("uppercase", &[("message", "straße")]), CommandReply::Send("STRASSE".into()));
         assert_eq!(invoke("lowercase", &[("message", "ÀB")]), CommandReply::Send("àb".into()));
+        assert_eq!(invoke("uppercase", &[("message", "hi <:Pog:1> https://a.b/c")]), CommandReply::Send("HI <:Pog:1> https://a.b/c".into()));
+        assert_eq!(invoke("mock", &[("message", "hello <@1>")]), CommandReply::Send("hElLo <@1>".into()));
+    }
+
+    #[test]
+    fn nothing_and_too_much_are_answered() {
+        for name in ["mock", "reverse", "uppercase", "lowercase"] {
+            assert!(matches!(invoke(name, &[("message", "  ")]), CommandReply::Notice(_)), "{name}");
+            assert!(matches!(invoke(name, &[("message", &"я".repeat(2001))]), CommandReply::Notice(_)), "{name}");
+        }
     }
 
     #[test]

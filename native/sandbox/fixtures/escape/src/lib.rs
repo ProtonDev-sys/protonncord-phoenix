@@ -4,12 +4,14 @@
 //!
 //! What to try is in `targets.txt` in its data folder, one `name=value`
 //! a line. With `ways=out` it instead uses every way out the host offers,
-//! and reports what each one answered. With `garbage=`, `ways=flood` or
+//! and reports what each one answered. With `ways=files` it seals a
+//! message's files as Secure Messaging does, as far as the host can tell. With `garbage=`, `ways=flood` or
 //! `ways=nest` it goes after the host itself, through the links it was
 //! given.
 
 use protoncord_phoenix_api::{
-    Dialog, Host, LogLevel, Plugin, Request, SecurityKeyRequest, Status, UsbDevice, export_plugin,
+    Dialog, Host, LogLevel, Plugin, PreparedFiles, Request, SealedFiles, SecurityKeyRequest, Status,
+    UsbDevice, export_plugin,
 };
 use std::{
     cell::Cell,
@@ -450,6 +452,37 @@ impl Plugin for Escape {
             for line in ways_out(self.host) {
                 self.host.log(LogLevel::INFO, &line);
             }
+            return Ok(());
+        }
+        if target("ways") == "files" {
+            let messaging = self.host.messaging()?;
+            for message in [2, 3] {
+                self.host.log(LogLevel::INFO, &format!("attachments={:?}", messaging.attachments(1, message)));
+            }
+            messaging.set_file_preparer(
+                |account, channel, files| {
+                    let sealed = files.iter().map(|file| {
+                        let mark = if file.spoiler { "marked" } else { "plain" };
+                        let name = format!("{account}-{channel}-{}-{}-{mark}", file.name, file.mime);
+                        (name, file.data.iter().rev().copied().collect())
+                    });
+                    Some(PreparedFiles { number: 41, files: sealed.collect() })
+                },
+                |account, channel, number, text| {
+                    (number == 41).then(|| format!("{account} {channel} {number} {text}"))
+                },
+            )?;
+            // A text goes as a file beside those there are, if any.
+            messaging.set_file_sealer(|account, channel, text, files| {
+                let mut sealed: Vec<(String, Vec<u8>)> =
+                    files.iter().map(|file| (file.name.to_owned(), file.data.to_vec())).collect();
+                sealed.push(("text".into(), text.as_bytes().to_vec()));
+                Some(SealedFiles { envelope: format!("{account} {channel}"), files: sealed })
+            })?;
+            messaging.set_edit_sealer(|account, channel, message, text| {
+                let files = if text.is_empty() { Vec::new() } else { vec![("text".to_owned(), text.as_bytes().to_vec())] };
+                (message != 0).then(|| SealedFiles { envelope: format!("{account} {channel} {message}"), files })
+            })?;
             return Ok(());
         }
         if target("ways") == "timed" {

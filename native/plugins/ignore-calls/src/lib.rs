@@ -5,17 +5,14 @@
 //! still join it from the conversation.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, PcStr, Plugin, Status, export_plugin,
+    CHATS, Host, LogLevel, PEOPLE, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
 use protonncord_plugin_kit::ids;
 use serde_json::json;
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Ignore", ""),
-    Opt::field("ids", "Calls from", "User or DM IDs", ""),
-];
+const OPTIONS: &[Opt] = &[Opt::list("ids", "Calls from", PEOPLE | CHATS, "Ignore Calls")];
 
 /// The rules for the IDs written in `text`.
 fn rules(text: &str) -> String {
@@ -31,13 +28,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn apply(&self) {
-        let ignored = self.options.text("ids");
-        let result = self.host.events().and_then(|events| events.set_notification_rules(&rules(&ignored)));
-        if let Err(status) = result {
-            self.options.set_notice("This Phoenix build cannot ignore calls: see ProtonnCord → Developer.");
-            self.host.log(LogLevel::WARN, &format!("could not set the call rules: status {status}"));
-        }
+    fn apply(&self) -> Result<(), Status> {
+        let result = self.host.events().and_then(|events| events.set_notification_rules(&rules(&self.options.text("ids"))));
+        result.inspect_err(|status| self.host.log(LogLevel::WARN, &format!("could not set the call rules: status {status}")))
     }
 }
 
@@ -57,8 +50,7 @@ impl Plugin for IgnoreCalls {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        shared.apply();
-        Ok(())
+        shared.apply()
     }
 
     fn stop(&mut self) -> Result<(), Status> {
@@ -75,8 +67,9 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() }
             && shared.options.handle(id, value) == Ok(true)
+            && shared.apply().is_err()
         {
-            shared.apply();
+            shared.options.set_notice("Could not change whose calls are ignored.");
         }
     });
 }

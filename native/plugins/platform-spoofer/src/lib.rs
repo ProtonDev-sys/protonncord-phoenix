@@ -2,7 +2,7 @@
 //! see you on the platform you choose: mobile, the web or a console.
 
 use protoncord_phoenix_api::{
-    Client, Host, INVALID_ARGUMENT, PcStr, Plugin, Status, TWEAK_PLATFORM, UNSUPPORTED, export_plugin,
+    Client, Host, INVALID_ARGUMENT, PcStr, Plugin, Status, TWEAK_PLATFORM, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
@@ -21,8 +21,7 @@ impl PlatformSpoofer {
         let platform = self.options.text("platform").trim().to_ascii_lowercase();
         let result = self.client.set(TWEAK_PLATFORM, &platform);
         match result {
-            Err(INVALID_ARGUMENT) => self.options.set_notice("This Phoenix build does not know that platform."),
-            Err(UNSUPPORTED) => self.options.set_notice("This Phoenix build cannot change its platform."),
+            Err(INVALID_ARGUMENT) => self.options.set_notice("This version of Discord does not know that platform."),
             Err(_) => self.options.set_notice("Could not change the platform."),
             Ok(()) => self.options.set_notice(""),
         }
@@ -41,8 +40,8 @@ impl Plugin for PlatformSpoofer {
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED | INVALID_ARGUMENT) => Ok(()),
+            // Said on the page, where another can be chosen.
+            Err(INVALID_ARGUMENT) => Ok(()),
             result => result,
         }
     }

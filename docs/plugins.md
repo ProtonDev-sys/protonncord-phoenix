@@ -10,11 +10,9 @@ For message text in desktop notifications, turn on **Text in notifications** in 
 
 ## Translate
 
-Open **ProtonnCord → Plugins → Translate** and save your OpenAI API key using **Save from clipboard**. The plugin encrypts saved credentials for your Windows account. `OPENAI_API_KEY` in the Phoenix process environment also works: it is one of the variables Translate's manifest asks to be started with.
+Right-click a text message and select **Translate** to display its translation in the message body, and **Untranslate** to restore the original. Translations last until Discord closes. The language button beside the message box has what changes while talking: **Translate what I send**, and the languages to send and read in. Secure Messaging conversations are excluded.
 
-Right-click a text message and select **Translate** to display its translation in the message body. Select **Untranslate** to restore the original. Translations are session-local. The selected text goes to the configured provider. Secure Messaging conversations are excluded.
-
-Use **Edit settings file** to change the source language, target language, model, or provider. Defaults are automatic source detection, English output, and the OpenAI model from the original ProtonnCord plugin. Provider values are `openai`, `deepl-free`, `deepl-pro`, `kagi`, and `google`. Google uses your own Cloud Translation API key. Kagi uses a session token. Set `openai_reasoning_effort` to `null` to omit the parameter for models that do not accept it.
+**Translate with** on the plugin's page picks the service. Google Translate is the default and needs no key; OpenAI, DeepL, Kagi and Google Cloud Translation use a key of your own, or for Kagi a session token. The text you translate goes to the service picked. A key is kept encrypted for your Windows account; one in the environment as `OPENAI_API_KEY`, `DEEPL_API_KEY`, `KAGI_SESSION_TOKEN` or `GOOGLE_TRANSLATE_API_KEY` works as well. For OpenAI the page also has the model and how long it reasons.
 
 ## DiscordMCP
 
@@ -28,7 +26,7 @@ Start a message with a keyword and a request: reply to someone's message with `@
 
 Each keyword is also a slash command: `@claude` is `/claude`. A request made with it is not sent, and nobody else sees it. It shows in the conversation as Discord shows an app's private answer, marked **Only you can see this**. While the agent works it shows the steps it takes as it takes them (the commands it runs, what it searches for, the files and pages it reads and the MCP tools it uses, for the tools on this PC) and the time it has taken. Then it shows the answer, how long it took, what answered and how many steps it took. Dismiss takes it away. Discord never has it. When you asked for something to be said in the conversation, the agent posts that, and the private answer says so. An agent may also write you a note beside its message, or answer somewhere else when you ask it to: `@claude dm me when it's done` shows its answer in the conversation to you alone. Where this Phoenix build cannot show such a message, the answer opens in a window instead. Up to four requests are worked on at once, one per keyword in a conversation.
 
-Pick a keyword under **Keyword** to see its settings. Each has its own **Answer with** and **Model**: `@claude` is Claude Code, `@grok` the Grok CLI, `@gemini` the Antigravity CLI and `@codex` Codex until you change them, and **Add** makes another keyword. An update that brings a new keyword adds it once to the ones you have, unless you already use it; remove it and it stays gone. **Claude Code**, **Codex**, **Grok CLI** and **Antigravity CLI** (Google's `agy`, for Gemini) run that tool on this PC, signed in with your own subscription: install it and run it once to sign in. The plugin gives it the question on its input or in a file it deletes afterwards, never on its command line, and unless you switch on **Let it act** it gets no tools but a web search, and none of your files, MCP servers or settings. That holds for the Grok CLI too, which otherwise takes what you set up for Claude Code and Cursor (their instructions, skills, hooks and MCP servers) as its own: it is run with those switched off. Every agent ends its answer with a tagged message and note, and only those are delivered, never what it says it is about to do. The Antigravity CLI is run as an agent the plugin writes for each question, beside it in its folder and deleted afterwards, which names its only tool (a web search, when **Search the web** is on) and leaves out its own skills, rules and MCP servers. It takes only text when it is run this way, so it is told how many pictures the message has but not shown them: letting it read them as files would let it read the plugin's other files too. Claude Code and Codex are run so that they keep no record of a question, and the Antigravity CLI's record of one is deleted once it has answered; the Grok CLI has no such switch, and keeps each one in its own history, in `.grok\sessions` in your user folder, as it does everything it is asked. An `@` in the conversation reaches a tool as a full-width `＠`, because Claude Code and the Grok CLI attach the file that an `@path` in what they are asked names. The **Anthropic**, **OpenAI**, **xAI**, **OpenRouter** and **Gemini** APIs use your key: paste it into the keyword's key field, where it is sealed for your Windows account, or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`. **Model** is a dropdown of what the backend offers: the lists Claude Code, Codex, the Grok CLI, the Antigravity CLI and each API give, found again whenever the plugin starts. Claude Code lists a new model only from the version released with it but runs it before that, so Claude's newest models known to the plugin are listed with an older Claude Code too. **Thinking** sets how hard it thinks, from the levels that backend and model take: **Low** to **Max** for Claude's API models, the ones Claude Code and Codex list for each of their models (some go on to **Ultra**), the ones the Antigravity CLI lists for each of its models, and the levels each other API takes. Deeper answers take longer. A level the model does not take, after you change the model, becomes the nearest it does. Keywords kept from before **Medium** was the first are set to it once; set one back to Low and it stays. The Grok CLI and xAI have no such setting, since Grok's models think as they do.
+Pick a keyword under **Keyword** to see its settings. Each has its own **Answer with** and **Model**: `@claude` is Claude Code, `@grok` the Grok CLI, `@gemini` the Antigravity CLI and `@codex` Codex until you change them, and **Add** makes another keyword. An update that brings a new keyword adds it once to the ones you have, unless you already use it; remove it and it stays gone. **Claude Code**, **Codex**, **Grok CLI** and **Antigravity CLI** (Google's `agy`, for Gemini) run that tool on this PC, signed in with your own subscription: install it and run it once to sign in. The plugin gives it the question on its input or in a file it deletes afterwards, never on its command line, and unless you switch on **Let it act** it gets no tools but a web search, and none of your files, MCP servers or settings. That holds for the Grok CLI too, which otherwise takes what you set up for Claude Code and Cursor (their instructions, skills, hooks and MCP servers) as its own: it is run with those switched off. Every agent ends its answer with a tagged message and note, and only those are delivered, never what it says it is about to do. The Antigravity CLI is run as an agent the plugin writes for each question, beside it in its folder and deleted afterwards, which names its only tool (a web search, when **Search the web** is on) and leaves out its own skills, rules and MCP servers. It takes only text when it is run this way, so it is told how many pictures the message has but not shown them: letting it read them as files would let it read the plugin's other files too. Claude Code and Codex are run so that they keep no record of a question, and the Antigravity CLI's record of one is deleted once it has answered; the Grok CLI has no such switch, and keeps each one in its own history, in `.grok\sessions` in your user folder, as it does everything it is asked. An `@` in the conversation reaches a tool as a full-width `＠`, because Claude Code and the Grok CLI attach the file that an `@path` in what they are asked names. The **Anthropic**, **OpenAI**, **xAI**, **OpenRouter** and **Gemini** APIs use your key: paste it into the keyword's key field, where it is sealed for your Windows account, or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`. **Model** is a dropdown of what the backend offers: the lists Claude Code, Codex, the Grok CLI, the Antigravity CLI and each API give, found again once a day, and when you pick the keyword. Claude Code lists a new model only from the version released with it but runs it before that, so Claude's newest models known to the plugin are listed with an older Claude Code too. **Thinking** sets how hard it thinks, from the levels that backend and model take: **Low** to **Max** for Claude's API models, the ones Claude Code and Codex list for each of their models (some go on to **Ultra**), the ones the Antigravity CLI lists for each of its models, and the levels each other API takes. Deeper answers take longer. A level the model does not take, after you change the model, becomes the nearest it does. Keywords kept from before **Medium** was the first are set to it once; set one back to Low and it stays. The Grok CLI and xAI have no such setting, since Grok's models think as they do.
 
 **Let it act**, for a tool on this PC, lets it do what you ask, not only answer: it runs commands and reads files, looking on this PC first for anything of your own, and with its Discord tools and the MCP servers you switch on it can send messages, DMs and files wherever you told it to. It is given the conversation's ID and yours for that. Besides those it has a web search when **Search the web** is on, and nothing more unless you add it. The tool's MCP servers are under the keyword, in the **MCP server** dropdown: pick one and switch **Use** on for it, and the dropdown says which are on. Each keyword has its own; one from before keywords had their own follows what was switched on for its tool. They are all off until you switch one on, and listed again before every answer that acts, so one you add later stays off too. With none on, Claude Code runs with none of your settings, skills or plugins; with one on, it has your settings but still no skills, and no tools but a shell, a file reader and that server's. Codex runs without its own plugins and apps. The Grok CLI lists the servers it would use, its own and those it takes from Claude Code and Cursor; with none on it has no way to any of them, and with one on, the others are refused by name. The Antigravity CLI's agent has a shell, a file reader and, with a search, a page reader; with none on it has none of your MCP servers, and with one on, a rule refuses each of the others. With the keyword's **T3 Code** on, as it is unless you switch it off, it is told how to start, message and read your T3 Code threads, so `@claude get a T3 thread on this bug in D:\Projects\app` works as soon as T3 Code is installed, with nothing to set up. Each step is approved by the tool's own automatic review (Claude Code's, the Grok CLI's and the Antigravity CLI's auto mode, Codex's approve-for-me), which is told what you asked; it is given up to half an hour. Only your question is a request: the model is told that nothing in the conversation is, but people in the chat can still try to steer it, so switch it on only for keywords you need it for.
 
@@ -50,35 +48,35 @@ Every request ProtonnCord makes to Discord itself, for any plugin, goes one at a
 
 ## NoBlockedMessages
 
-Open **ProtonnCord → Plugins → NoBlockedMessages** to hide messages from blocked and ignored users completely instead of showing collapsed placeholders. It supports toggling ignored users, notification/unread suppression for collapsed users, AutoMod message exemptions, hiding replies to blocked/ignored users (when off, such a reply shows as an ordinary message, without the "Blocked message" header), default-hide vs. override-only mode, and configuring comma-separated override user IDs via the settings file or clipboard. Changes apply live without restarting Phoenix.
+Messages from people you blocked or ignored are taken out of chat, where Discord leaves a line to open them with. **Hide** says whose: **Everyone**, but those under **Except** (whom Discord then shows as it always does), or **Only some**, those under **People**. Both lists offer the people you blocked or ignored. **Ignored people too** and **Replies to them too** say what else goes; a reply that stays shows as an ordinary message, without the "Blocked message" header. AutoMod's messages about them stay. Changes apply at once.
 
 ## NoTrack
 
-Removes what Discord collects from the reports Phoenix sends. **Analytics** empties the events from Phoenix's analytics reports (what you click, open and use); the reports still go out, with nothing in them. **Performance metrics** stops Phoenix recording timings and error counts, so it sends no metrics reports. Both are on by default and apply at once.
+Removes what Discord collects from the reports Phoenix sends. **Analytics** empties the events from Phoenix's analytics reports (what you click, open and use); the reports still go out, with nothing in them. **Performance metrics** stops Phoenix recording timings and error counts, so it sends no metrics reports. It is not there on a build whose metrics cannot be stopped. Both are on by default and apply at once.
 
 ## SilentTyping
 
-Nobody sees you typing: Phoenix's typing requests never reach Discord. A button beside the message box turns hiding on and off; the switch for that button and for hiding itself are on its settings page.
+Nobody sees you typing: Phoenix's typing requests never reach Discord. A button beside the message box turns hiding on and off. Without it (**Button beside the message box**) typing is always hidden.
 
 ## Signature
 
-Ends each message you send with a line of your own: **Signature** sets it, and **Before it** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
+Ends each message you send with the line you write under **Signature**, quoted, small or plain. A button beside the message box turns it on and off. Edits keep the signature the message was sent with, and a message with no room for one goes without.
 
 ## SilentMessageToggle
 
-A button beside the message box sends your messages without notifying anyone, as `@silent` does. By default it turns itself off after one message and each conversation has its own; the settings page can make it one setting for every conversation and keep it after a restart.
+A button beside the message box sends your messages without notifying anyone, as `@silent` does. By default it is for the chat you press it in and turns itself off after one message. **The button is for** can make it **Every chat**, and with **Turn off after one message** off it stays on, after a restart too with **Keep it after a restart**. Messages with files are not made silent, as plugins are not given those.
 
 ## WriteUpperCase
 
-Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Leave sentences starting with** (`http, https, ok` to begin with) are not changed, and neither is code.
+Starts each sentence and line you send with a capital letter. Words under **Never capitalise**, such as `iPhone`, stay as they are, and so do code, links, mentions and emojis. The full stops of `e.g.` and of an ellipsis end no sentence.
 
 ## TalkInReverse
 
-Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages too** reverses a message when you edit it too; it is off to begin with.
+Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. Links, mentions and emojis stay as they are, so they keep working. A button beside the message box turns it on and off. Edits are left as typed.
 
 ## PolishWording
 
-Tidies what you send: puts apostrophes back into contractions (`dont` becomes `don't`), and, when switched on, expands contractions, starts sentences with capitals and ends lines with full stops (in the share of messages you choose). Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so is code.
+Tidies what you send. `dont` becomes `don't`, or `do not` if you prefer; switched on, sentences start with capitals and lines end with full stops, in the share of messages you choose. Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so are code, links, mentions and emojis.
 
 ## ClearURLs
 
@@ -86,13 +84,13 @@ Removes tracking parameters, such as `utm_source`, `si` and `fbclid`, from links
 
 ## TextReplace
 
-Replaces text in the messages you send by your own rules, kept in `rules.json` in the plugin's data folder: **Edit rules** opens it. String rules replace every match; regex rules are written `/pattern/flags`, as in Vencord. Changes to the file apply within two seconds, and a rule that cannot be read is named on the settings page.
+Replaces text in the messages you send by your own rules, a table on its page that is used from the top down: what to find, what to replace it with and, if you like, what a message must have for the rule to be used. Text is replaced wherever it is found; a regex is written `/pattern/flags`, as in Vencord. One that cannot be read is named under the table. Rules an earlier version kept in `rules.json` are taken over.
 
 ## SendTimestamps
 
 Write a time in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, and it is sent as a Discord timestamp for the next time it is that time where you are. Everyone sees it in their own time zone.
 
-The calendar button beside the message box puts the time now in the message box, as a time, a date, both, or how long ago it was. Nothing is sent until you send it.
+The calendar button beside the message box asks for a time, such as `18:30`, `tomorrow 9:00`, `friday 6pm`, `25 Dec 18:30` or `in 20 minutes`, and puts it in the message box as a time, a date, both, or how long it is until then. With nothing typed it is the time now. Nothing is sent until you send it.
 
 ## NoF1
 
@@ -110,29 +108,21 @@ Adds slash commands that work on text. Type `/` in the message box and they are 
 - `/choose` sends one of your comma-separated choices, picked at random;
 - `/wordcount` counts the words and characters in your text and shows the count to you alone.
 
-The plugin's page lists them too.
+Links, mentions and server emojis stay as they are, so they keep working. A command whose name Phoenix or another plugin has already is left out.
 
 ## GoogleThat
 
-Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Show the search, not the address** on, the message shows what you searched for, linked to the search.
+Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. **Link text** is what you searched for, linked to the search, or the address itself.
 
 ## CustomCommands
 
-Your own slash commands that send saved text. They are kept in `commands.json` in the plugin's data folder: **Edit commands** opens it.
+Your own slash commands that send saved text, in a table on the plugin's page: the command, what it sends and, if you like, the description Phoenix lists it with.
 
-```json
-{
-  "commands": [
-    { "name": "hello", "description": "Greets someone", "text": "Hello, {who}!", "options": { "who": "Who to greet" } }
-  ]
-}
-```
-
-Each `{word}` in the text is an option the command asks for, filled in with what you type. `name` and `text` are needed; `description`, `options` and `enabled` are not. Changes to the file apply within two seconds. A command that cannot be used is named on the settings page.
+Each `{word}` in the text is an option the command asks for, filled in with what you type: `Hello, {who}!` asks for `who`. A typed `\n` is a line break. A name is made one Phoenix takes, `Good Morning` becoming `/good-morning`, and a command that cannot be used is named under the table with the reason. Commands an earlier version kept in `commands.json` are taken over.
 
 ## MessageTags
 
-Saves messages as tags. `/tags-create` saves one under a name, and the tag becomes a command of its own: `/name` sends its message. `/tags-list` and `/tags-preview` show your tags to you alone, and `/tags-delete` removes one. Type `\n` in a message for a line break. There can be 21 tags.
+Saves messages as tags, each a command of its own: `/name` sends its message. The settings page has a table of them, and names under it any that cannot be a command, such as one with the name of another. `/tags-create` saves one from a conversation, `/tags-list` and `/tags-preview` show your tags to you alone, and `/tags-delete` removes one. Type `\n` in a message for a line break. There can be 21 tags.
 
 ## AlwaysTrust
 
@@ -148,7 +138,7 @@ Middle-clicking a link or an image does not open it in the browser. A left click
 
 ## Unindent
 
-Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Tabs count as four spaces.
+Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Where there is indentation to take off, tabs count as four spaces.
 
 ## NormalizeMessageLinks
 
@@ -156,31 +146,31 @@ Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) beco
 
 ## BlockKeywords
 
-Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Regular expressions** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
+Hides messages that hold a word you block. The settings page has a table of them: a word or phrase matches whole, in upper or lower case, and `/pattern/i` is a regular expression as JavaScript writes it (with the flags `i`, `m` and `s`; without `i` its case counts). One that cannot be used is named under the table. Only the text of a message is looked at, not its embeds. Changing the table asks again about the messages on screen.
 
 ## ToneIndicators
 
-A tone indicator in a message, such as `/j` or `/srs`, is spelled out in a small line under it: `/j: joking · /srs: serious`. It knows the common ones; **Your own** adds more, written `jk=Just kidding; nm=Not mad`, and **Prefix** changes the `/` they start with. Indicators in code, links and `s/find/replace` are left alone.
+A tone indicator in a message, such as `/j` or `/srs`, is spelled out in a small line under it: `/j: joking · /srs: serious`. It knows the common ones; the table **Your own** adds more, and yours are used first. Indicators in code, links and `s/find/replace` are left alone.
 
 ## UnitConverter
 
-Amounts in the other system's units are converted into yours in a small line under the message, such as `5 km ≈ 3.11 mi`: lengths, weights, temperatures and speeds, at most six to a message. Metric amounts are converted to imperial; with **I use metric** on, imperial ones are converted to metric instead. Amounts in code are left alone.
+Amounts in the other system's units are converted into yours in a small line under the message, such as `5 km ≈ 3.11 mi`: lengths, weights, volumes, temperatures and speeds, at most six to a message. **Convert to** is **Imperial** or **Metric**, to begin with whichever your PC's region uses. `1,500 m` is fifteen hundred and `1,8 m` one and eight tenths. Gallons and fluid ounces are the American ones. Amounts in code are left alone.
 
 ## ContentWarning
 
-A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
+A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). The settings page has a table of the words; each word or phrase matches whole, in any case. Pictures and embeds are not covered.
 
 ## HideMessages
 
-**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden after a restart** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
+**Hide Message** on a message's menu takes it out of chat, for good. The settings page lists the newest 20 you hid, each with **Show**, and **Show all** brings every one back. Which messages is saved, but not what they say: after a restart the page gives only a message's time until its conversation is opened. Hiding a DM from the list is not done yet.
 
 ## HideAttachments
 
-**Hide Media** on a message's menu draws it without its attachments and embeds, with a small "Media hidden" line in their place. **Show Media** brings them back, and **Show all** on the settings page does it for every message. Which messages are kept after Phoenix restarts.
+**Hide Media** on the menu of a message with attachments or embeds draws it without them, with a small "Media hidden" line in their place. The same item brings them back: while any are hidden it reads **Hide or Show Media**, as a menu cannot say which messages are. **Show all** on the settings page does it for every message. Which messages are kept after Phoenix restarts.
 
 ## RevealAllSpoilers
 
-**Reveal Spoilers** on a message's menu draws its text spoilers revealed, and **Reveal Spoilers in Chat** does it for every message in the conversation sent until then. Both last until Phoenix restarts, and either item can be switched off. Spoilered attachments are left as they are.
+**Reveal Spoilers** on a message's menu draws its text spoilers revealed, and **Reveal Spoilers in Chat** does it for every message in the conversation sent until then. Both last until Phoenix restarts, and either item can be switched off. They are on the menu once a message with a spoiler was shown. Spoilered attachments are left as they are.
 
 ## ImageLink
 
@@ -210,11 +200,11 @@ Phoenix's message box is read through Windows UI Automation and edited by typing
 
 ## ExportMessages
 
-**Export Message** on a message's menu saves it to a file where you choose: one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`. With **As JSON** on, it saves what Phoenix knows of the message as data instead. Attachments are not listed yet, and messages Secure Messaging protects cannot be exported.
+**Export Message** on a message's menu saves it to a file where you choose. **Format** picks what is saved: **Text**, one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`, then a line for each attachment, with its link, and each sticker; or **JSON**, what Phoenix knows of the message as data. It shows on messages with text. Messages Secure Messaging protects cannot be exported.
 
 ## ClientTheme
 
-One colour tints the whole client. Phoenix's sidebars, chat and panels take the colour's hue, each as much lighter or darker than it as in Phoenix's own theme, and a light colour switches Phoenix to its light theme so text stays readable. Type a hex colour under **Colour**, or use one of the ready-made ones. It goes over the active theme, so it also replaces a gradient client theme's panels.
+One colour tints the whole client: Phoenix's sidebars, chat and panels take the hue of **Colour**, each as much lighter or darker than it as in Phoenix's own theme. A light colour switches Phoenix to its light theme so text stays readable. It goes over the active theme, so it also replaces a gradient client theme's panels.
 
 ## QuickThemeSwitcher
 
@@ -222,19 +212,19 @@ A button beside the message box lists Discord's own colours and every theme that
 
 ## FontLoader
 
-Draws Phoenix's text in fonts installed on your PC: one for text (and headings, unless switched off) and one for code. Name a font as Settings > Fonts in Windows shows it. A font that is not installed is not used, and the settings page says so.
+Shows Discord's text in fonts installed on your PC: **Text**, for headings too unless **Headings in the text font** is off, and **Code**. Each is a dropdown of the fonts Windows has; one that is uninstalled later says so there, and Phoenix's own is used.
 
 ## CopyMessageTimestamp
 
-A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which copy when it was sent as Discord timestamp markdown, such as `<t:1796427351:f>`. Pasted into a message, everyone sees it in their own time zone. **Copy Date** and **Copy Time** can be switched on as well, and any of them off.
+A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which copy when it was sent as Discord timestamp markdown, such as `<t:1796427351:f>`. Pasted into a message, everyone sees it in their own time zone. **Copy Date** and **Copy Time** do the same for only the date or the time. The page has a switch for each of the four; the last two start off.
 
 ## ViewRaw
 
-**View Raw** on a message's menu opens a window with the message's text exactly as it was written, markdown and all, and below it what Phoenix knows of the message as JSON: its ID, channel, author, time, type and flags. **Copy Content** and **Copy Data** copy either. The data can be switched off.
+**View Raw** on a message's menu opens a window with the message's text exactly as it was written, markdown and all, and below it what Phoenix knows of the message as JSON: its ID, channel, author, time, type and flags. **Copy Content** and **Copy Data** copy either.
 
 ## BaseDecoder
 
-**Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. Runs of fewer than four characters are skipped, as in the original. It can show each piece of Base64 above what it decodes to.
+**Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. It reads the URL-safe alphabet too, so the parts of a JSON Web Token, and one piece broken over several lines. A piece of fewer than eight characters is shown only where there is no longer one, as many ordinary words of that length decode to something by accident. Where nothing decodes, the window says so.
 
 ## CopyUserURLs
 
@@ -254,15 +244,15 @@ A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which 
 
 ## MessageLogger
 
-Keeps what deleted messages said, and what edited ones said before. Its settings page lists the newest 30 of up to 1000 kept, with who wrote them and when; **Clear** forgets them all. You can leave out bots, your own messages, and users, channels or servers by ID. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.
+Keeps what deleted messages said, and what edited ones said before. Its settings page lists them newest first, with who wrote them, where and when: an edit shows the part that changed, a deleted picture its file's name, and a row that does not fit opens when clicked. Search looks through all of them. The newest 1000 are kept, after a restart too, until **Clear**. You can leave out bots, your own messages, and people, chats, channels and servers, picked by name or with **Never Log** on their own menu. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.
 
 ## KeywordNotify
 
-Shows a notification for each message that matches one of your keywords, and keeps the last 50 in an inbox on its settings page. The keywords are regular expressions in `keywords.json` in the plugin's data folder: **Edit keywords** opens it. Each keyword can ignore case, leave out bots, and look only in, or never in, the channels, users or servers whose IDs it lists, as in Equicord. Your own messages never notify you.
+Shows a notification for each message that has one of your keywords, and keeps the last 50 under **Matches** on its page. The keywords are a table on the page. A word or a few are found as whole words, whatever their capitals; between slashes a keyword is a regular expression, `/proton\w*/i`, with the flags `i` (any capitals), `m` and `s`. A message's embeds are looked in too. **Only from** and **Never from** take people, conversations, channels and servers, and **Ignore Keywords** in the menu of any of them adds it to the second. Bots are left out unless you switch **From bots too** on or pick one under **Only from**. Your own messages never notify you. Keywords of an earlier version's `keywords.json` are moved to the table once.
 
 ## CustomIdle
 
-Choose how many minutes without input pass before Discord shows you as idle, from Discord's own 10 up to a day, or switch on **Never go idle**.
+Choose how long without input Discord waits before it shows you as idle: 30 minutes at first, from its own 10 minutes up to a day, or never.
 
 ## DisableCallIdle
 
@@ -278,7 +268,7 @@ Other programs on this computer cannot talk to Discord through its local RPC, so
 
 ## PlatformSpoofer
 
-Others see you on the platform you choose: `android`, `ios`, `web`, `xbox`, `playstation` or `vr`, set on its settings page. It shows from Discord's next connection.
+**Show me on** is the platform others see you on: Android, iOS, Web, Xbox, PlayStation or VR. It shows from Discord's next connection.
 
 ## NoServerEmojis
 
@@ -286,15 +276,15 @@ Typing `:name` in the message box offers only standard emojis, as many as before
 
 ## MessageNotifier
 
-Shows a notification when one of the users you list sends a message anywhere you can see it, saying where. **Users** takes their IDs, separated by commas.
+Shows a notification whenever one of the people you pick sends a message anywhere you can see it: who and where, and what it says. Pick them on its page, or with **Always Notify Me** in their menu.
 
 ## PingNotifications
 
-Shows a notification for mentions of you and for direct messages, with mentions written out as names. It can also notify for anything your friends send in servers, and leaves out blocked users. Phoenix's own notifications still show; this plugin cannot change or stop them.
+Shows a notification for mentions of you and for direct messages, and if you want for anything your friends send in servers, with mentions written out as names. People you blocked and messages sent with `@silent` never notify. Phoenix's own notifications still show; this plugin cannot change or stop them.
 
 ## ToastNotifications
 
-Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card moves chat to the message when its conversation is the one open, and otherwise closes it, since Phoenix cannot be switched to another conversation yet; the cross closes it. A card closes by itself after the seconds you set (5 at first) and waits while the mouse is on it. At most three show at once, newest nearest the corner. It leaves out blocked users and, while Phoenix is in front, the conversation you have open. The cards go at the bottom or top, right or left, and **Show an example** on its page shows one. Phoenix's own notifications still show.
+Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card moves chat to the message when its conversation is the one open, and otherwise closes it, since Phoenix cannot be switched to another conversation yet; the cross closes it. **Corner** says where the cards go, and **Time shown** how long each stays, not counting while the mouse is on it. At most three show at once, newest nearest the corner. People you blocked, messages sent with `@silent` and, while Phoenix is in front, the conversation you have open show none. **Try it** shows a card. Phoenix's own notifications still show.
 
 ## CommandPalette
 
@@ -302,15 +292,15 @@ Ctrl+Shift+P (or the keys you set on its page) opens a palette near the top of P
 
 ## Jumpscare
 
-Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpscare: the troll face grows over the whole window and shrinks away in 0.7 seconds while its song plays, at the volume you set (100 at first). Clicks go through it. **Try it** on its page shows one now. The face and song are Equicord's, downloaded once when it starts.
+Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpscare: the troll face grows over the whole window and shrinks away in 0.7 seconds while its song plays, at the **Volume** you set. Clicks go through it. **Try it** shows one now. The face and song are Equicord's, downloaded once.
 
 ## CursorBuddy
 
-A pet follows your mouse over Phoenix's window: Oneko the cat, who naps or scratches once it catches up, or with **Fatass Horse** on, the horse, who fades when the mouse is on it and wanders off after 9 seconds of it still. Speed, frame rate, the cat's fur and outline colours and the horse's size can be set. Clicks go through it. The sprites are the ones Equicord uses, downloaded when it starts. The horse does not shake the window, as Equicord's can.
+A pet follows your mouse over Phoenix's window. **Pet** is Oneko the cat, who naps or scratches once it catches up, or the Fatass Horse, who fades when the mouse is on it and wanders off after 9 seconds of it still. **Speed** sets how fast it runs; **Fur** and **Outline** colour the cat, and **Size**, **Fade near the mouse** and **Roam when the mouse is still** are the horse's. It sleeps once the mouse has been still for five minutes, or one with another window in front, and then costs nothing. Clicks go through it. The sprites are the ones Equicord uses, downloaded once. The horse does not shake the window, as Equicord's can.
 
 ## RelationshipNotifier
 
-Shows a notification when a friend, a friend request, a server or a group DM is gone. When Discord connects, it also compares what you have with what it saw last time and tells you what went while Discord was closed; more than three at once become one notification. Its settings page counts what it watches and lists the latest notices. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
+Shows a notification when a friend, a friend request, a server or a group DM is gone; switch off those you do not want to hear of. When Discord connects, it also compares what your account has with what it had last time and tells you what went while Discord was closed; more than three at once become one notification. Its page lists the latest under **Recent**. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
 
 ## NoProfileThemes
 
@@ -318,39 +308,39 @@ Other people's profiles are shown without their Nitro theme colours, in the plai
 
 ## FakeProfileThemes
 
-Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Primary and accent** (such as `#5865f2, #eb459e`), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
+Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. A profile with colours from Nitro keeps those. To set yours, pick **Primary** and **Accent** (or paste two such as `#5865f2,#eb459e` in either), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
 
 ## VoiceJoinMessages
 
-Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave. You can choose to see a count instead of names, to be told when you are in the channel too, and to list only some friends or leave some out. Vencord posts these in your DM with the friend; Phoenix has no such messages, so they are notifications and lines on the settings page. A friend already in voice when Discord started may be told about once, at their first change.
+Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave unless you switch **When they leave too** off. It says nothing while you are in the same channel unless you switch that on. **Only these people** are told of if you pick any, friends or not, and **Never these people** are not; **Ignore Voice Joins** in someone's menu adds them to the second. The page lists the latest under **Recent**. Vencord posts these in your DM with the friend; Phoenix has no such messages. A friend already in voice when Discord started may be told about once, at their first change.
 
 ## IRememberYou
 
-Keeps the names and IDs of your friends and of everyone in your DMs and group DMs, so you still have them if a friend, a DM or a server is lost. Nobody is forgotten; a new name replaces the old one. Its settings page lists them. Bots are left out unless you switch them on.
+Keeps the names and IDs of your friends and of everyone in your DMs and group DMs, so you still have them if a friend, a DM or a server is lost. Nobody is forgotten; a new name replaces the old one. Its page lists them, and finds them by name or ID. Bots are left out unless you switch **Bots too** on.
 
 ## Ghosted
 
-Counts the DMs whose last message is from the other person. Its settings page lists them, each with **Done** to take it off; answering takes it off by itself. Group DMs and bots are left out unless you switch them on, and you can list users never to count. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
+Counts the DMs whose last message is from the other person. Its page lists them, newest first, each with since when it waits and **Done** to take it off; answering takes it off by itself, and so does closing the DM. Group DMs and bots are left out unless you switch them on, and so is anybody under **Never count**, which **Ignore Unanswered DMs** in their menu adds them to. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
 
 ## ShowMeYourName
 
-The author line of a message shows the author's username in brackets after their display name or server nickname, as `Some One (someone)`. **Username first** writes `someone (Some One)`, and **Username only** shows just the username. A name that already is the username is left alone. A name it changes is drawn in the theme's name colour, without the author's own display name colours or effect.
+The author line of a message shows the author's username in brackets after their display name or server nickname, as `Some One (someone)`. **Show names as** can turn that round, as `someone (Some One)`, or show just the username. A name that already is the username is left alone. A name it changes is drawn in the theme's name colour, without the author's own display name colours or effect.
 
 ## CustomUserColors
 
-Draws the names of the users you list in colours you pick. **Users and colours** takes `who=#rrggbb` pairs separated by commas, where `who` is a user ID, a username or a display name; IDs are matched first. With **Over role colours** off, names that have a role colour keep it.
+Draws the names of people you pick in colours of your choice. **People** picks them by name, and **Colour Their Name** on anybody's menu picks them too; each then has a row to set their colour, and emptying it takes them off. With **Over role colours** off, names that have a role colour keep it.
 
 ## IrcColors
 
-Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness (%)** (10 to 90) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
+Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness** makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
 
 ## CustomTimestamps
 
-The time on a message's author line is written in a format you choose, such as `YYYY-MM-DD HH:mm:ss`. `YYYY` and `YY` are the year, `MMMM`, `MMM`, `MM` and `M` the month, `DD`, `D` and `Do` the day, `dddd` and `ddd` the weekday, `HH`, `H`, `hh` and `h` the hour, `mm` the minute, `ss` the second, `SSS` the millisecond, and `A` or `a` AM or PM. Text in `[brackets]` is kept as it is. An empty format leaves the time alone. The times beside the other messages of a group, shown when you hover them, are not changed.
+The time on a message's author line is written in one of eight ways you pick from, or in **My own format**. In that, `YYYY` and `YY` are the year, `MMMM`, `MMM`, `MM` and `M` the month, `DD`, `D` and `Do` the day, `dddd` and `ddd` the weekday, `HH`, `H`, `hh` and `h` the hour, `mm` the minute, `ss` the second, `SSS` the millisecond, and `A` or `a` AM or PM. Text in `[brackets]` is kept as it is. An empty format leaves the time alone. The times beside the other messages of a group, shown when you hover them, are not changed.
 
 ## Timezones
 
-After the time on a message's author line goes the time it was for its author, as `12:00 · 16:30 UTC+4:30`, for the users you give a time zone. **Users and time zones** takes `who=UTC+5:30` pairs separated by commas, where `who` is a user ID, a username or a display name. Zones are offsets from UTC, so summer time is not followed. **12-hour clock** writes their time as `4:30 PM`.
+After the time on a message's author line goes the time it was for its author, as `12:00 · 16:30`, with the weekday where their day is another. **People** picks who by name, and **Show Their Time** on anybody's menu picks them too; each then has a row to choose their time zone from, by country. Summer time is followed. The 12 or 24-hour clock is the one Discord uses.
 
 ## PinIcon
 
@@ -358,7 +348,7 @@ A 📌 goes after the name on the author line of a pinned message. Only the firs
 
 ## SilenceUsers
 
-Messages from the users you list under **Users** never show a notification, play a sound, or count toward unread and mention badges. They still show in chat.
+Messages from those under **People** never show a notification, play a sound, or count toward unread and mention badges. They still show in chat. Pick people by name, or with **Never Ping Me** on their own menu.
 
 ## OnePingPerDM
 
@@ -366,11 +356,11 @@ A DM or group DM notifies you for its first message, then stays quiet until you 
 
 ## VoiceChannelLog
 
-Logs who joins, leaves and moves between voice channels you can see, keeping the latest 1000 changes in each of the 100 most recently active channels while Discord is open. Its settings page lists the newest. A leave is logged only for someone the plugin saw in voice.
+Logs who joins, leaves and moves between voice channels you can see while Discord is open. Its page lists the latest 100 changes, newest first, of every server or only of those you pick under **Only in**. A leave is logged only for someone the plugin saw in voice.
 
 ## Husk
 
-Each message's menu gets **Husk**, which reacts to the message as you with the husk emoji from the Vencord server. Its page takes another emoji: a standard one, or a server's as `name:id`. Discord takes a server's emoji only from an account that may use it there, as with the picker. Vencord's choice of a same-named emoji from the current server is not there: the plugin API cannot list a server's emojis yet.
+Each message's menu gets **React With** and the husk emoji of the Vencord server, which reacts to the message with it as you. **Emoji** on its page takes another: a standard one, or a server's as `name:id`. Discord takes a server's emoji only from an account that may use it there, as with the picker.
 
 ## KeepCurrentChannel
 
@@ -378,7 +368,7 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 ## StickerBlocker
 
-**Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Both items show only on messages with a sticker (on every message in an older ProtonnCord). Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
+**Block Sticker** on the menu of a message with a sticker blocks it. Every message with a blocked sticker is then drawn without it, with a small line naming it. The same item unblocks them: while any are blocked it reads **Block or Unblock Sticker**, as a menu cannot say which are. The plugin's page lists the blocked ones, each with **Unblock**. Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
 
 ## CopyAttachmentLinks
 
@@ -386,15 +376,15 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 ## CopyFileContents
 
-**Copy File Contents** on the menu of a message with files copies what its first text file says, up to 1 MB. It shows on any message with files, and does nothing when none is text.
+**Copy File Contents** on the menu of a message with files copies what its text files say, up to 1 MB in all: one as it is, several each under its name. It reads UTF-8, UTF-16 and Windows' old Western encoding. It shows on any message with files, and does nothing when none is text.
 
 ## DownloadAllAttachments
 
-**Download All Attachments** on the menu of a message with files downloads them and asks where to save them. One file is saved as it is; several go in one ZIP archive. Up to 256 MB in all.
+**Download All Attachments** on the menu of a message with files downloads them and asks where to save them. One file is saved as it is; several go in one ZIP archive. Up to 192 MB is saved at once: files that do not fit in the archive, or could not be downloaded, are listed with their links in `Not downloaded.txt` in it.
 
 ## ZipPreview
 
-**Show ZIP Contents** on the menu of a message with files lists what its first ZIP archive holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and does nothing when none is a ZIP archive.
+**Show ZIP Contents** on the menu of a message with files lists what each ZIP archive in it holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and says so when none is a ZIP archive.
 
 ## GifPaste
 
@@ -414,23 +404,23 @@ Typing `:name` in the message box lists your favourite emojis that match first; 
 
 ## SaveFavoriteGIFs
 
-**Save All** on its settings page downloads every favourite GIF of yours and asks where to save them, in one ZIP archive, numbered latest first. `favorites.txt` in the archive lists every favourite's link, so one it could not download (gone from its host, or on a host it may not reach) is still there. Up to 184 MB in all.
+**Save All** on its settings page downloads every favourite GIF of yours and asks where to save them, in one ZIP archive, numbered latest first. The row counts them as they come, and **Stop** ends it with nothing saved. `favorites.txt` in the archive lists every favourite's link, so one it could not download (gone from its host, or on a host it may not reach) or that did not fit is still there. Up to 192 MB is saved at once.
 
 ## GuildPickerDumper
 
-**Download Emojis and Stickers** on a server's menu downloads the server's own emojis and stickers and asks where to save them, in one ZIP archive with an `emojis` and a `stickers` folder, each file named after the emoji or sticker. Animated ones are saved as GIFs.
+**Download Emojis and Stickers** on a server's menu downloads the server's own emojis and stickers and asks where to save them, in one ZIP archive with an `emojis` and a `stickers` folder, each file named after the emoji or sticker. Animated ones are saved as GIFs, or as WebP where Discord has no GIF of an emoji. Those that could not be downloaded are listed with their links in `Not downloaded.txt` in the archive.
 
 ## CustomRPC
 
-Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.
+Adds an activity of your own to your profile, such as Playing Something: a type, a name, two lines of text and the time since it started, or the time of day. **Buttons** are a label and a link each, up to two. **Pictures** takes a link to a picture on Discord, such as an attachment's, or with the ID of an application of your own the ID of one of its pictures. A **Streaming** activity needs the link of a Twitch channel or a YouTube video. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.
 
 ## RpcEditor
 
-Changes the type and text of the activities your profile shows: a game shown as Listening, a name of your own, details, state, image texts, a stream link, or no images or time. The edits are in `edits.json`, which **Edit** on the plugin's page opens in Notepad; saved changes apply within seconds. Each edit names the activity by its application ID, as in the original, or by its name. An empty field keeps the activity's own, `null` takes it away, and `:name:`, `:details:`, `:state:`, `:large_image:`, `:large_text:`, `:small_image:` and `:small_text:` put in the activity's own. The page lists the activities shown now, with their application IDs. The custom status is never changed.
+Changes what the activities on your profile are shown as. The page has a row for each one that runs or ran lately, which folds open on its type, name, two lines, time and pictures; a field left empty keeps the activity's own, and says what that is. **Its own lines** off hides what the activity says of itself, such as the file open in an editor. The activity's switch shows it as it is without losing the edit, and **Reset** clears the edit. In a field, `:name:`, `:details:`, `:state:`, `:large_image:`, `:large_text:`, `:small_image:` and `:small_text:` put in the activity's own, and `null` takes that text away. Edits belong to the activity's application, or to its name where it has none. The custom status is never changed.
 
 ## RpcStats
 
-Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **Count all time, not today** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
+Adds an activity, RPCStats by default, whose line counts the messages you have sent: **Today**, from local midnight, or **All time**, since the plugin started counting. Messages sent from any device count. **Reset** starts both counts again, and can be undone until the next message. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
 
 ## GameActivityToggle
 
@@ -442,15 +432,15 @@ A Spotify button beside the message box turns showing what you listen to on Spot
 
 ## Ingtoninator
 
-Adds "ington" to a random word of each message you send: "I want cheese" goes as "I wantington cheese". "I" and words ending in a, e, o, u or y are never picked, and a word ending in part of "ington" is finished instead. Words in links, code, mentions and emojis are left alone. A button beside the message box turns it on and off. Edits are left as typed.
+Adds "ington" to a random word of each message you send: "I want cheese" goes as "I wantington cheese". "I" and words ending in a, e, o, u or y are never picked, and a word ending in part of "ington" is finished instead. Words in links, code, mentions and emojis are left alone. A button beside the message box turns it on and off. Edits are left as typed, and so is a message with no room for it.
 
 ## OpenInApp
 
-Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
+Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off, or that this PC does not have, opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
 
 ## SongLink
 
-A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link's page does not list Apple Music or YouTube, so those links are rarely shown. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
+A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link gives no address for Apple Music, YouTube, YouTube Music and SoundCloud, so those open a search there for the song. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
 
 ## UnsuppressEmbeds
 
@@ -458,21 +448,21 @@ A message's menu gets **Suppress Embeds** when the message shows link embeds, wh
 
 ## ShowRolesInChat
 
-The author's highest role in the server goes after their name on the author line. **Hidden roles** takes role names or IDs, separated by commas, that are never shown; the next highest role is shown instead. Bots' roles are shown only with **Bots** on. A role is shown once Phoenix has loaded the author as a member, which it does for the messages on screen soon after a channel opens. The tag is plain text: Equicord's role icon and colour are not drawn.
+The author's highest role in the server goes after their name on the author line. **Hidden roles** is a list of role names that are never shown; the next highest role is shown instead. Roles whose name is only a line or a blank, and a bot's role named like the bot, are passed over. Bots' roles are shown only with **Bots** on. A role is shown once Phoenix has loaded the author as a member, which it does for the messages on screen soon after a channel opens. The tag is plain text: Equicord's role icon and colour are not drawn.
 
 ## MoreUserTags
 
-The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands), **Owner** for the server's owner, **Admin** for the Administrator permission, **Staff** for managing the server, channels or roles, **Mod** for managing messages or kicking or banning, **VC Mod** for moving, muting or deafening in voice, and **Chat Mod** for timing people out. Each tag's text can be changed; an empty text hides that tag, and with **Owner** hidden the owner gets no tag. Permissions are the server's, from `@everyone` and the author's roles; a channel's own overwrites are not counted. **Not on bots** leaves bots untagged, other than webhooks, and **Followed channels** also tags webhook messages that come from a followed channel. Discord's own **APP** tag is left as it is.
+The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands, nor messages from a followed channel), **Owner** for the server's owner, **Admin** for administrators, **Staff** for who manages the server, channels or roles, **Mod** for who manages messages, kicks or bans, **VC Mod** for who moves, mutes or deafens in voice, and **Chat Mod** for who times people out. Each tag's text can be changed; an empty one is no tag, and with none for the server's owner they get no other either. What counts is what the author's own roles allow in the server: not what everybody there may do, nor a channel's own overwrites. **Bots** can be left untagged, other than webhooks. Discord's own **APP** tag is left as it is.
 
 The same tag goes after people's names in a server's member list, unless **Member list** is off. Webhooks have no rows there. A long name, or one with a server tag beside it, can leave no room for the tag.
 
 ## PlatformIndicators
 
-A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words, not icons** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
+A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🕹️ a console. **Show devices as** can write Desktop, Mobile, Web or Console instead. Bots are left out. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
 
 ## ShowTimeoutDuration
 
-A timed-out member's row in a server's member list shows how long the timeout has left after their name, such as ⏳ 1h 29m, and counts down every half minute. Phoenix tells plugins of timeouts in the member list only, so their messages do not show it.
+A timed-out member's row in a server's member list shows how long the timeout has left after their name, such as ⏳ 1h 29m, and counts down. Phoenix tells plugins of timeouts in the member list only, so their messages do not show it.
 
 ## RoleColorEverywhere
 
@@ -480,11 +470,11 @@ An author's name that Phoenix draws without a colour is drawn in the colour of t
 
 ## NotificationVolume
 
-Discord's notification sounds play at the **Volume** you set, from 0 to 100 percent of their usual volume: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
+Discord's notification sounds play at the **Volume** you set, half of their usual one at first: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
 
 ## IgnoreCalls
 
-A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. List user IDs or the channel IDs of DMs and group DMs.
+A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. Pick people and group DMs by name, or people with **Ignore Calls** on their own menu.
 
 ## NoPendingCount
 
@@ -496,7 +486,7 @@ Replies you send do not ping the person you reply to. Mentions you write in the 
 
 ## ReplyPingControl
 
-Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. With **Every reply** off, only replies from the user IDs in **Always from** notify. Replies that ping you notify as before. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
+Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. **Replies from** is **Everyone** or **Only some people**, picked by name or with **Notify Me of Replies** on their own menu. Replies that ping you, and those in DMs, notify as before. In a server where Discord notifies you of all messages, both show. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
 
 ## RepeatMessages
 
@@ -508,15 +498,15 @@ A message's menu gets **Pin or Unpin**, which pins the message, or unpins it if 
 
 ## AtSomeone
 
-Each `@someone` in a message you send becomes a mention of someone in the conversation, picked at random. In a DM or group DM that is one of its other people; in a server, one of the members Discord has sent Phoenix, such as those in the member list of a channel you opened and people who wrote or typed. Bots are not picked. If nobody is known yet, `@someone` is sent as it is. `@someone` is not offered among Phoenix's mention suggestions.
+Each `@someone` in a message you send becomes a mention of someone in the conversation, picked at random, and nobody twice before everybody once. In a DM or group DM that is one of its other people; in a server, one of the members Discord has sent Phoenix, such as those in the member list of a channel you opened and people who wrote or typed. Bots are not picked. If nobody is known yet, `@someone` is sent as it is. `@someone` is not offered among Phoenix's mention suggestions.
 
 ## ScheduledMessages
 
-`/send-later` keeps a message and sends it in the same conversation later: `in` takes a length of time (`10m`, `1h30m`, `45s`) and `at` a time of day (`14:30`, today or tomorrow). The settings page lists what is waiting, each with **Cancel**, and `/scheduled-messages` shows the list. Messages wait in `scheduled.json` in the plugin's data folder, so they are sent after a restart too, at most three to one conversation in the same minute. A message for a conversation Secure Messaging protects is dropped: it would leave unencrypted.
+`/send-later` keeps a message and sends it in the same conversation later: `in` takes a length of time (`10m`, `1h30m`, `45s`) and `at` a time (`14:30`, `2:30pm`, `9am 24 Dec`), up to 30 days ahead. The settings page lists what is waiting, each with **Cancel**; click one to change **Message** or **Send at**. `/scheduled-messages` shows the list. Messages wait in `scheduled.json` in the plugin's data folder, so they are sent after a restart too, at most three to one conversation in the same minute. One whose time passed while Discord was closed is sent when it starts. If that was more than a day ago, or Discord does not take a message, it stays on the page as not sent, with **Send now**. So does one for a conversation Secure Messaging protects: it would leave unencrypted.
 
 ## FriendInvites
 
-`/create-friend-invite` makes a friend invite link and shows it in a window with **Copy link**. `/view-friend-invites` lists your invites with when each expires and how often it was used. `/revoke-friend-invites` revokes all of them, or only the one whose code you give.
+`/create-friend-invite` makes a friend invite link and shows it in a window with **Copy link**. `/view-friend-invites` lists your invites with when each expires and how often it was used. `/revoke-friend-invites` revokes all of them, or only the one whose code or link you give. FriendCodes does the same on its page.
 
 ## SpotifyShareCommands
 
@@ -524,15 +514,15 @@ Each `@someone` in a message you send becomes a mention of someone in the conver
 
 ## JumpTo
 
-A channel's menu and a message's menu get **Jump to First Message**, which moves the chat to the start of that conversation, and **Jump to Last Message**, which moves it to the newest message. A channel that is not open is opened there. Categories and voice channels have no messages, so nothing happens there.
+A message's menu gets **Jump to First Message**, which moves the chat to the start of the conversation, and **Jump to Last Message**, which moves it to the newest message.
 
 ## LastActive
 
-A channel's menu gets **Your Last Message**, and a message's menu **Author's Last Message**: each finds the newest message by that person in the conversation with Discord's search and moves the chat to it. Discord's search finds a message some seconds after it is sent.
+A channel's menu gets **Jump to My Last Message**, and a message's menu **Jump to Their Last Message**: each finds the newest message by that person in the conversation with Discord's search and moves the chat to it. Discord's search finds a message some seconds after it is sent.
 
 ## FindReply
 
-A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a small window says so. The plugin's page has two switches: count messages that mention the message's author, and replies to any of the author's messages.
+A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a window says so, with **Jump to Next Mention** when one of them mentions the message's author or replies to another message of theirs.
 
 ## FixImagesQuality
 
@@ -544,7 +534,7 @@ YouTube embeds play without ads: the host adds a script of its own to the player
 
 ## CopyProfileColors
 
-**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`: the form FakeProfileThemes' **Colours** takes. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; otherwise a window says so, as it does for a profile without colours.
+**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; a window says so where that is missing, or where the profile has no colours.
 
 ## CopyUserMediaUrls
 
@@ -552,23 +542,23 @@ YouTube embeds play without ads: the host adds a script of its own to the player
 
 ## IgnoreActivities
 
-Games and other activities you choose are left out of the presence Phoenix sends, so others do not see them. Hide every activity of a type (Playing, Streaming, Listening, Watching, Competing), or list names or application IDs under **Hidden activities**. The page lists the activities Phoenix sends now, each with a switch that adds it to the list or takes it off. The custom status is never hidden, and the account's **Activity Privacy** setting is not changed.
+Games and other activities you choose are left out of the presence Phoenix sends, so others do not see them. The page has a switch for each activity that runs or ran lately, and **Another** hides one by name before it ever runs. Hiding one hides whatever its application shows, under any name. **Hide every** hides all activities of a type: Playing, Streaming, Listening, Watching or Competing. The custom status is never hidden, and the account's **Activity Privacy** setting is not changed.
 
 ## FriendCodes
 
-The plugin's page lists your friend codes, Discord's friend invites, with when each expires and how often it was used. **Make** makes a new one, **Copy** copies a code's link, and **Revoke all** revokes them. The list is read once Discord has signed in, after each change, and every five minutes. The original puts this on the Add Friend page; Phoenix's is not mapped yet, so it is on the plugin's page.
+The plugin's page lists your friend codes, Discord's friend invites, with when each expires and how often it was used. **Make** makes a new one, **Copy** copies a code's link, **Revoke this code**, folded under each, revokes one, and **Revoke all** all of them. The list is read once Discord has signed in, whenever a button is pressed, and every quarter of an hour. The original puts this on the Add Friend page; Phoenix's is not mapped yet, so it is on the plugin's page.
 
 ## ViewIcons
 
-**View Avatar** and **View Banner** on a user's menu, and **View Icon** and **View Banner** on a server's, show the image large in a window, with **Open in browser** and **Copy link** for the full-size image, animated where it is. The window shows a still copy at 1024 pixels, fetched from Discord's CDN. A user's banner comes from their profile, so open it first. The original also makes avatars and banners in profiles clickable; Phoenix's profile is not mapped for clicks yet, so the menus are the way in.
+**View Avatar** and **View Banner** on a user's menu, and **View Icon** and **View Banner** on a server's, show the image large in a window, with **Open in Browser** and **Copy Link** for the full-size image, animated where it is. The window shows a still copy at 1024 pixels, fetched from Discord's CDN. A user's banner comes from their profile, so open it first. The original also makes avatars and banners in profiles clickable; Phoenix's profile is not mapped for clicks yet, so the menus are the way in.
 
 ## GithubRepos
 
-A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars and descriptions, and how many public repositories it has. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second and a half: when GitHub is slower, the list shows the next time the profile is opened. Answers are kept for an hour.
+A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars, and how many public repositories it has. **Descriptions** adds what each says it is. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second: when GitHub is slower, the list shows the next time the profile is opened. Answers are asked for again after an hour, and the old one shows until the new one is there.
 
 ## CustomSounds
 
-Plays sound files of your own in place of Phoenix's sounds. Each sound on the page has **Choose**, which opens a sound file (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB), and once one is chosen, the file's name and **Reset**. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
+Plays sound files of your own in place of Discord's. Pick a sound under **Replace a sound** and choose a sound file for it (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB). The page lists each sound that plays a file, with **Reset** to have Phoenix's again; picking the sound once more takes another file. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
 
 The sounds: New Message (`message1`), New Message in the channel you are reading (`message3`), Incoming Ring (`call_ringing`), and for voice and video Deafen, Undeafen, Mute, Unmute, Camera On, Camera Off, Voice Disconnected, PTT Activate, PTT Deactivate, User Join, User Leave, User Moved, Outgoing Ring, Stream Started, Stream Stopped, Viewer Join, Viewer Leave, Activity Start, Activity End, Activity User Join, Activity User Leave and Invited to Speak.
 
@@ -578,7 +568,7 @@ Pasting a link over selected text in the message box pastes the link in place of
 
 ## SplitLargeMessages
 
-A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
+A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart unless **Pause between parts** says otherwise. A part ends after a line end if that is past its middle, else after a space, and mid-word only when there is neither. A code block that goes on in the next part is closed and opened again. The first part replaces the message as you sent it, with its reply; the rest follow as new messages. A message with files is left to Discord. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
 
 ## MessageCompression
 
@@ -586,7 +576,7 @@ A message longer than Discord allows is sent compressed, so it fits, and message
 
 ## InvisibleChat
 
-The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your first password. Send it as usual. Messages with something hidden in them are shown with it opened underneath when one of your **Passwords** opens it, and with a lock line when none does; **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default passwords are the same too.
+The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your **Password**. Send it as usual. Messages with something hidden in them are shown with it opened underneath when that password or one under **Also open with** opens it, and with a lock line when none does; from then on **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default password is the same too.
 
 ## CopyRoleMention
 
@@ -598,33 +588,31 @@ The button beside the message box asks for a hidden message and the message ever
 
 ## InRole
 
-**View Members in Role** on a role's menu opens a window that lists the members who have the role, by name, or by ID where ProtonnCord has not seen the name. Phoenix only knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. So a large server's list is not complete. Equicord's `/inrole` command is not done yet.
+**View Members in Role** on a role's menu opens a window that lists the members who have the role, by name, or by ID where ProtonnCord has not seen the name. Phoenix only knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. So a large server's list is not complete. You are not listed yourself. Equicord's `/inrole` command is not done yet.
 
 ## Moyai
 
-Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count. **Volume** is from 0 to 100; **HD** plays the boom from a WAV file instead of the MP3; with **While Phoenix is behind** off, it booms only while Phoenix is the window in front. Bots and blocked users are left out unless you switch those off. The boom is Equicord's, fetched from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
+Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count; those of bots and people you blocked do not. With **While Discord is in the background** off, it booms only while Phoenix is the window in front. The boom is Equicord's, downloaded once from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
 
 ## Animalese
 
-Reads each short message sent to the conversation you have open out loud in an Animal Crossing voice: a sound a letter, "sh" and "th" as one, a letter repeated once, a pause for commas and question marks, and a rise at the end of a question. Messages with links, messages longer than **Longest message** (50 characters) and bots' are left out, and your own too if you switch **Your own messages** off. **Voice** is high, med, low or lowest; **Speed** and **Pitch** go from 0.5 to 1.5 and from 0.75 to 1.5. The letter sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Reads each short message sent to the conversation you have open out loud in an Animal Crossing voice: a sound a letter, "sh" and "th" as one, a letter repeated once, a pause for commas and question marks, and a rise at the end of a question. Set the **Voice**, its **Speed**, **Pitch** and **Volume**: each change is read out, to hear it. Messages with links, those longer than **Longest message** and those of bots and people you blocked are left out, and your own too if you switch **Your own messages** off. The letter sounds are Equicord's, downloaded once from its Equibored repository on GitHub.
 
 ## KeyboardSounds
 
-Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu!, not Opera GX** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Plays a sound for each key you press in Phoenix's window: Opera GX's clicks, or osu!'s, which also has its own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, downloaded once from its Equibored repository on GitHub.
 
 ## ServerInfo
 
-A server's menu gets **Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
+A server's menu gets **View Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
 
 ## CleanChannelName
 
-A server's channel list shows channel names without emoji and decoration: `🆕-product-updates` as `product-updates`, `📢 | Announcements` as `Announcements`, small capitals and full-width letters as plain ones. Voice channels and categories keep spaces between words; other channels get dashes. A name made only of emoji is left. The channels keep their names everywhere else, in the window title and in channel settings among them, and nothing is changed on Discord.
-
-A channel's menu gets **Keep Original Name**, which leaves that channel as it is, or cleans it again when it was kept. The plugin's page lists the kept channels by ID. A change shows from the next time Phoenix builds the list, which it does whenever something in it changes; switched off, the list goes back to Phoenix's names the same way.
+A server's channel list shows channel names without emoji and decoration: `🆕-product-updates` as `product-updates`, `📢 | Announcements` as `Announcements`, small capitals and full-width letters as plain ones. Voice channels and categories keep spaces between words; other channels get dashes. A name made only of emoji is left. **Keep Original Name** on a channel's menu leaves that channel as it is, and **Keep original names** on the plugin's page lists those channels. The channels keep their names everywhere else, in the window title and in channel settings among them, and nothing is changed on Discord.
 
 ## PermissionsViewer
 
-A server's menu gets **Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it. Channel overwrites are not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.
+A server's menu gets **View Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **View Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it, or that they own the server or are an administrator, who may do everything. What a channel overrides is not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.
 
 ## ImplicitRelationships
 
@@ -640,11 +628,11 @@ An author's pronouns go after their name on the author line, as their profile gi
 
 ## ShowBadgesInChat
 
-An author's profile badges go after their name on the author line as short names, at most three: Staff, Partner, HypeSquad Events, Bravery, Brilliance, Balance, Bug Hunter, Early Supporter, Active Developer, Nitro, Booster and the rest. **Nitro**, **Server boosting** and **Other badges** pick which are shown. As with UserMessagesPronouns, they come from the profile once Phoenix has loaded it. Equicord draws the badges' icons; here they are text.
+An author's profile badges go after their name on the author line as short names, at most three: Staff, Partner, HypeSquad Events, Bravery, Brilliance, Balance, Bug Hunter, Early Supporter, Active Developer, Nitro, Booster and the rest. **Nitro**, **Server boosting** and **Other badges** pick which are shown. As with UserMessagesPronouns, they come from the profile once you have opened it. Equicord draws the badges' icons; here they are text.
 
 ## FriendshipRanks
 
-A friend's profile shows the rank of the friendship under the bio, by how long you have been friends: Sprout, Blooming after a month, Burning after three, Fighter after six, Star after a year, Royal after two and Besties after five, each with Equicord's line about it. Equicord shows the rank as a badge..
+A friend's profile shows the rank of the friendship under the bio, and how long you have been friends: Sprout, Blooming after a month, Burning after three, Fighter after six, Star after a year, Royal after two and Besties after five. Equicord shows the rank as a badge.
 
 ## Experiments
 
@@ -652,19 +640,19 @@ User Settings lists Discord's staff-only pages under **Staff Only**: **Experimen
 
 ## BetterSessions
 
-Every ten minutes while Discord is open, the plugin reads the devices signed in to your account, and a device it has not seen before shows a notification: **New sign-in to your account**, with its system, app and rough place as Discord gives them. More than three at once share the third notification's count. The first check only learns the devices signed in then. It only reads the list: it never signs a device out. Vencord's plugin also names devices and lets you rename them on Discord's Devices page; that part is not ported.
+Every ten minutes while Discord is open, the plugin reads the devices signed in to your account, and a device it has not seen before shows a notification: **New sign-in to your account**, with its system, app and rough place as Discord gives them. More than three at once share the third notification's count. The first check of an account only learns the devices signed in then. It only reads the list: it never signs a device out. Vencord's plugin also names devices and lets you rename them on Discord's Devices page; that part is not ported.
 
 ## SecretRingTone
 
-Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`), which Phoenix otherwise plays only now and then. **Snow Halation** rings with that theme (`call_ringing_snow_halation`) instead. Phoenix's holiday ringtones are left as they are. The preview of Incoming Ring in **Settings → Notifications** plays it too.
+Incoming calls always ring with one of Discord's secret ringtones: Beat, which Phoenix otherwise plays only now and then, or the Snow Halation theme. Phoenix's holiday ringtones are left as they are. The preview of Incoming Ring in **Settings → Notifications** plays it too.
 
 ## AnonymiseFileNames
 
-The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **One name for every file** gives them all one name of your choosing, such as `image`, and **The time instead of letters** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
+The files you send get names that say nothing, and keep their extension (`.tar.gz` and the like whole). **File names** picks seven random letters and digits, the time each is sent, in milliseconds, or one name for all of them, such as `image`. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
 
 ## FixFileExtensions
 
-A file you send with a rare extension for a common format gets the common one, so Discord plays or shows it: `.jfif`, `.jpe`, `.bmp` and `.tif` become `.jpg`, `.oga`, `.aac` and `.wma` become `.ogg`, `.m4v`, `.mkv` and `.avi` become `.mp4`, `.m4b` becomes `.m4a`, `.qt` becomes `.mov`, `.ico` becomes `.png`, and the rest of Equicord's list. Only the name changes. As with AnonymiseFileNames, files upload when you send the message.
+A file you send with a rare extension for a common format gets the common one, so Discord plays or shows it: `.jfif`, `.jpe`, `.bmp` and `.tif` become `.jpg`, `.oga`, `.aac` and `.wma` become `.ogg`, `.m4v`, `.mkv` and `.avi` become `.mp4`, `.m4b` and `.m4r` become `.m4a`, `.qt` becomes `.mov`, `.ico` becomes `.png`, and most of the rest of Equicord's list. Only the name changes. As with AnonymiseFileNames, files upload when you send the message.
 
 ## AutoZipper
 
@@ -680,7 +668,7 @@ In a server's member list, the line under the name of someone listening to Spoti
 
 ## BetterActivities
 
-In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Spotify and Twitch first** is off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
+In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first, **Icons** and **List every activity** switch either off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
 
 ## ShowAllMessageButtons
 
@@ -692,11 +680,11 @@ A message's hover bar offers more quick reactions than Phoenix's three: up to **
 
 ## MessageColors
 
-A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code itself** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
+A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it, or with **Show the colour as** on **Coloured text** is itself drawn in it. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
 
 ## UrlHighlighter
 
-Links matching your patterns get a background colour. Patterns are separated by commas, and `*` stands for any run of characters, so `*github.com/*` matches every GitHub link; a pattern matches with or without `https://`. **Colour** takes a CSS colour such as `#faa61a`, and a six-digit code is made see-through so the link stays readable. A colour Phoenix cannot read shows a notice on the plugin's page.
+Links matching your patterns get a background colour. The settings page has a table of them: `github.com` matches every link it is part of, and with a `*`, which stands for any run of characters, a pattern is the whole link, such as `*.org/wiki/*`, with or without `https://`. **Colour** and **Strength** set what is drawn behind them.
 
 ## Checking the runtime
 

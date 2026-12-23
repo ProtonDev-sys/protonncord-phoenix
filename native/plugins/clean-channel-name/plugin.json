@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["lists", "menus", "settings", "storage"],
+  "capabilities": ["lists", "settings", "storage"],
   "permissions": { "discord": ["interface"], "account": ["conversations"] },
   "description": "Shows channel names in the channel list without emoji and decoration.",
   "authors": ["ProtonnCord"],
@@ -15,7 +15,7 @@
     "title": "CleanChannelName",
     "description": "Shows channel names in the channel list without emoji and decoration.",
     "items": [
-      {"kind": "input", "id": "kept", "title": "Leave as they are", "hint": "Channel IDs"}
+      {"kind": "input", "id": "kept", "title": "Keep original names", "shape": "channels", "menu": "Keep Original Name"}
     ]
   }
 }

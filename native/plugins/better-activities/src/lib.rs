@@ -30,7 +30,6 @@ const DESCRIPTION: &str = "Shows everything people are doing in the member list.
 const OPTIONS: &[Opt] = &[
     Opt::switch("icons", "Icons", "🎮 🎧 📺 🏆 📡", true),
     Opt::switch("all", "List every activity", "", true),
-    Opt::switch("special_first", "Spotify and Twitch first", "", true),
     Opt::switch("no_games", "Leave out games", "", false),
 ];
 
@@ -46,7 +45,6 @@ const COMPETING: u64 = 5;
 struct Choices {
     icons: bool,
     all: bool,
-    special_first: bool,
     no_games: bool,
 }
 
@@ -87,7 +85,7 @@ fn worded(activity: &Value) -> Option<String> {
     Some(format!("{verb} {name}"))
 }
 
-/// Spotify and Twitch, which Equicord puts first.
+/// Spotify and Twitch, which go first as in Equicord.
 fn special(activity: &Value) -> bool {
     let name = activity["name"].as_str().unwrap_or_default();
     (kind(activity) == Some(LISTENING) && name.eq_ignore_ascii_case("Spotify"))
@@ -107,10 +105,8 @@ fn shown(member: &Listed, choices: Choices) -> Shown {
         .copied()
         .filter(|activity| !(choices.no_games && kind(activity) == Some(PLAYING)))
         .collect();
-    if choices.special_first {
-        // A stable sort: the rest keep Discord's order.
-        kept.sort_by_key(|activity| !special(activity));
-    }
+    // A stable sort: the rest keep Discord's order.
+    kept.sort_by_key(|activity| !special(activity));
     let mut icons: Vec<&str> = Vec::new();
     for symbol in kept.iter().filter_map(|activity| icon(activity)) {
         if !icons.contains(&symbol) {
@@ -141,7 +137,6 @@ impl BetterActivities {
         Choices {
             icons: options.on("icons"),
             all: options.on("all"),
-            special_first: options.on("special_first"),
             no_games: options.on("no_games"),
         }
     }
@@ -161,6 +156,10 @@ impl Plugin for BetterActivities {
         let host = self.host;
         let logged = AtomicUsize::new(0);
         self.host.member_list()?.set(move |row| {
+            // Most people are doing nothing.
+            if !row.json.contains(r#""activities""#) || row.json.contains(r#""activities":[]"#) {
+                return None;
+            }
             let shown = shown(&listed(row.json)?, Self::choices(&options));
             if shown == Shown::default() {
                 return None;
@@ -202,7 +201,7 @@ mod tests {
     use protonncord_plugin_kit::member_list::Presence;
     use serde_json::json;
 
-    const DEFAULTS: Choices = Choices { icons: true, all: true, special_first: true, no_games: false };
+    const DEFAULTS: Choices = Choices { icons: true, all: true, no_games: false };
 
     fn doing(activities: Vec<Value>) -> Listed {
         Listed { presence: Some(Presence { status: "online".into(), client_status: Vec::new(), activities }), ..Listed::default() }
@@ -222,8 +221,6 @@ mod tests {
         let shown = shown(&member, DEFAULTS);
         assert_eq!(shown.icons.as_deref(), Some("🎧 🎮 📺"));
         assert_eq!(shown.line.as_deref(), Some("Listening to Spotify · Playing Chess · Watching Jazz"));
-        let plain = super::shown(&member, Choices { special_first: false, ..DEFAULTS });
-        assert_eq!(plain.line.as_deref(), Some("Playing Chess · Watching Jazz · Listening to Spotify"));
     }
 
     #[test]

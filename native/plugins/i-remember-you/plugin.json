@@ -15,10 +15,10 @@
     "title": "IRememberYou",
     "description": "Keeps the names of everyone you talk with.",
     "items": [
-      {"kind": "section", "title": "Remember"},
-      {"kind": "switch", "id": "friends", "title": "Friends", "checked": true},
-      {"kind": "switch", "id": "dms", "title": "People in your DMs", "checked": true},
-      {"kind": "switch", "id": "bots", "title": "Bots", "checked": false}
+      {"kind": "switch", "id": "bots", "title": "Bots too", "checked": false},
+      {"kind": "section", "title": "Remembered"},
+      {"kind": "input", "id": "find", "title": "", "hint": "Search by name or ID", "search": true},
+      {"kind": "text", "title": "Nobody yet"}
     ]
   }
 }

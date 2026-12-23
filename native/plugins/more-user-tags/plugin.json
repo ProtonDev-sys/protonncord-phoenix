@@ -13,20 +13,18 @@
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "MoreUserTags",
-    "description": "Tags webhooks, server owners, admins and moderators on their messages and in the member list.",
+    "description": "Tags webhooks, server owners, admins and moderators beside their names.",
     "items": [
+      {"kind": "switch", "id": "member_list", "title": "Member list", "checked": true},
+      {"kind": "choice", "id": "skip_bots", "title": "Bots", "options": ["Tagged", "Not tagged"], "chosen": 0},
       {"kind": "section", "title": "Tags"},
-      {"kind": "input", "id": "webhook", "title": "Webhook", "hint": "No tag", "value": "Webhook"},
-      {"kind": "input", "id": "owner", "title": "Owner", "hint": "No tag", "value": "Owner"},
-      {"kind": "input", "id": "admin", "title": "Admin", "hint": "No tag", "value": "Admin"},
-      {"kind": "input", "id": "staff", "title": "Staff", "subtitle": "Manages the server, channels or roles", "hint": "No tag", "value": "Staff"},
-      {"kind": "input", "id": "mod", "title": "Mod", "subtitle": "Manages messages, kicks or bans", "hint": "No tag", "value": "Mod"},
-      {"kind": "input", "id": "voice_mod", "title": "VC Mod", "subtitle": "Moves, mutes or deafens in voice", "hint": "No tag", "value": "VC Mod"},
-      {"kind": "input", "id": "chat_mod", "title": "Chat Mod", "subtitle": "Times people out", "hint": "No tag", "value": "Chat Mod"},
-      {"kind": "section", "title": "Who"},
-      {"kind": "switch", "id": "skip_bots", "title": "Not on bots", "checked": false},
-      {"kind": "switch", "id": "followed", "title": "Followed channels", "checked": false},
-      {"kind": "switch", "id": "member_list", "title": "Member list", "checked": true}
+      {"kind": "input", "id": "webhook", "title": "Webhooks", "hint": "No tag", "value": "Webhook"},
+      {"kind": "input", "id": "owner", "title": "Server owner", "hint": "No tag", "value": "Owner"},
+      {"kind": "input", "id": "admin", "title": "Administrators", "hint": "No tag", "value": "Admin"},
+      {"kind": "input", "id": "staff", "title": "Manages the server, channels or roles", "hint": "No tag", "value": "Staff"},
+      {"kind": "input", "id": "mod", "title": "Manages messages, kicks or bans", "hint": "No tag", "value": "Mod"},
+      {"kind": "input", "id": "voice_mod", "title": "Moves, mutes or deafens in voice", "hint": "No tag", "value": "VC Mod"},
+      {"kind": "input", "id": "chat_mod", "title": "Times people out", "hint": "No tag", "value": "Chat Mod"}
     ]
   }
 }

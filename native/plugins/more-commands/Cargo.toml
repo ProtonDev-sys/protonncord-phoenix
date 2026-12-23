@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 protoncord-phoenix-api.workspace = true
+protonncord-plugin-kit.workspace = true

@@ -6,13 +6,22 @@ use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::header::{Decoration, Headed, headed};
+use protonncord_plugin_kit::{
+    header::{Decoration, Headed, headed},
+    saved::take_over,
+};
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::switch("username_first", "Username first", "username (Display Name)", false),
-    Opt::switch("username_only", "Username only", "", false),
-];
+const NAME_FIRST: &str = "Display Name (username)";
+const USERNAME_FIRST: &str = "username (Display Name)";
+const USERNAME_ONLY: &str = "username";
+
+const OPTIONS: &[Opt] = &[Opt::choice("show", "Show names as", "", &[NAME_FIRST, USERNAME_FIRST, USERNAME_ONLY], NAME_FIRST)];
+
+/// What the two switches of an earlier version come to.
+fn switched(first: bool, only: bool) -> Option<&'static str> {
+    if only { Some(USERNAME_ONLY) } else { first.then_some(USERNAME_FIRST) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -44,18 +53,20 @@ struct ShowMeYourName {
 
 impl ShowMeYourName {
     fn mode(options: &Options) -> Mode {
-        if options.on("username_only") {
-            Mode::UsernameOnly
-        } else if options.on("username_first") {
-            Mode::UsernameFirst
-        } else {
-            Mode::NameFirst
+        match options.text("show").as_str() {
+            USERNAME_ONLY => Mode::UsernameOnly,
+            USERNAME_FIRST => Mode::UsernameFirst,
+            _ => Mode::NameFirst,
         }
     }
 }
 
 impl Plugin for ShowMeYourName {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "show", &["username_first", "username_only"], |old| {
+            let on = |id| old.on(id) == Some(true);
+            switched(on("username_first"), on("username_only")).map(|show| ("show", show.to_owned())).into_iter().collect()
+        });
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -110,6 +121,12 @@ mod tests {
         assert_eq!(shown(&line("someone", "Some One"), Mode::NameFirst).as_deref(), Some("Some One (someone)"));
         assert_eq!(shown(&line("someone", "Some One"), Mode::UsernameFirst).as_deref(), Some("someone (Some One)"));
         assert_eq!(shown(&line("someone", "Some One"), Mode::UsernameOnly).as_deref(), Some("someone"));
+    }
+
+    #[test]
+    fn the_switches_of_before_are_taken_over() {
+        assert_eq!((switched(false, false), switched(true, false)), (None, Some(USERNAME_FIRST)));
+        assert_eq!((switched(false, true), switched(true, true)), (Some(USERNAME_ONLY), Some(USERNAME_ONLY)));
     }
 
     #[test]

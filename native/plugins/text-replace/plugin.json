@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 8,
   "enabled": false,
-  "capabilities": ["send", "settings", "storage", "desktop", "tasks"],
-  "permissions": { "messages": ["rewrite"], "desktop": ["edit"] },
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
   "description": "Replaces text in the messages you send, by your own rules.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Customisation", "Utility"],
@@ -15,8 +15,8 @@
     "title": "TextReplace",
     "description": "Replaces text in the messages you send, by your own rules.",
     "items": [
-      {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": true},
-      {"kind": "button", "id": "edit", "title": "rules.json", "label": "Edit rules"}
+      {"kind": "input", "id": "rules", "title": "", "value": "", "shape": "table Find, or /regex/g|Replace with|Only in messages with"},
+      {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": true}
     ]
   }
 }

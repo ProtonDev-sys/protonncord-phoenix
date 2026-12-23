@@ -1,35 +1,32 @@
 //! IRememberYou: Equicord's plugin of the same name for Phoenix. Keeps
 //! everyone you talk with in DMs and group DMs, and your friends, in the
 //! plugin's storage, so their names and IDs are still there if a friend,
-//! a DM or the account itself is lost.
+//! a DM or the account itself is lost. The page finds them by name or ID.
 
 use protoncord_phoenix_api::{
     EVENT_MESSAGE_CREATE, EVENT_READY, Event, Host, LogLevel, NAMED_CHANNEL, NAMED_USER, PcStr, Plugin, Status,
-    TaskHandle, TimerAction, event_bit, export_plugin,
+    event_bit, export_plugin,
     options::{Opt, Options, Row},
 };
-use protonncord_plugin_kit::{Named, local_time, user_name};
+use protonncord_plugin_kit::{Named, local_time, soon::Soon, user_name};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Remember", ""),
-    Opt::switch("friends", "Friends", "", true),
-    Opt::switch("dms", "People in your DMs", "", true),
-    Opt::switch("bots", "Bots", "", false),
-];
+const OPTIONS: &[Opt] = &[Opt::switch("bots", "Bots too", "", false)];
 
 const NAMESPACE: &str = "people";
-/// The most people listed on the settings page.
-const SHOWN: usize = 30;
+/// The most people listed on the settings page at once: a page has at most
+/// 256 rows.
+const SHOWN: usize = 200;
+/// How long after somebody new they are saved, with those who came after.
+const DELAY: Duration = Duration::from_secs(5);
+/// The search bar's ID.
+const FIND: &str = "find";
 
 /// Someone remembered.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,7 +35,8 @@ struct Person {
     username: String,
     /// "Friend", "DM" or a group's name.
     via: String,
-    /// When they were last seen, as the local clock showed it.
+    /// When they were first seen under this name, as the local clock showed
+    /// it.
     seen: String,
 }
 
@@ -55,8 +53,48 @@ impl Person {
 
     fn row(&self, id: u64) -> Row {
         let username = if self.username.is_empty() || self.username == self.name { String::new() } else { format!(" · @{}", self.username) };
-        Row::Text { title: format!("{}{username}", self.name), subtitle: format!("{} · ID {id} · {}", self.via, self.seen) }
+        Row::Text { title: format!("{}{username}", self.name), subtitle: format!("{} · ID {id}", self.via) }
     }
+
+    /// Whether a search for `wanted`, in small letters, finds them.
+    fn is_found(&self, id: u64, wanted: &str) -> bool {
+        wanted.is_empty()
+            || self.name.to_lowercase().contains(wanted)
+            || self.username.to_lowercase().contains(wanted.trim_start_matches('@'))
+            || id.to_string().contains(wanted)
+    }
+}
+
+/// The search bar, and under it how many people it finds and those, by
+/// name.
+fn listed(people: &BTreeMap<u64, Person>, query: &str) -> Vec<Row> {
+    let wanted = query.trim().to_lowercase();
+    let mut found: Vec<(&u64, &Person)> = people.iter().filter(|(id, person)| person.is_found(**id, &wanted)).collect();
+    found.sort_by_key(|(_, person)| person.name.to_lowercase());
+    let text = |title: String| Row::Text { title, subtitle: String::new() };
+    let mut rows = vec![
+        Row::Section { title: "Remembered".into(), subtitle: String::new() },
+        Row::Field {
+            id: FIND.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            value: query.to_owned(),
+            hint: "Search by name or ID".into(),
+            search: true,
+        },
+        text(match found.len() {
+            0 if people.is_empty() => "Nobody yet".to_owned(),
+            0 => "Nobody by that name".to_owned(),
+            1 => "1 person".to_owned(),
+            count => format!("{count} people"),
+        }),
+    ];
+    let more = found.len().saturating_sub(SHOWN);
+    rows.extend(found.into_iter().take(SHOWN).map(|(&id, person)| person.row(id)));
+    if more > 0 {
+        rows.push(text(format!("And {more} more")));
+    }
+    rows
 }
 
 /// Folds what is known now into what was remembered: a new name replaces
@@ -88,21 +126,30 @@ struct Shared {
     people: Mutex<BTreeMap<u64, Person>>,
     /// Who changed since the last save.
     changed: Mutex<Vec<u64>>,
-    dirty: AtomicBool,
+    saving: Soon,
+    /// What the search bar has.
+    query: Mutex<String>,
 }
 
 impl Shared {
-    fn event(&self, event: &Event<'_>) {
+    fn people(&self) -> MutexGuard<'_, BTreeMap<u64, Person>> {
+        self.people.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn event(self: &Arc<Self>, event: &Event<'_>) {
         match event.kind {
             EVENT_READY => self.ready(),
-            EVENT_MESSAGE_CREATE if event.guild == 0 && self.options.on("dms") => {
+            EVENT_MESSAGE_CREATE if event.guild == 0 && event.user != event.account => {
                 let message: Value = serde_json::from_str(event.json).unwrap_or(Value::Null);
-                if event.user == event.account || (message["author"]["bot"].as_bool() == Some(true) && !self.options.on("bots")) {
+                if message["author"]["bot"].as_bool() == Some(true) && !self.options.on("bots") {
                     return;
                 }
                 let Some(name) = user_name(&message["author"]) else { return };
                 let username = message["author"]["username"].as_str().unwrap_or_default().to_owned();
-                self.take(event.user, Person { name: name.to_owned(), username, via: "DM".into(), seen: local_time() });
+                if self.take(event.user, Person { name: name.to_owned(), username, via: "DM".into(), seen: local_time() }) {
+                    let shared = Arc::clone(self);
+                    self.saving.ask(move || shared.save());
+                }
             }
             _ => {}
         }
@@ -115,55 +162,54 @@ impl Shared {
         let channels = events.list(NAMED_CHANNEL).map(|json| Named::parse_list(&json)).unwrap_or_default();
         let now = local_time();
         let person = |user: &Named, via: &str| Person { name: user.shown("User"), username: user.username.clone(), via: via.to_owned(), seen: now.clone() };
-        if self.options.on("friends") {
-            for user in users.iter().filter(|user| user.kind == 1) {
-                self.take(user.id, person(user, "Friend"));
-            }
+        for user in users.iter().filter(|user| user.kind == 1) {
+            self.take(user.id, person(user, "Friend"));
         }
-        if self.options.on("dms") {
-            for channel in &channels {
-                let via = if channel.kind == 3 { channel.shown("Group") } else { "DM".to_owned() };
-                for &recipient in &channel.recipients {
-                    let Some(user) = events.lookup(NAMED_USER, recipient).ok().and_then(|json| Named::parse(&json)) else { continue };
-                    if user.bot && !self.options.on("bots") {
-                        continue;
-                    }
-                    self.take(recipient, person(&user, &via));
+        for channel in &channels {
+            let via = if channel.kind == 3 { channel.shown("Group") } else { "DM".to_owned() };
+            for &recipient in &channel.recipients {
+                let Some(user) = events.lookup(NAMED_USER, recipient).ok().and_then(|json| Named::parse(&json)) else { continue };
+                if user.bot && !self.options.on("bots") {
+                    continue;
                 }
+                self.take(recipient, person(&user, &via));
             }
         }
-        let count = self.people.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let count = self.people().len();
         self.host.log(LogLevel::INFO, &format!("remembers {count} people"));
         self.save();
     }
 
-    fn take(&self, id: u64, person: Person) {
-        let mut people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
-        if remember(&mut people, id, person) {
+    /// Remembers a person. Returns whether that was anything new.
+    fn take(&self, id: u64, person: Person) -> bool {
+        let new = remember(&mut self.people(), id, person);
+        if new {
             self.changed.lock().unwrap_or_else(PoisonError::into_inner).push(id);
-            self.dirty.store(true, Ordering::Release);
         }
+        new
     }
 
     /// Saves who changed, and shows them.
     fn save(&self) {
-        if !self.dirty.swap(false, Ordering::AcqRel) {
+        let changed = std::mem::take(&mut *self.changed.lock().unwrap_or_else(PoisonError::into_inner));
+        if changed.is_empty() {
             return;
         }
-        let changed = std::mem::take(&mut *self.changed.lock().unwrap_or_else(PoisonError::into_inner));
-        let people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
+        let records: Vec<(u64, String)> = {
+            let people = self.people();
+            changed.iter().filter_map(|id| Some((*id, people.get(id)?.to_json()))).collect()
+        };
         let saved = (|| {
             let mut write = self.host.storage()?.begin_write(NAMESPACE)?;
-            for id in &changed {
-                if let Some(person) = people.get(id) {
-                    write.put(id.to_string(), person.to_json())?;
-                }
+            for (id, record) in &records {
+                write.put(id.to_string(), record)?;
             }
             write.commit()
         })();
-        drop(people);
         if let Err(status) = saved {
             self.host.log(LogLevel::WARN, &format!("could not save who was remembered: status {status}"));
+            // They are saved with whoever changes next.
+            self.changed.lock().unwrap_or_else(PoisonError::into_inner).extend(changed);
         }
         self.show();
     }
@@ -177,37 +223,29 @@ impl Shared {
                 people.insert(id, person);
             }
         }
-        *self.people.lock().unwrap_or_else(PoisonError::into_inner) = people;
+        *self.people() = people;
         Ok(())
     }
 
     fn show(&self) {
-        let people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut rows = vec![
-            Row::Section { title: "Remembered".into(), subtitle: String::new() },
-            Row::Text {
-                title: match people.len() {
-                    0 => "Nobody yet".to_owned(),
-                    1 => "1 person".to_owned(),
-                    count => format!("{count} people"),
-                },
-                subtitle: String::new(),
-            },
-        ];
-        let mut sorted: Vec<(&u64, &Person)> = people.iter().collect();
-        sorted.sort_by_key(|(_, person)| person.name.to_lowercase());
-        rows.extend(sorted.into_iter().take(SHOWN).map(|(&id, person)| person.row(id)));
-        if people.len() > SHOWN {
-            rows.push(Row::Text { title: format!("And {} more", people.len() - SHOWN), subtitle: String::new() });
-        }
-        drop(people);
+        let query = self.query.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let rows = listed(&self.people(), &query);
         let _ = self.options.set_extra(rows);
+    }
+
+    fn setting(&self, id: &str, value: u8) {
+        if id != FIND {
+            let _ = self.options.handle(id, value);
+            return;
+        }
+        let typed = self.options.settings().input_text(FIND, 0).unwrap_or_default();
+        *self.query.lock().unwrap_or_else(PoisonError::into_inner) = typed.chars().filter(|letter| !letter.is_control()).take(80).collect();
+        self.show();
     }
 }
 
 struct IRememberYou {
     shared: Arc<Shared>,
-    timer: Option<TaskHandle>,
 }
 
 impl Plugin for IRememberYou {
@@ -217,9 +255,10 @@ impl Plugin for IRememberYou {
             options: Options::load(host, OPTIONS)?,
             people: Mutex::new(BTreeMap::new()),
             changed: Mutex::new(Vec::new()),
-            dirty: AtomicBool::new(false),
+            saving: Soon::new(host, DELAY),
+            query: Mutex::default(),
         };
-        Ok(Self { shared: Arc::new(shared), timer: None })
+        Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -233,21 +272,13 @@ impl Plugin for IRememberYou {
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         let events = Arc::clone(shared);
         let kinds = event_bit(EVENT_READY) | event_bit(EVENT_MESSAGE_CREATE);
-        shared.host.events()?.subscribe(kinds, move |event| events.event(event))?;
-        // New people are saved and shown within seconds.
-        let saving = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(Duration::from_secs(5), Duration::from_secs(5), move || {
-            saving.save();
-            TimerAction::Continue
-        })?);
-        Ok(())
+        shared.host.events()?.subscribe(kinds, move |event| events.event(event))
     }
 
     fn stop(&mut self) -> Result<(), Status> {
         if let Ok(events) = self.shared.host.events() {
             let _ = events.unsubscribe();
         }
-        self.timer = None;
         self.shared.save();
         Ok(())
     }
@@ -258,7 +289,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() } {
-            let _ = shared.options.handle(id, value);
+            shared.setting(id, value);
         }
     });
 }
@@ -299,6 +330,24 @@ mod tests {
         assert_eq!(Person::from_json(ann.to_json().as_bytes()), Some(ann.clone()));
         let Row::Text { title, subtitle } = ann.row(40) else { panic!("not a text row") };
         assert_eq!(title, "Ann · @ann1");
-        assert_eq!(subtitle, "DM · ID 40 · 12:00, 5 Dec");
+        assert_eq!(subtitle, "DM · ID 40");
+    }
+
+    #[test]
+    fn a_search_finds_by_name_username_and_id() {
+        let people = BTreeMap::from([(140, person("Bo", "bo1")), (250, person("Ann", "ann1")), (260, person("Cy", "cyann"))]);
+        let found = |query: &str| {
+            let titles = |row: Row| if let Row::Text { title, .. } = row { Some(title) } else { None };
+            listed(&people, query).into_iter().filter_map(titles).collect::<Vec<_>>()
+        };
+        assert_eq!(found(""), ["3 people", "Ann · @ann1", "Bo · @bo1", "Cy · @cyann"]);
+        assert_eq!(found("ANN "), ["2 people", "Ann · @ann1", "Cy · @cyann"]);
+        assert_eq!(found("@bo1"), ["1 person", "Bo · @bo1"]);
+        assert_eq!(found("250"), ["1 person", "Ann · @ann1"]);
+        assert_eq!(found("zed"), ["Nobody by that name"]);
+        let many: BTreeMap<u64, Person> = (1..=300).map(|id| (id, person("Ann", "ann"))).collect();
+        assert!(listed(&many, "").len() <= 250);
+        let Some(Row::Text { title, .. }) = listed(&many, "").pop() else { panic!("not a text row") };
+        assert_eq!(title, "And 100 more");
     }
 }

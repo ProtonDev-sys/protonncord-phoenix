@@ -10,7 +10,7 @@ use protonncord_plugin_kit::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TITLE: &str = "ShowSongName";
-const DESCRIPTION: &str = "Shows the song someone listens to in the member list, not just Spotify.";
+const DESCRIPTION: &str = "Names the song people are listening to in the member list.";
 
 /// Discord's activity types: a custom status, and listening.
 const CUSTOM: u64 = 4;
@@ -51,6 +51,10 @@ impl Plugin for ShowSongName {
         let host = self.host;
         let shown = AtomicUsize::new(0);
         self.host.member_list()?.set(move |row| {
+            // Most people are doing nothing.
+            if !row.json.contains(r#""type":2"#) {
+                return None;
+            }
             let line = song_line(&listed(row.json)?)?;
             if shown.fetch_add(1, Ordering::Relaxed) < 3 {
                 host.log(LogLevel::INFO, &format!("showed a song \"{line}\""));

@@ -15,9 +15,7 @@
     "title": "GithubRepos",
     "description": "Shows the most starred repositories of a profile's GitHub account under its bio.",
     "items": [
-      {"kind": "section", "title": "Under the bio"},
-      {"kind": "switch", "id": "descriptions", "title": "Descriptions", "checked": true},
-      {"kind": "switch", "id": "count", "title": "Repository count", "checked": true}
+      {"kind": "switch", "id": "descriptions", "title": "Descriptions", "checked": true}
     ]
   }
 }

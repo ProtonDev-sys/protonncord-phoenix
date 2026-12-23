@@ -1,10 +1,11 @@
 //! RevealAllSpoilers: Equicord's plugin of the same name for Phoenix.
 //! Reveal Spoilers on a message's menu draws its text spoilers revealed;
 //! Reveal Spoilers in Chat does it for every message in the conversation up
-//! to then. Both last until Phoenix restarts.
+//! to then. Both last until Phoenix restarts, and are on the menu once a
+//! message with spoiler bars was drawn.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status,
+    Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Shown, Status,
     export_plugin,
     options::{Opt, Options},
 };
@@ -15,7 +16,10 @@ use protonncord_plugin_kit::{
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -23,7 +27,6 @@ const MESSAGE: &str = "message";
 const CHAT: &str = "chat";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Menu items", ""),
     Opt::switch(MESSAGE, "Reveal Spoilers", "", true),
     Opt::switch(CHAT, "Reveal Spoilers in Chat", "", true),
 ];
@@ -85,23 +88,38 @@ impl Revealed {
     }
 }
 
-/// The renderer's answer for the message described by `json`.
-fn answer(revealed: &Revealed, json: &str) -> Option<String> {
-    let message = message(json)?;
-    if !revealed.covers(message.id, message.channel) {
+/// The renderer's answer for the message `id` in `channel`, described by
+/// `json`.
+fn answer(revealed: &Revealed, id: u64, channel: u64, json: &str) -> Option<String> {
+    if !revealed.covers(id, channel) {
         return None;
     }
-    Change::content(reveal(&message.content)?).answer()
+    Change::content(reveal(&message(json)?.content)?).answer()
 }
 
 struct Shared {
     host: Host,
     options: Options,
     revealed: RwLock<Revealed>,
+    /// Whether any message drawn had spoiler bars.
+    any: AtomicBool,
 }
 
 impl Shared {
+    fn render(&self, shown: &Shown<'_>) -> Option<String> {
+        if !shown.json.contains("||") {
+            return None;
+        }
+        if !self.any.swap(true, Ordering::Relaxed) {
+            self.show_items();
+        }
+        answer(&self.revealed.read().unwrap_or_else(PoisonError::into_inner), shown.message, shown.channel, shown.json)
+    }
+
     fn show_items(&self) {
+        if !self.any.load(Ordering::Relaxed) {
+            return;
+        }
         let mut items = Vec::new();
         if self.options.on(MESSAGE) {
             items.push(MenuItem {
@@ -148,7 +166,7 @@ struct RevealAllSpoilers {
 
 impl Plugin for RevealAllSpoilers {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, options: Options::load(host, OPTIONS)?, revealed: RwLock::default() };
+        let shared = Shared { host, options: Options::load(host, OPTIONS)?, revealed: RwLock::default(), any: AtomicBool::new(false) };
         Ok(Self { shared: Arc::new(shared) })
     }
 
@@ -160,11 +178,9 @@ impl Plugin for RevealAllSpoilers {
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         let render = Arc::clone(shared);
-        shared.host.render()?.set(move |shown| answer(&render.revealed.read().unwrap_or_else(PoisonError::into_inner), shown.json))?;
+        shared.host.render()?.set(move |shown| render.render(shown))?;
         let menu = Arc::clone(shared);
-        shared.host.menus()?.set_handler(move |click| menu.clicked(click))?;
-        shared.show_items();
-        Ok(())
+        shared.host.menus()?.set_handler(move |click| menu.clicked(click))
     }
 }
 
@@ -212,7 +228,8 @@ mod tests {
         assert!(!revealed.covers(101, 2));
         assert!(!revealed.covers(6, 3));
         let json = r#"{"id":"5","channel_id":"9","author":{"id":"3"},"content":"||x||"}"#;
-        assert_eq!(answer(&revealed, json).as_deref(), Some(r#"{"content":"x"}"#));
+        assert_eq!(answer(&revealed, 5, 9, json).as_deref(), Some(r#"{"content":"x"}"#));
+        assert_eq!(answer(&revealed, 6, 9, json), None);
     }
 
     #[test]

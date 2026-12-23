@@ -15,7 +15,7 @@
     "title": "UnitConverter",
     "description": "Converts amounts into your own units, under the message.",
     "items": [
-      {"kind": "switch", "id": "metric", "title": "I use metric", "checked": false}
+      {"kind": "choice", "id": "metric", "title": "Convert to", "options": ["Imperial", "Metric"], "chosen": 1}
     ]
   }
 }

@@ -66,6 +66,9 @@ pub(crate) type Decorator = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + 
 
 struct Registered {
     owner: u64,
+    /// The plugin's ID. Plugins are asked in its order, so what two of them
+    /// make of the same line does not depend on which started first.
+    plugin: String,
     decorate: Arc<Decorator>,
 }
 
@@ -107,13 +110,14 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// of `r9` (4th arg, 0.1.x).
 static ROW_CONTEXT_IN_R8: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn set_decorator(owner: u64, decorate: Option<Decorator>) {
+pub(crate) fn set_decorator(owner: u64, plugin: &str, decorate: Option<Decorator>) {
     let mut decorators = DECORATORS.write().unwrap_or_else(PoisonError::into_inner);
     let had = decorators.iter().any(|entry| entry.owner == owner);
     decorators.retain(|entry| entry.owner != owner);
     let set = decorate.is_some();
     if let Some(decorate) = decorate {
-        decorators.push(Registered { owner, decorate: Arc::new(decorate) });
+        decorators.push(Registered { owner, plugin: plugin.to_owned(), decorate: Arc::new(decorate) });
+        decorators.sort_by(|a, b| a.plugin.cmp(&b.plugin));
     }
     ACTIVE.store(!decorators.is_empty(), Ordering::Release);
     drop(decorators);
@@ -136,7 +140,7 @@ pub(crate) fn revoke(owner: u64) {
         .iter()
         .any(|entry| entry.owner == owner);
     if had {
-        set_decorator(owner, None);
+        set_decorator(owner, "", None);
     }
 }
 
@@ -1353,6 +1357,7 @@ struct Decoration {
 }
 
 /// Asks each decorator in turn, each told the name the one before it left.
+/// The first colour given stays, and the last line under the name.
 fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
     let mut name = question.name.clone();
     let mut name_changed = false;
@@ -1369,22 +1374,14 @@ fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
             name = text;
             name_changed = true;
         }
-        if let Some(rgb) = output.color.as_deref().and_then(parse_color)
-            && Some(rgb) != question.color
-        {
-            color = Some(rgb);
-        }
+        color = color.or_else(|| output.color.as_deref().and_then(parse_color));
         if let Some(text) = output.subtitle {
             subtitle = Some(line(&text, MAX_SUBTITLE).unwrap_or_default());
         }
-        for tag in output.tags {
-            if tags.len() < MAX_TAGS
-                && let Some(tag) = line(&tag, MAX_TAG)
-            {
-                tags.push(tag);
-            }
-        }
+        tags.push(output.tags.iter().filter_map(|tag| line(tag, MAX_TAG)).collect());
     }
+    let color = color.filter(|&rgb| Some(rgb) != question.color);
+    let tags = crate::header::share_tags(&tags, MAX_TAGS);
     let name = (name_changed || !tags.is_empty()).then(|| {
         let mut shown = name;
         for tag in &tags {

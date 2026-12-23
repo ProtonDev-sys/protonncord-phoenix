@@ -15,8 +15,7 @@
     "title": "CustomIdle",
     "description": "Choose when Discord shows you as idle, or never.",
     "items": [
-      {"kind": "switch", "id": "never", "title": "Never go idle", "checked": false},
-      {"kind": "input", "id": "minutes", "title": "Idle after (minutes)", "value": "10"}
+      {"kind": "choice", "id": "after", "title": "Go idle after", "options": ["10 minutes", "15 minutes", "30 minutes", "45 minutes", "1 hour", "2 hours", "4 hours", "8 hours", "1 day", "Never"], "chosen": 2}
     ]
   }
 }

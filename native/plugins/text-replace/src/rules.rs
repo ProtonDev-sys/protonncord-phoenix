@@ -1,43 +1,29 @@
-//! The rules file and what it does to a message, as Vencord's TextReplace
-//! does it: string rules first, then regex rules, each in file order, each
-//! seeing the text the rules before it left.
+//! The rules and what they do to a message, as Vencord's TextReplace does
+//! it: each in turn, seeing the text the rules before it left.
 
 use regex::{Captures, Regex, RegexBuilder};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-/// The rules file, by its name in the plugin's data folder.
+/// Rules were once written in this file, in the plugin's data folder.
 pub const FILE: &str = "rules.json";
 
-/// Written when there is no rules file: one rule of each kind, both off.
-pub const STARTER: &str = r#"{
-  "strings": [
-    { "find": "brb", "replace": "be right back", "only_if_includes": "", "enabled": false }
-  ],
-  "regexes": [
-    { "find": "/(\\d+) ?km\\b/gi", "replace": "$1 kilometres", "only_if_includes": "", "enabled": false }
-  ]
-}
-"#;
+/// One rule, as the page's table has it: what to find, what to put there,
+/// and what a message must have for it to be used.
+pub type Row = [String; 3];
 
-/// What the page shows about a rules file that is not all usable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Problem {
-    pub title: &'static str,
-    pub detail: String,
+enum Find {
+    Text(String),
+    Pattern {
+        regex: Regex,
+        /// The `g` flag: every match, not only the first.
+        global: bool,
+        /// Whether the regex has named groups, which makes `$<name>` special.
+        named: bool,
+    },
 }
 
-struct StringRule {
-    find: String,
-    replace: String,
-    only_if_includes: String,
-}
-
-struct RegexRule {
-    regex: Regex,
-    /// The `g` flag: every match, not only the first.
-    global: bool,
-    /// Whether the regex has named groups, which makes `$<name>` special.
-    named: bool,
+struct Rule {
+    find: Find,
     replace: String,
     only_if_includes: String,
 }
@@ -45,130 +31,70 @@ struct RegexRule {
 /// The rules in use.
 #[derive(Default)]
 pub struct Rules {
-    strings: Vec<StringRule>,
-    regexes: Vec<RegexRule>,
-    /// The first thing wrong with the file, if anything is.
-    pub problem: Option<Problem>,
+    rules: Vec<Rule>,
+    /// Each pattern that cannot be read, and why.
+    pub problems: Vec<(String, String)>,
 }
 
-/// One rule as the file has it.
-struct Raw {
-    find: String,
-    replace: String,
-    only_if_includes: String,
-    name: String,
-    enabled: bool,
-}
-
-impl Raw {
-    fn read(entry: &Value) -> Result<Self, String> {
-        let Value::Object(fields) = entry else { return Err("Expected an object".into()) };
-        let text = |key: &str| -> Result<Option<String>, String> {
-            match fields.get(key) {
-                None => Ok(None),
-                Some(Value::String(text)) => Ok(Some(text.clone())),
-                Some(_) => Err(format!("“{key}” must be text")),
+/// The rules in a rules file, in the order they were used in: its strings,
+/// then its regexes. Those that were off are left out.
+pub fn from_file(text: &str) -> Option<Vec<Row>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let file: Value = serde_json::from_str(text).ok()?;
+    let mut rows = Vec::new();
+    for (list, regexes) in [("strings", false), ("regexes", true)] {
+        for rule in file.get(list).and_then(Value::as_array).into_iter().flatten() {
+            let text = |key: &str| rule.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let find = text("find");
+            if find.is_empty() || rule.get("enabled") == Some(&Value::Bool(false)) {
+                continue;
             }
-        };
-        if let Some(key) =
-            fields.keys().find(|key| !matches!(key.as_str(), "find" | "replace" | "only_if_includes" | "name" | "enabled"))
-        {
-            return Err(format!("Unknown key “{key}”"));
+            let find = match (regexes, pattern(&find).is_some()) {
+                // A pattern is written with its slashes; without any it
+                // replaced every match.
+                (true, false) => {
+                    let (pattern, flags) = split_find(&find);
+                    format!("/{pattern}/{}", flags.unwrap_or("g"))
+                }
+                // Text that would read as a pattern.
+                (false, true) => format!("/{}/g", regex::escape(&find)),
+                _ => find,
+            };
+            rows.push([find, text("replace"), text("only_if_includes")]);
         }
-        let enabled = match fields.get("enabled") {
-            None => true,
-            Some(Value::Bool(enabled)) => *enabled,
-            Some(_) => return Err("“enabled” must be true or false".into()),
-        };
-        Ok(Self {
-            find: text("find")?.ok_or("Missing “find”")?,
-            // The original turns a typed `\n` into a line break.
-            replace: text("replace")?.ok_or("Missing “replace”")?.replace("\\n", "\n"),
-            only_if_includes: text("only_if_includes")?.unwrap_or_default(),
-            name: text("name")?.unwrap_or_default(),
-            enabled,
-        })
     }
-
-    /// How a problem names this rule: its name, or what it finds.
-    fn label(&self) -> String {
-        let label = if self.name.is_empty() { &self.find } else { &self.name };
-        let short: String = label.chars().take(40).collect();
-        if short.len() < label.len() { format!("“{short}…”") } else { format!("“{short}”") }
-    }
+    Some(rows)
 }
 
 impl Rules {
-    /// The rules in a rules file. Rules that are off or find nothing are
-    /// left out; so is each one that is wrong, and the first wrong thing is
-    /// kept as the problem.
-    pub fn parse(text: &str) -> Self {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        if text.trim().is_empty() {
-            return Self::default();
-        }
-        let fields = match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(fields)) => fields,
-            Ok(_) => return Self::broken("Expected an object with “strings” and “regexes”".into()),
-            Err(error) => return Self::broken(capitalised(&error.to_string())),
-        };
+    /// The rules of the page's table. One that finds nothing is left out,
+    /// and so is a pattern that cannot be read.
+    pub fn new(rows: &[Vec<String>]) -> Self {
         let mut rules = Self::default();
-        if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "strings" | "regexes")) {
-            rules.note("Invalid rules file", format!("Unknown key “{key}”"));
-        }
-        for raw in rules.list(&fields, "strings", "String rule") {
-            rules.strings.push(StringRule { find: raw.find, replace: raw.replace, only_if_includes: raw.only_if_includes });
-        }
-        for raw in rules.list(&fields, "regexes", "Regex") {
-            match compile(&raw.find) {
-                Ok((regex, global)) => rules.regexes.push(RegexRule {
-                    named: regex.capture_names().any(|name| name.is_some()),
-                    regex,
-                    global,
-                    replace: raw.replace,
-                    only_if_includes: raw.only_if_includes,
-                }),
-                Err(error) => rules.note("Invalid regex", format!("{}: {error}", raw.label())),
-            }
-        }
-        rules
-    }
-
-    /// No rules, because of `detail`.
-    pub fn broken(detail: String) -> Self {
-        Self::failed("Invalid rules file", detail)
-    }
-
-    /// No rules, because of a problem called `title`.
-    pub fn failed(title: &'static str, detail: String) -> Self {
-        Self { problem: Some(Problem { title, detail }), ..Self::default() }
-    }
-
-    /// The rules in `fields[key]` that are on and find something.
-    fn list(&mut self, fields: &Map<String, Value>, key: &str, kind: &str) -> Vec<Raw> {
-        let Some(list) = fields.get(key) else { return Vec::new() };
-        let Value::Array(list) = list else {
-            self.note("Invalid rules file", format!("“{key}” must be a list"));
-            return Vec::new();
-        };
-        let mut rules = Vec::new();
-        for (index, entry) in list.iter().enumerate() {
-            match Raw::read(entry) {
-                Ok(raw) if raw.enabled && !raw.find.is_empty() => rules.push(raw),
-                Ok(_) => {}
-                Err(error) => self.note("Invalid rule", format!("{kind} {}: {error}", index + 1)),
-            }
+        for row in rows {
+            let cell = |at: usize| row.get(at).map_or("", String::as_str);
+            let find = match pattern(cell(0)) {
+                _ if cell(0).is_empty() => continue,
+                None => Find::Text(cell(0).to_owned()),
+                Some((pattern, flags)) => match compile(pattern, flags) {
+                    Ok((regex, global)) => {
+                        Find::Pattern { named: regex.capture_names().any(|name| name.is_some()), regex, global }
+                    }
+                    Err(error) => {
+                        rules.problems.push((cell(0).to_owned(), error));
+                        continue;
+                    }
+                },
+            };
+            // The original turns a typed `\n` into a line break.
+            rules.rules.push(Rule { find, replace: cell(1).replace("\\n", "\n"), only_if_includes: cell(2).to_owned() });
         }
         rules
-    }
-
-    fn note(&mut self, title: &'static str, detail: String) {
-        self.problem.get_or_insert(Problem { title, detail });
     }
 
     /// How many rules are in use.
     pub fn active(&self) -> usize {
-        self.strings.len() + self.regexes.len()
+        self.rules.len()
     }
 
     /// `content` with the rules applied, or `None` when none of them
@@ -178,20 +104,16 @@ impl Rules {
             return None;
         }
         let mut text = content.to_owned();
-        for rule in &self.strings {
+        for rule in &self.rules {
             if !rule.only_if_includes.is_empty() && !text.contains(&rule.only_if_includes) {
                 continue;
             }
-            // Spaces around the text let a rule like " brb " match at either
-            // end; one space is taken off each end afterwards.
-            let replaced = replace_text(&format!(" {text} "), &rule.find, &rule.replace);
-            text = strip_one_space(&replaced).to_owned();
-        }
-        for rule in &self.regexes {
-            if !rule.only_if_includes.is_empty() && !text.contains(&rule.only_if_includes) {
-                continue;
-            }
-            text = replace_regex(&text, rule);
+            text = match &rule.find {
+                // Spaces around the text let a rule like " brb " match at
+                // either end; one space is taken off each end afterwards.
+                Find::Text(find) => strip_one_space(&replace_text(&format!(" {text} "), find, &rule.replace)).to_owned(),
+                Find::Pattern { regex, global, named } => replace_regex(&text, regex, *global, *named, &rule.replace),
+            };
         }
         (text != content).then(|| text.trim_matches(js_space).to_owned())
     }
@@ -232,15 +154,15 @@ fn replace_text(text: &str, find: &str, replace: &str) -> String {
 
 /// JavaScript's `text.replace(regex, replace)`: every match with `g`,
 /// otherwise the first.
-fn replace_regex(text: &str, rule: &RegexRule) -> String {
+fn replace_regex(text: &str, regex: &Regex, global: bool, named: bool, replace: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for captures in rule.regex.captures_iter(text) {
+    for captures in regex.captures_iter(text) {
         let Some(found) = captures.get(0) else { continue };
         out.push_str(&text[last..found.start()]);
-        substitute(&mut out, &rule.replace, text, found.start(), found.end(), Some((&captures, rule.named)));
+        substitute(&mut out, replace, text, found.start(), found.end(), Some((&captures, named)));
         last = found.end();
-        if !rule.global {
+        if !global {
             break;
         }
     }
@@ -317,8 +239,15 @@ fn substitute(
     out.push_str(rest);
 }
 
-/// The pattern and flags of a regex rule's `find`, read as the original
-/// reads it: `/pattern/flags`, `/pattern`, `pattern/flags` or `pattern`.
+/// The pattern and flags of a `find` written `/pattern/flags`; any other is
+/// text.
+fn pattern(find: &str) -> Option<(&str, &str)> {
+    let (pattern, flags) = find.strip_prefix('/')?.rsplit_once('/')?;
+    (!pattern.is_empty() && flags.chars().all(|flag| "gimsuyv".contains(flag))).then_some((pattern, flags))
+}
+
+/// The pattern and flags of a regex rule's `find` in a rules file, read as
+/// the original reads it: `/pattern/flags`, `/pattern`, `pattern/flags` or `pattern`.
 /// `None` flags mean none were written, which the original takes as `g`.
 fn split_find(find: &str) -> (&str, Option<&str>) {
     // The original's own regex for this does not match across lines; then
@@ -354,12 +283,11 @@ fn split_find(find: &str) -> (&str, Option<&str>) {
     (find, Some(""))
 }
 
-/// A regex rule's `find` as a regex, and whether it replaces every match.
-fn compile(find: &str) -> Result<(Regex, bool), String> {
-    let (pattern, flags) = split_find(find);
+/// A pattern as a regex, and whether it replaces every match.
+fn compile(pattern: &str, flags: &str) -> Result<(Regex, bool), String> {
     let mut builder = RegexBuilder::new(pattern);
     let mut global = false;
-    for flag in flags.unwrap_or("g").chars() {
+    for flag in flags.chars() {
         match flag {
             'g' => global = true,
             'i' => _ = builder.case_insensitive(true),
@@ -390,9 +318,14 @@ mod tests {
     use super::*;
 
     fn rules(json: &str) -> Rules {
-        let rules = Rules::parse(json);
-        assert_eq!(rules.problem, None, "{json}");
+        let rows: Vec<Vec<String>> = from_file(json).expect(json).into_iter().map(Vec::from).collect();
+        let rules = Rules::new(&rows);
+        assert_eq!(rules.problems, [], "{json}");
         rules
+    }
+
+    fn table(rows: &[[&str; 3]]) -> Rules {
+        Rules::new(&rows.iter().map(|row| row.map(str::to_owned).to_vec()).collect::<Vec<_>>())
     }
 
     fn string(find: &str, replace: &str, only: &str) -> String {
@@ -404,13 +337,28 @@ mod tests {
     }
 
     #[test]
-    fn the_starter_file_is_valid_and_off() {
-        let starter = rules(STARTER);
-        assert_eq!(starter.active(), 0);
-        assert_eq!(starter.apply("brb, 5 km"), None);
-        let on = rules(&STARTER.replace(r#""enabled": false"#, r#""enabled": true"#));
-        assert_eq!(on.active(), 2);
-        assert_eq!(on.apply("brb, 5 KM and 7km").as_deref(), Some("be right back, 5 kilometres and 7 kilometres"));
+    fn a_find_between_slashes_is_a_pattern() {
+        assert_eq!(pattern("/a/gi"), Some(("a", "gi")));
+        assert_eq!(pattern("/a/b/"), Some(("a/b", "")));
+        for text in ["/shrug", "//", "a/b/g", "/tmp/file", "/"] {
+            assert_eq!(pattern(text), None, "{text}");
+        }
+        let mixed = table(&[["/(\\d+) ?km\\b/gi", "$1 kilometres", ""], ["kilometres", "miles", "!"]]);
+        assert_eq!(mixed.apply("5 KM and 7km").as_deref(), Some("5 kilometres and 7 kilometres"));
+        assert_eq!(mixed.apply("5 km!").as_deref(), Some("5 miles!"));
+    }
+
+    #[test]
+    fn a_rules_file_becomes_rows() {
+        let file = r#"{"strings":[{"find":"brb","replace":"be right back"},{"find":"off","replace":"","enabled":false},{"find":"/a.b/","replace":"c"}],
+            "regexes":[{"find":"o+","replace":"0"},{"find":"/x/i","replace":"y","only_if_includes":"!"}]}"#;
+        assert_eq!(
+            from_file(file).unwrap(),
+            [["brb", "be right back", ""], ["//a\\.b//g", "c", ""], ["/o+/g", "0", ""], ["/x/i", "y", "!"]].map(|row| row.map(str::to_owned))
+        );
+        assert_eq!(rules(file).apply("brb /a.b/ foo").as_deref(), Some("be right back c f0"));
+        assert_eq!(from_file("{"), None);
+        assert_eq!(from_file("\u{feff}{}"), Some(Vec::new()));
     }
 
     #[test]
@@ -510,42 +458,13 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_regex_is_reported_and_left_out() {
-        let rules = Rules::parse(
-            r#"{"strings":[{"find":"a","replace":"b"}],
-                "regexes":[{"find":"/x(/g","replace":""},{"find":"/c/","replace":"d"},{"find":"/e/y","replace":""}]}"#,
-        );
+    fn a_pattern_that_cannot_be_read_is_named_and_left_out() {
+        let rules = table(&[["a", "b", ""], ["/x(/g", "", ""], ["/c/", "d", ""], ["/e/y", "", ""], ["", "x", ""]]);
         assert_eq!(rules.active(), 2);
-        let problem = rules.problem.clone().unwrap();
-        assert_eq!(problem.title, "Invalid regex");
-        assert!(problem.detail.starts_with("“/x(/g”: Unclosed group"), "{}", problem.detail);
         assert_eq!(rules.apply("ac").as_deref(), Some("bd"));
-        let sticky = Rules::parse(r#"{"regexes":[{"name":"Sticky","find":"/e/y","replace":""}]}"#);
-        assert_eq!(sticky.problem.unwrap().detail, "“Sticky”: The y flag is not supported");
-    }
-
-    #[test]
-    fn a_broken_file_is_reported() {
-        let broken = Rules::parse("{\"strings\": [");
-        assert_eq!(broken.active(), 0);
-        assert_eq!(broken.problem.unwrap().title, "Invalid rules file");
-        assert_eq!(Rules::parse("[]").problem.unwrap().title, "Invalid rules file");
-        let unknown = Rules::parse(r#"{"strings":[{"find":"a","replace":"b","onlyIfIncludes":"c"},{"find":"x","replace":"y"}]}"#);
-        assert_eq!(unknown.active(), 1);
-        assert_eq!(unknown.problem.unwrap().detail, "String rule 1: Unknown key “onlyIfIncludes”");
-        assert_eq!(Rules::parse(r#"{"strings":[{"find":"a"}]}"#).problem.unwrap().detail, "String rule 1: Missing “replace”");
-        assert_eq!(Rules::parse(r#"{"regex":[]}"#).problem.unwrap().detail, "Unknown key “regex”");
-        assert!(Rules::parse("").problem.is_none());
-        assert!(Rules::parse("\u{feff}{}").problem.is_none());
-    }
-
-    #[test]
-    fn rules_that_are_off_or_find_nothing_are_left_out() {
-        let rules = rules(
-            r#"{"strings":[{"find":"","replace":"x"},{"find":"a","replace":"b","enabled":false}],
-                "regexes":[{"find":"/x(/","replace":"","enabled":false}]}"#,
-        );
-        assert_eq!(rules.active(), 0);
-        assert_eq!(rules.apply("a"), None);
+        let [(first, why), (second, flag)] = &rules.problems[..] else { panic!("{:?}", rules.problems) };
+        assert_eq!((first.as_str(), second.as_str()), ("/x(/g", "/e/y"));
+        assert!(why.starts_with("Unclosed group"), "{why}");
+        assert_eq!(flag, "The y flag is not supported");
     }
 }

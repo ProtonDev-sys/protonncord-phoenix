@@ -1,12 +1,19 @@
 //! UrlHighlighter: Equicord's plugin of the same name for Phoenix. Links in
-//! messages that match one of the user's glob patterns are drawn on a
-//! highlight of the user's colour. Only how chat shows the message changes.
+//! messages that match one of the user's patterns are drawn on a highlight
+//! of the user's colour. Only how chat shows the message changes.
+//!
+//! The patterns are a table on the settings page. One is any part of a
+//! link, such as `github.com`; with a `*` in it, which stands for any run
+//! of characters, it is the whole link, with or without its `https://`.
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::render::{Change, Span, message};
+use protonncord_plugin_kit::{
+    render::{Change, Span, message},
+    saved::{listed, table, take_over},
+};
 use regex::Regex;
 use std::{
     ffi::c_void,
@@ -14,14 +21,11 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::field("patterns", "Links to highlight", "*github.com/*, …", ""),
-    Opt::field("colour", "Colour", COLOUR, COLOUR),
+    Opt::table("links", "", &["github.com, or *.org/wiki/*"]),
+    Opt::colour("colour", "Colour", "", "#faa61a"),
+    Opt::slider("strength", "Strength", (10.0, 100.0, 5.0), "%", "35"),
 ];
 
-/// The highlight's colour until another is typed.
-const COLOUR: &str = "#faa61a";
-/// The highlight's alpha when the colour gives none.
-const ALPHA: u32 = 0x59;
 /// The most links highlighted in one message.
 const MOST: usize = 16;
 
@@ -29,10 +33,8 @@ const MOST: usize = 16;
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bhttps?://[^\s<>]+").expect("link pattern"));
 
 /// `pattern` matches all of `text`: `*` stands for any run of characters
-/// and `?` for one, case aside.
-fn glob(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let text: Vec<char> = text.to_lowercase().chars().collect();
+/// and `?` for one.
+fn glob(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
@@ -53,26 +55,37 @@ fn glob(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&character| character == '*')
 }
 
-/// A link matches a pattern as written, or without its `http(s)://`.
-fn matches(patterns: &[String], link: &str) -> bool {
-    let bare = link.split_once("://").map_or(link, |(_, rest)| rest);
-    patterns.iter().any(|pattern| glob(pattern, link) || glob(pattern, bare))
+/// A pattern as it is matched: any part of a link unless it says with a `*`
+/// where the rest goes.
+fn pattern(written: &str) -> Vec<char> {
+    let written = written.trim().to_lowercase();
+    if written.contains('*') { written.chars().collect() } else { format!("*{written}*").chars().collect() }
 }
 
-/// `#rgb`, `#rrggbb` or `#rrggbbaa` as `#rrggbbaa`, with [`ALPHA`] when it
-/// has none.
-fn colour(text: &str) -> Option<String> {
-    let hex = text.trim().strip_prefix('#')?;
-    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+/// A link matches a pattern as written, or without its `http(s)://`, case
+/// aside.
+fn matches(patterns: &[Vec<char>], link: &str) -> bool {
+    let link: Vec<char> = link.to_lowercase().chars().collect();
+    let bare = link.windows(3).position(|three| three == [':', '/', '/']).map_or(&link[..], |at| &link[at + 3..]);
+    patterns.iter().any(|pattern| glob(pattern, &link) || glob(pattern, bare))
+}
+
+/// The colour drawn behind a link: `colour`, `#rrggbb`, at `strength`
+/// percent.
+fn background(colour: &str, strength: f64) -> String {
+    format!("{colour}{:02x}", (strength.clamp(0.0, 100.0) * 2.55).round() as u8)
+}
+
+/// The colour and the strength in percent of the `#rrggbbaa` an earlier
+/// version took.
+fn with_alpha(written: &str) -> Option<(&str, u32)> {
+    let written = written.trim();
+    let hex = written.strip_prefix('#')?;
+    if hex.len() != 8 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let full: String = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).collect(),
-        6 | 8 => hex.to_owned(),
-        _ => return None,
-    };
-    let value = u32::from_str_radix(&full, 16).ok()?;
-    Some(format!("#{:08x}", if full.len() == 6 { value << 8 | ALPHA } else { value }))
+    let alpha = u32::from_str_radix(&hex[6..], 16).ok()?;
+    Some((&written[..7], (f64::from(alpha) / 2.55).round() as u32))
 }
 
 /// Where each link of `text` is, outside code, a link in angle brackets
@@ -105,7 +118,7 @@ fn links(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// The spans that highlight the links in `text` matching `patterns`.
-fn highlights(text: &str, patterns: &[String], colour: &str) -> Vec<Span> {
+fn highlights(text: &str, patterns: &[Vec<char>], colour: &str) -> Vec<Span> {
     links(text)
         .into_iter()
         .filter(|&(start, end)| matches(patterns, &text[start..end]))
@@ -115,7 +128,7 @@ fn highlights(text: &str, patterns: &[String], colour: &str) -> Vec<Span> {
 
 #[derive(Default)]
 struct Settings {
-    patterns: Vec<String>,
+    patterns: Vec<Vec<char>>,
     colour: String,
 }
 
@@ -128,24 +141,22 @@ struct UrlHighlighter {
 impl UrlHighlighter {
     /// Reads the options as they are now.
     fn apply(&self) {
-        let patterns: Vec<String> = self
-            .options
-            .text("patterns")
-            .split(',')
-            .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let written = self.options.text("colour");
-        let parsed = colour(if written.is_empty() { COLOUR } else { &written });
-        self.options.set_notice(&if parsed.is_some() { String::new() } else { format!("Not a colour: {written}") });
-        *self.settings.write().unwrap_or_else(PoisonError::into_inner) =
-            Settings { patterns, colour: parsed.unwrap_or_else(|| format!("{COLOUR}{ALPHA:02x}")) };
+        let rows = self.options.rows("links");
+        let patterns = rows.iter().flatten().map(|written| pattern(written)).collect();
+        let colour = background(&self.options.text("colour"), self.options.number("strength"));
+        *self.settings.write().unwrap_or_else(PoisonError::into_inner) = Settings { patterns, colour };
     }
+
 }
 
 impl Plugin for UrlHighlighter {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "links", &["patterns"], |old| table("links", &listed(old.text("patterns"))));
+        // A colour could have its strength in it.
+        take_over(host, "strength", &["colour"], |old| match old.text("colour").and_then(with_alpha) {
+            Some((colour, strength)) => vec![("colour", colour.to_owned()), ("strength", strength.to_string())],
+            None => Vec::new(),
+        });
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), settings: Arc::default() })
     }
 
@@ -158,7 +169,7 @@ impl Plugin for UrlHighlighter {
         let settings = Arc::clone(&self.settings);
         self.host.render()?.set(move |shown| {
             let settings = settings.read().unwrap_or_else(PoisonError::into_inner);
-            if settings.patterns.is_empty() {
+            if settings.patterns.is_empty() || !shown.json.contains("://") {
                 return None;
             }
             let message = message(shown.json)?;
@@ -196,18 +207,20 @@ export_plugin! {
 mod tests {
     use super::*;
 
-    fn patterns(list: &[&str]) -> Vec<String> {
-        list.iter().map(|pattern| (*pattern).to_owned()).collect()
+    fn patterns(list: &[&str]) -> Vec<Vec<char>> {
+        list.iter().map(|written| pattern(written)).collect()
     }
 
     #[test]
-    fn globs_match_whole_links() {
-        assert!(glob("*github.com/*", "https://github.com/a/b"));
-        assert!(glob("github.com/*", "GitHub.com/x"));
-        assert!(glob("exa?ple.com", "example.com"));
-        assert!(!glob("github.com", "github.com/a"));
-        assert!(!glob("*.org/*", "https://example.com/"));
-        assert!(matches(&patterns(&["example.com/*"]), "https://example.com/x"));
+    fn a_pattern_is_part_of_a_link_or_with_a_star_all_of_it() {
+        let highlighted = |written: &str, link: &str| matches(&patterns(&[written]), link);
+        assert!(highlighted("github.com", "https://GitHub.com/a/b"));
+        assert!(highlighted("watch?v=", "https://example.com/watch?v=1"));
+        assert!(highlighted("*github.com/*", "https://github.com/a/b"));
+        assert!(highlighted("example.com/*", "https://example.com/x"));
+        assert!(highlighted("https://example.com/*", "https://example.com/x"));
+        assert!(!highlighted("example.com/*", "https://www.example.com/x"));
+        assert!(!highlighted("*.org/*", "https://example.com/"));
     }
 
     #[test]
@@ -228,10 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn colours_get_an_alpha() {
-        assert_eq!(colour("#faa61a").as_deref(), Some("#faa61a59"));
-        assert_eq!(colour("#f00").as_deref(), Some("#ff000059"));
-        assert_eq!(colour("#ff000080").as_deref(), Some("#ff000080"));
-        assert_eq!(colour("red"), None);
+    fn the_strength_is_the_colours_alpha() {
+        assert_eq!(background("#faa61a", 35.0), "#faa61a59");
+        assert_eq!(background("#faa61a", 100.0), "#faa61aff");
+        assert_eq!(with_alpha("#FF000080"), Some(("#FF0000", 50)));
+        assert_eq!(with_alpha(" #ffe680ff "), Some(("#ffe680", 100)));
+        assert_eq!(with_alpha("#faa61a"), None);
+        assert_eq!(with_alpha("#€€ab"), None);
     }
 }
