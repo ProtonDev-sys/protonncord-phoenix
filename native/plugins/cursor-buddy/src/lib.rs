@@ -4,21 +4,19 @@
 //! the mouse is left alone. Each is a small surface over the window that
 //! clicks go through.
 //!
-//! The sprites are the ones Equicord uses, fetched from their own
-//! repositories at the same commits. The horse's window shake is left out:
-//! a plugin does not move Phoenix's window.
+//! The sprites are the ones Equicord uses, fetched once from their own
+//! repositories at the same commits and kept in the plugin's folder. The
+//! horse's window shake is left out: a plugin does not move Phoenix's
+//! window.
 
 use protoncord_phoenix_api::{
     Drawing, Host, LogLevel, PcStr, Placement, Plugin, Request, Spot, Status, TaskHandle, TimerAction, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::{
-    gif,
-    sounds::{Random, number},
-};
+use protonncord_plugin_kit::{gif, sounds::Random};
 use std::{
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -26,8 +24,16 @@ const TITLE: &str = "CursorBuddy";
 const DESCRIPTION: &str = "A pet that follows your mouse over Phoenix's window.";
 const ONEKO_NAME: &str = "Oneko";
 const HORSE_NAME: &str = "Fatass Horse";
-/// How often the pet steps, a second.
-const STEPS: f64 = 24.0;
+/// How long a step of the pet takes.
+const STEP: Duration = Duration::from_millis(42);
+/// How often a pet that sleeps looks whether the mouse moves again.
+const LOOK: Duration = Duration::from_millis(500);
+/// How long the mouse is still before the pet sleeps: with Phoenix in front,
+/// and with another window there.
+const SLEEPS_IN_FRONT: Duration = Duration::from_secs(300);
+const SLEEPS_BEHIND: Duration = Duration::from_secs(60);
+/// How long after the sprites could not be fetched to try again.
+const RETRY: Duration = Duration::from_secs(60);
 const OPTIONS: &[Opt] = &[
     Opt::choice("horse", "Pet", "", &[ONEKO_NAME, HORSE_NAME], ONEKO_NAME),
     Opt::slider("speed", "Speed", (1.0, 40.0, 1.0), "", "10"),
@@ -48,6 +54,9 @@ const SURFACE: &str = "buddy";
 const CAT: f32 = 32.0;
 const HORSE_COLUMNS: f32 = 9.0;
 const HORSE_ROWS: f32 = 8.0;
+const HORSE_SHEET: (f32, f32) = (1440.0, 1280.0);
+/// Where a pet first is.
+const START: (f32, f32) = (32.0, 32.0);
 
 /// `#rrggbb` as its three bytes.
 fn rgb(text: &str) -> Option<[u8; 3]> {
@@ -62,7 +71,7 @@ fn rgb(text: &str) -> Option<[u8; 3]> {
 /// Oneko recoloured as Equicord does: pure white is the fur, pure black
 /// the outline.
 fn recolour(rgba: &mut [u8], fur: [u8; 3], outline: [u8; 3]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         if pixel[..3] == [255, 255, 255] {
             pixel[..3].copy_from_slice(&fur);
         } else if pixel[..3] == [0, 0, 0] {
@@ -109,14 +118,20 @@ struct Cat {
 }
 
 impl Cat {
-    fn new() -> Self {
-        Self { x: 32.0, y: 32.0, frames: 0, idle_time: 0, idle: None, idle_frame: 0, sprite: (3.0 * CAT, 3.0 * CAT) }
+    fn at((x, y): (f32, f32)) -> Self {
+        Self { x, y, frames: 0, idle_time: 0, idle: None, idle_frame: 0, sprite: (3.0 * CAT, 3.0 * CAT) }
     }
 
     fn show(&mut self, name: &str, frame: u32) {
         let sprites = cat_sprites(name);
         let (x, y) = sprites[frame as usize % sprites.len()];
         self.sprite = (-x as f32 * CAT, -y as f32 * CAT);
+    }
+
+    /// Lies down to sleep until the mouse moves.
+    fn sleep(&mut self) {
+        (self.idle, self.idle_frame) = (Some("sleeping"), 8);
+        self.show("sleeping", self.idle_frame / 4);
     }
 
     fn rest(&mut self, (width, height): (f32, f32), random: &mut Random) {
@@ -229,9 +244,8 @@ fn horse_row(direction: &str) -> f32 {
 }
 
 impl Horse {
-    fn new(size: f32) -> Self {
-        let middle = size / 2.0;
-        Self { x: middle, y: middle, target: (middle, middle), animation: 0, roam_at: None, roaming: false, cell: (0.0, 2.0), opacity: 1.0 }
+    fn at((x, y): (f32, f32)) -> Self {
+        Self { x, y, target: (x, y), animation: 0, roam_at: None, roaming: false, cell: (0.0, 2.0), opacity: 1.0 }
     }
 
     /// The mouse moved to `mouse`: the horse follows it, and roams again
@@ -242,7 +256,16 @@ impl Horse {
         self.roaming = false;
     }
 
-    fn step(&mut self, options: &HorseOptions, window: (f32, f32), now: Instant, random: &mut Random) {
+    /// Stands where it is until the mouse moves.
+    fn stand(&mut self) {
+        self.animation = 0;
+        self.cell.0 = 0.0;
+        if self.roaming {
+            (self.roaming, self.opacity) = (false, 1.0);
+        }
+    }
+
+    fn step(&mut self, options: &Motion, window: (f32, f32), now: Instant, random: &mut Random) {
         let size = options.size;
         if options.roam && self.roam_at.is_some_and(|at| at < now) {
             let angle = random.unit() as f32 * std::f32::consts::TAU;
@@ -297,30 +320,126 @@ impl Horse {
     }
 }
 
+/// How the pet moves, and how large the horse is: what the options may
+/// change while it runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct HorseOptions {
+struct Motion {
     size: f32,
     speed: f32,
     fade: bool,
     roam: bool,
 }
 
+impl Motion {
+    fn read(options: &Options) -> Self {
+        Self {
+            size: options.number("size") as f32,
+            speed: options.number("speed") as f32,
+            fade: options.on("fade"),
+            roam: options.on("roam"),
+        }
+    }
+}
+
+/// Which sheet of sprites the options ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Horse,
+    Oneko { fur: [u8; 3], outline: [u8; 3] },
+}
+
+impl Look {
+    fn read(options: &Options) -> Self {
+        if options.text("horse") == HORSE_NAME {
+            return Self::Horse;
+        }
+        let colour = |id, or| rgb(&options.text(id)).unwrap_or(or);
+        Self::Oneko { fur: colour("fur", [255; 3]), outline: colour("outline", [0; 3]) }
+    }
+
+    /// Where the sheet is from, and the file it is kept in.
+    fn source(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Horse => (HORSE, "horse.png"),
+            Self::Oneko { .. } => (ONEKO, "oneko.gif"),
+        }
+    }
+}
+
 enum Buddy {
     Cat(Cat),
-    Horse(Horse, HorseOptions),
+    Horse(Horse),
+}
+
+struct Pet {
+    buddy: Buddy,
+    look: Look,
+    /// The sheet the host has, and its size.
+    sheet: (u32, f32, f32),
+}
+
+/// What is drawn: the middle, the size and the opacity of the pet, and the
+/// part of its sheet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    middle: (f32, f32),
+    side: f32,
+    part: [f32; 4],
+    opacity: f32,
+}
+
+impl Pet {
+    fn at(look: Look, sheet: (u32, f32, f32), place: (f32, f32)) -> Self {
+        let buddy = if look == Look::Horse { Buddy::Horse(Horse::at(place)) } else { Buddy::Cat(Cat::at(place)) };
+        Self { buddy, look, sheet }
+    }
+
+    fn place(&self) -> (f32, f32) {
+        match &self.buddy {
+            Buddy::Cat(cat) => (cat.x, cat.y),
+            Buddy::Horse(horse) => (horse.x, horse.y),
+        }
+    }
+
+    fn sleep(&mut self) {
+        match &mut self.buddy {
+            Buddy::Cat(cat) => cat.sleep(),
+            Buddy::Horse(horse) => horse.stand(),
+        }
+    }
+
+    fn frame(&self, motion: &Motion) -> Frame {
+        let (side, part, opacity) = match &self.buddy {
+            Buddy::Cat(cat) => (CAT, [cat.sprite.0, cat.sprite.1, CAT, CAT], 1.0),
+            Buddy::Horse(horse) => {
+                let (width, height) = (self.sheet.1 / HORSE_COLUMNS, self.sheet.2 / HORSE_ROWS);
+                (motion.size, [horse.cell.0 * width, horse.cell.1 * height, width, height], horse.opacity)
+            }
+        };
+        Frame { middle: self.place(), side, part, opacity }
+    }
+}
+
+/// Whether a pet sleeps, the mouse being still for `still`.
+fn sleeps(still: Duration, front: bool) -> bool {
+    still >= if front { SLEEPS_IN_FRONT } else { SLEEPS_BEHIND }
 }
 
 struct State {
-    buddy: Option<Buddy>,
-    /// The sheet the host has, and its size.
-    sheet: Option<(u32, f32, f32)>,
+    pet: Option<Pet>,
+    motion: Motion,
     timer: Option<TaskHandle>,
-    /// Where the mouse last was over the window.
+    /// The timer is the slow one of a pet that sleeps.
+    asleep: bool,
+    /// What tries again to fetch the sprites.
+    retry: Option<TaskHandle>,
+    /// Where the mouse last was over the window, and when it moved there.
     mouse: Option<(f32, f32)>,
+    moved: Instant,
     random: Random,
-    /// What was last shown, so a still buddy is not drawn again.
-    shown: Option<(f32, f32, (f32, f32), f32)>,
-    /// Bumped on each load, so an older fetch is dropped.
+    /// What was last shown, so a still pet is not drawn again.
+    shown: Option<Frame>,
+    /// Bumped on each change of look, so an older fetch is dropped.
     load: u64,
 }
 
@@ -331,130 +450,160 @@ struct Shared {
 }
 
 impl Shared {
-    /// Stops the buddy and starts it again as the options say.
-    fn load(self: &Arc<Self>) {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the pet what the options say. The one there is stays, and
+    /// where it is, until another's sprites are here.
+    fn apply(self: &Arc<Self>) {
+        let look = Look::read(&self.options);
         let load = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            self.unload(&mut state);
+            let mut state = self.state();
+            state.motion = Motion::read(&self.options);
+            // One that sleeps shows what changed too.
+            state.moved = Instant::now();
             state.load += 1;
+            state.retry = None;
+            if state.pet.as_ref().is_some_and(|pet| pet.look == look) {
+                return;
+            }
             state.load
         };
         let shared = Arc::clone(self);
-        if let Ok(tasks) = self.host.tasks() {
-            let _ = tasks.spawn(move || shared.fetch(load)).map(TaskHandle::detach);
+        if let Ok(task) = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.load(load, look))) {
+            task.detach();
         }
     }
 
-    fn unload(&self, state: &mut State) {
-        if let Some(timer) = state.timer.take() {
-            let _ = timer.cancel();
-        }
-        if let Some((image, _, _)) = state.sheet.take()
-            && let Ok(overlay) = self.host.overlay()
-        {
-            let _ = overlay.hide(SURFACE);
-            let _ = overlay.remove_image(image);
-        }
-        (state.buddy, state.shown) = (None, None);
-    }
-
-    fn fetch(self: &Arc<Self>, load: u64) {
-        let horse = self.options.text("horse") == HORSE_NAME;
-        let request = Request { max_response: 4 << 20, timeout: Duration::from_secs(30), ..Request::get(if horse { HORSE } else { ONEKO }) };
-        let bytes = match self.host.net().and_then(|net| net.request(&request)) {
-            Ok((200, bytes)) => bytes,
-            Ok((status, _)) => {
-                self.host.log(LogLevel::WARN, &format!("the sprites could not be fetched: HTTP {status}"));
-                return;
-            }
-            Err(status) => {
-                self.host.log(LogLevel::WARN, &format!("the sprites could not be fetched: status {status}"));
-                return;
-            }
-        };
-        let Ok(overlay) = self.host.overlay() else { return };
-        let sheet = if horse {
-            overlay.add_image(&bytes).ok().map(|id| (id, 1440.0, 1280.0))
-        } else {
-            gif::decode(&bytes, 1).and_then(|mut cat| {
-                let mut frame = cat.frames.remove(0);
-                let fur = rgb(&self.options.text("fur")).unwrap_or([255, 255, 255]);
-                let outline = rgb(&self.options.text("outline")).unwrap_or([0, 0, 0]);
+    /// Gives the host the sheet in `bytes`; `None` when they are none.
+    fn sheet(&self, bytes: &[u8], look: Look) -> Option<(u32, f32, f32)> {
+        let overlay = self.host.overlay().ok()?;
+        match look {
+            Look::Horse => overlay.add_image(bytes).ok().map(|id| (id, HORSE_SHEET.0, HORSE_SHEET.1)),
+            Look::Oneko { fur, outline } => {
+                let mut cat = gif::decode(bytes, 1)?;
+                let frame = cat.frames.first_mut()?;
                 recolour(&mut frame.rgba, fur, outline);
                 overlay.add_rgba(&frame.rgba, cat.width, cat.height).ok().map(|id| (id, cat.width as f32, cat.height as f32))
-            })
-        };
-        let Some(sheet) = sheet else {
-            self.host.log(LogLevel::WARN, "the host did not take the sprites");
-            return;
-        };
-        let speed = number(&self.options.text("speed"), 10.0, 0.0, 200.0) as f32;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.load != load {
-            let _ = overlay.remove_image(sheet.0);
-            return;
+            }
         }
-        state.buddy = Some(if horse {
-            let options = HorseOptions {
-                size: number(&self.options.text("size"), 120.0, 16.0, 480.0) as f32,
-                speed,
-                fade: self.options.on("fade"),
-                roam: self.options.on("roam"),
-            };
-            Buddy::Horse(Horse::new(options.size), options)
-        } else {
-            Buddy::Cat(Cat::new())
-        });
-        state.sheet = Some(sheet);
-        let every = Duration::from_secs_f64(1.0 / STEPS);
-        let shared = Arc::clone(self);
-        state.timer = self.host.tasks().and_then(|tasks| tasks.every(every, every, move || shared.tick(speed))).ok();
-        drop(state);
-        self.host.log(LogLevel::INFO, &format!("{} follows the mouse", if horse { "the horse" } else { "Oneko" }));
     }
 
-    fn tick(&self, speed: f32) -> TimerAction {
-        let Ok(overlay) = self.host.overlay() else { return TimerAction::Stop };
-        let Ok(window) = overlay.window() else { return TimerAction::Continue };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state;
-        let Some((image, sheet_width, sheet_height)) = state.sheet else { return TimerAction::Stop };
-        let now = Instant::now();
-        let moved = window.cursor.filter(|&cursor| state.mouse != Some(cursor));
-        if let Some(cursor) = window.cursor {
-            state.mouse = Some(cursor);
+    /// The sheet for `look`, from the plugin's folder or else fetched and
+    /// put there.
+    fn find(&self, look: Look) -> Result<(u32, f32, f32), String> {
+        let (url, file) = look.source();
+        let file = self.host.data_dir().ok().map(|folder| folder.join(file));
+        if let Some(sheet) = file.as_ref().and_then(|file| std::fs::read(file).ok()).and_then(|bytes| self.sheet(&bytes, look)) {
+            return Ok(sheet);
         }
-        let size = (window.width, window.height);
-        let (x, y, side, source, opacity) = match state.buddy.as_mut() {
-            Some(Buddy::Cat(cat)) => {
-                let mouse = state.mouse.unwrap_or((cat.x, cat.y));
-                cat.step(mouse, speed, size, &mut state.random);
-                (cat.x, cat.y, CAT, [cat.sprite.0, cat.sprite.1, CAT, CAT], 1.0)
-            }
-            Some(Buddy::Horse(horse, options)) => {
-                if let Some(cursor) = moved {
-                    horse.follow(cursor, now);
-                }
-                horse.step(options, size, now, &mut state.random);
-                let (cell_width, cell_height) = (sheet_width / HORSE_COLUMNS, sheet_height / HORSE_ROWS);
-                let source = [horse.cell.0 * cell_width, horse.cell.1 * cell_height, cell_width, cell_height];
-                (horse.x, horse.y, options.size, source, horse.opacity)
-            }
-            None => return TimerAction::Stop,
+        let request = Request { max_response: 4 << 20, timeout: Duration::from_secs(30), ..Request::get(url) };
+        let bytes = match self.host.net().and_then(|net| net.request(&request)) {
+            Ok((200, bytes)) => bytes,
+            Ok((status, _)) => return Err(format!("HTTP {status}")),
+            Err(status) => return Err(format!("status {status}")),
         };
-        let shown = (x, y, (source[0], source[1]), opacity);
-        if state.shown == Some(shown) {
+        let sheet = self.sheet(&bytes, look).ok_or("they are not a picture")?;
+        // Kept only now that it is known to be one. Without it they are
+        // fetched again next time.
+        if let Some(file) = file {
+            let _ = std::fs::write(file, &bytes);
+        }
+        Ok(sheet)
+    }
+
+    /// Puts the pet that looks like `look` in the place of the one there is.
+    fn load(self: &Arc<Self>, load: u64, look: Look) {
+        let found = self.find(look);
+        let Ok(overlay) = self.host.overlay() else { return };
+        let mut state = self.state();
+        if state.load != load {
+            if let Ok((image, ..)) = found {
+                let _ = overlay.remove_image(image);
+            }
+            return;
+        }
+        let sheet = match found {
+            Ok(sheet) => sheet,
+            Err(why) => {
+                let shared = Arc::clone(self);
+                state.retry = self.host.tasks().and_then(|tasks| tasks.after(RETRY, move || shared.load(load, look))).ok();
+                drop(state);
+                self.host.log(LogLevel::WARN, &format!("the sprites could not be fetched: {why}"));
+                self.options.set_notice("The pet's pictures could not be fetched. It tries again every minute.");
+                return;
+            }
+        };
+        let old = state.pet.take();
+        let place = old.as_ref().map_or(START, Pet::place);
+        state.pet = Some(Pet::at(look, sheet, place));
+        state.shown = None;
+        self.run(&mut state, false);
+        drop(state);
+        if let Some(old) = old {
+            let _ = overlay.remove_image(old.sheet.0);
+        }
+        self.options.set_notice("");
+        self.host.log(LogLevel::INFO, &format!("{} follows the mouse", if look == Look::Horse { "the horse" } else { "Oneko" }));
+    }
+
+    /// Starts the timer: the slow one for a pet that sleeps.
+    fn run(self: &Arc<Self>, state: &mut State, asleep: bool) {
+        let every = if asleep { LOOK } else { STEP };
+        let shared = Arc::clone(self);
+        state.asleep = asleep;
+        state.timer = self.host.tasks().and_then(|tasks| tasks.every(every, every, move || shared.tick())).ok();
+    }
+
+    fn tick(self: &Arc<Self>) -> TimerAction {
+        let Ok(overlay) = self.host.overlay() else { return TimerAction::Stop };
+        // There is none while Phoenix is closed to the tray.
+        let window = overlay.window().ok().filter(|window| window.width >= 1.0 && window.height >= 1.0);
+        // Held while drawing, so a pet taken away is not drawn after it.
+        let mut state = self.state();
+        let state = &mut *state;
+        let Some(pet) = state.pet.as_mut() else { return TimerAction::Stop };
+        let now = Instant::now();
+        let moved = window.as_ref().and_then(|window| window.cursor).filter(|&cursor| state.mouse != Some(cursor));
+        if let Some(cursor) = moved {
+            (state.mouse, state.moved) = (Some(cursor), now);
+        }
+        let asleep = window.as_ref().is_none_or(|window| sleeps(now.duration_since(state.moved), window.front));
+        if asleep && state.asleep {
             return TimerAction::Continue;
         }
-        let first = state.shown.is_none();
-        state.shown = Some(shown);
-        let placement = Placement::window(Spot::TopLeft, side, side).offset(x - side / 2.0, y - side / 2.0);
-        let mut drawing = Drawing::new();
-        drawing.image_part(image, [0.0, 0.0, side, side], source).opacity(opacity);
-        if overlay.show(SURFACE, &placement).is_ok() && overlay.draw(SURFACE, &drawing).is_ok() && first {
-            self.host.log(LogLevel::INFO, "drew the buddy over the window");
+        if asleep {
+            pet.sleep();
+        } else if let Some(window) = &window {
+            let size = (window.width, window.height);
+            match &mut pet.buddy {
+                Buddy::Cat(cat) => cat.step(state.mouse.unwrap_or((cat.x, cat.y)), state.motion.speed, size, &mut state.random),
+                Buddy::Horse(horse) => {
+                    if let Some(cursor) = moved {
+                        horse.follow(cursor, now);
+                    }
+                    horse.step(&state.motion, size, now, &mut state.random);
+                }
+            }
         }
-        TimerAction::Continue
+        let frame = pet.frame(&state.motion);
+        if state.shown != Some(frame) {
+            let first = state.shown.is_none();
+            state.shown = Some(frame);
+            let Frame { middle: (x, y), side, part, opacity } = frame;
+            let placement = Placement::window(Spot::TopLeft, side, side).offset(x - side / 2.0, y - side / 2.0);
+            let mut drawing = Drawing::new();
+            drawing.image_part(pet.sheet.0, [0.0, 0.0, side, side], part).opacity(opacity);
+            if overlay.show(SURFACE, &placement).is_ok() && overlay.draw(SURFACE, &drawing).is_ok() && first {
+                self.host.log(LogLevel::INFO, "drew the buddy over the window");
+            }
+        }
+        if asleep == state.asleep {
+            return TimerAction::Continue;
+        }
+        self.run(state, asleep);
+        TimerAction::Stop
     }
 }
 
@@ -466,10 +615,13 @@ impl Plugin for CursorBuddy {
     fn new(host: Host) -> Result<Self, Status> {
         let options = Options::load(host, OPTIONS)?;
         let state = Mutex::new(State {
-            buddy: None,
-            sheet: None,
+            pet: None,
+            motion: Motion::read(&options),
             timer: None,
+            asleep: false,
+            retry: None,
             mouse: None,
+            moved: Instant::now(),
             random: Random::new(),
             shown: None,
             load: 0,
@@ -479,19 +631,27 @@ impl Plugin for CursorBuddy {
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
+        // Nothing is drawn without it.
+        shared.host.overlay()?;
         shared.options.publish(TITLE, DESCRIPTION)?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        shared.load();
+        shared.apply();
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), Status> {
-        let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shared.unload(&mut state);
+        let mut state = self.shared.state();
         state.load += 1;
+        (state.timer, state.retry) = (None, None);
+        if let Some(pet) = state.pet.take()
+            && let Ok(overlay) = self.shared.host.overlay()
+        {
+            let _ = overlay.hide(SURFACE);
+            let _ = overlay.remove_image(pet.sheet.0);
+        }
         Ok(())
     }
 }
@@ -502,7 +662,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         let Ok(id) = (unsafe { id.as_str() }) else { return };
         if let Ok(true) = shared.options.handle(id, value) {
-            shared.load();
+            shared.apply();
         }
     });
 }
@@ -531,7 +691,7 @@ mod tests {
 
     #[test]
     fn the_cat_runs_to_the_mouse_and_rests_there() {
-        let mut cat = Cat::new();
+        let mut cat = Cat::at(START);
         let mut random = Random::new();
         let window = (800.0, 600.0);
         cat.step((400.0, 32.0), 10.0, window, &mut random);
@@ -551,8 +711,8 @@ mod tests {
 
     #[test]
     fn the_horse_follows_then_roams() {
-        let options = HorseOptions { size: 120.0, speed: 10.0, fade: true, roam: true };
-        let mut horse = Horse::new(120.0);
+        let options = Motion { size: 120.0, speed: 10.0, fade: true, roam: true };
+        let mut horse = Horse::at((60.0, 60.0));
         let mut random = Random::new();
         let start = Instant::now();
         horse.follow((600.0, 60.0), start);
@@ -566,5 +726,21 @@ mod tests {
         horse.step(&options, (800.0, 600.0), start + Duration::from_secs(10), &mut random);
         assert!(horse.roaming);
         assert_eq!(horse.opacity, 0.8);
+        horse.stand();
+        assert_eq!((horse.roaming, horse.opacity, horse.cell.0), (false, 1.0, 0.0));
+    }
+
+    #[test]
+    fn a_pet_sleeps_when_the_mouse_is_left_alone() {
+        assert!(!sleeps(Duration::from_secs(70), true) && sleeps(Duration::from_secs(70), false));
+        assert!(sleeps(Duration::from_secs(301), true) && !sleeps(Duration::from_secs(5), false));
+        let mut pet = Pet::at(Look::Oneko { fur: [255; 3], outline: [0; 3] }, (1, 256.0, 128.0), (90.0, 50.0));
+        pet.sleep();
+        let motion = Motion { size: 120.0, speed: 10.0, fade: true, roam: true };
+        let frame = pet.frame(&motion);
+        assert_eq!((frame.middle, frame.side, frame.part), ((90.0, 50.0), CAT, [2.0 * CAT, 0.0, CAT, CAT]));
+        // The horse is as large as is asked for, wherever it was.
+        let horse = Pet::at(Look::Horse, (1, HORSE_SHEET.0, HORSE_SHEET.1), pet.place()).frame(&motion);
+        assert_eq!((horse.middle, horse.side, horse.part), ((90.0, 50.0), 120.0, [0.0, 320.0, 160.0, 160.0]));
     }
 }

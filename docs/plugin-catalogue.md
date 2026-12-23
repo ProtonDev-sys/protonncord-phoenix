@@ -180,7 +180,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headings, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet (a heading of the member list has a title but no colour of its own) |
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned: Phoenix builds the role dot with the name on author lines, but where it picks the dot or the coloured name is not found |
-| CustomUserColors | Draws the names of users you list in colours you pick | done |
+| CustomUserColors | Draws the names of people you pick in colours of your choice | done |
 | MentionAvatars | Avatars beside user mentions | planned: needs an image beside each mention; renderers can change and colour message text but not put images in it |
 | ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
 | UserMessagesPronouns | Shows the author's pronouns after their name on the author line | done: from the profile once Phoenix has loaded it, which it does when the profile is opened |

@@ -5,14 +5,18 @@
 //! The repositories are public data from GitHub's API, asked for by the
 //! GitHub account's ID; nothing of the Discord account is sent. Phoenix
 //! waits for the profile hook, so the hook waits for GitHub at most a
-//! second and a half and otherwise shows the profile without the list; the
-//! answer is kept, so the next time the profile is shown it has it.
+//! second and otherwise shows the profile without the list; the answer is
+//! kept, so the next time the profile is shown it has it. An old answer is
+//! shown while a new one is asked for.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Request, Status, export_plugin,
     options::{Opt, Options},
 };
-use serde_json::{Value, json};
+use protonncord_plugin_kit::{
+    plain,
+    serde_json::{self, Value, json},
+};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -22,20 +26,15 @@ use std::{
 
 const TITLE: &str = "GithubRepos";
 const DESCRIPTION: &str = "Shows the most starred repositories of a profile's GitHub account under its bio.";
-const COUNT: &str = "count";
 const DESCRIPTIONS: &str = "descriptions";
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Under the bio", ""),
-    Opt::switch(DESCRIPTIONS, "Descriptions", "", true),
-    Opt::switch(COUNT, "Repository count", "", true),
-];
+const OPTIONS: &[Opt] = &[Opt::switch(DESCRIPTIONS, "Descriptions", "", true)];
 
 /// How many repositories are shown, at most.
 const SHOWN: usize = 5;
-/// How long the hook waits for GitHub.
-const WAIT: Duration = Duration::from_millis(1500);
-/// How long an answer is kept, and how long a failure waits.
+/// How long after GitHub was asked a profile waits for its answer.
+const WAIT: Duration = Duration::from_secs(1);
+/// How long an answer is new, and how long to wait after a failure.
 const KEEP: Duration = Duration::from_secs(3600);
 const RETRY: Duration = Duration::from_secs(600);
 /// The most accounts kept.
@@ -59,18 +58,31 @@ struct Repos {
     top: Vec<Repo>,
 }
 
-enum Lookup {
-    Pending,
-    Found(Repos, Instant),
-    Failed(Instant),
+/// What is known of an account.
+struct Lookup {
+    /// GitHub's last good answer.
+    repos: Option<Repos>,
+    asked: Instant,
+    /// How long from then on it is not asked again; `None` while it is
+    /// being asked.
+    rests: Option<Duration>,
+}
+
+/// Makes room for one more account: the one asked about longest ago goes.
+fn make_room(kept: &mut HashMap<u64, Lookup>) {
+    if kept.len() >= MOST_KEPT
+        && let Some(oldest) = kept.iter().filter(|(_, lookup)| lookup.rests.is_some()).min_by_key(|(_, lookup)| lookup.asked).map(|(id, _)| *id)
+    {
+        kept.remove(&oldest);
+    }
 }
 
 /// The GitHub account a profile has connected: its ID and login.
 fn github(profile: &Value) -> Option<(u64, String)> {
     let account = profile["connected_accounts"].as_array()?.iter().find(|account| account["type"] == "github")?;
-    let id = account["id"].as_str()?.parse().ok()?;
+    let id = account["id"].as_str().and_then(|id| id.parse().ok()).or_else(|| account["id"].as_u64())?;
     let login = account["name"].as_str().filter(|login| !login.is_empty() && login.len() <= 39)?;
-    login.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-').then(|| (id, login.to_owned()))
+    login.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')).then(|| (id, login.to_owned()))
 }
 
 /// GitHub's list of repositories, most starred first.
@@ -93,35 +105,12 @@ fn read_repos(body: &[u8], login: &str) -> Option<Repos> {
     Some(Repos { login: login.to_owned(), total, top: repos })
 }
 
-/// Markdown characters escaped, control characters gone, so text is drawn
-/// as written.
-fn plain(text: &str, most: usize) -> String {
-    let mut out = String::new();
-    for (count, c) in text.chars().filter(|c| !c.is_control()).enumerate() {
-        if count == most {
-            out.push('…');
-            break;
-        }
-        if "\\*_~`|[]()<>#-:".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// The lines under the bio.
-fn lines(repos: &Repos, count: bool, descriptions: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    let head = if count {
-        let plural = if repos.total == 1 { "repository" } else { "repositories" };
-        // GitHub gives at most 100 in one answer.
-        let total = if repos.total >= 100 { "100+".to_owned() } else { repos.total.to_string() };
-        format!("**GitHub** · {} · {total} public {plural}", plain(&repos.login, 39))
-    } else {
-        format!("**GitHub** · {}", plain(&repos.login, 39))
-    };
-    lines.push(head);
+fn lines(repos: &Repos, descriptions: bool) -> Vec<String> {
+    let plural = if repos.total == 1 { "repository" } else { "repositories" };
+    // GitHub gives at most 100 in one answer.
+    let total = if repos.total >= 100 { "100+".to_owned() } else { repos.total.to_string() };
+    let mut lines = vec![format!("**GitHub** · {} · {total} public {plural}", plain(&repos.login, 39))];
     for repo in &repos.top {
         let mut line = format!("★ {} · **{}**", repo.stars, plain(&repo.name, 100));
         if descriptions && let Some(description) = &repo.description {
@@ -142,11 +131,13 @@ struct Shared {
     /// By GitHub account ID.
     kept: Mutex<HashMap<u64, Lookup>>,
     arrived: Condvar,
+    /// When GitHub, which answers so many times an hour, may be asked again.
+    limited: Mutex<Option<Instant>>,
 }
 
 impl Shared {
     fn answer(&self, repos: &Repos) -> String {
-        json!({ "lines": lines(repos, self.options.on(COUNT), self.options.on(DESCRIPTIONS)) }).to_string()
+        json!({ "lines": lines(repos, self.options.on(DESCRIPTIONS)) }).to_string()
     }
 
     /// The profile hook: the lines for the profile's GitHub account, if
@@ -154,37 +145,36 @@ impl Shared {
     fn hook(self: &Arc<Self>, json: &str) -> Option<String> {
         let profile: Value = serde_json::from_str(json).ok()?;
         let (id, login) = github(&profile)?;
-        let deadline = Instant::now() + WAIT;
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let ask = match kept.get(&id) {
-            Some(Lookup::Found(_, at)) => at.elapsed() >= KEEP,
-            Some(Lookup::Failed(at)) => at.elapsed() >= RETRY,
-            Some(Lookup::Pending) => false,
-            None => true,
-        };
-        if ask {
-            if kept.len() >= MOST_KEPT {
-                kept.retain(|_, lookup| matches!(lookup, Lookup::Pending));
-            }
-            kept.insert(id, Lookup::Pending);
+        let due = kept.get(&id).is_none_or(|lookup| lookup.rests.is_some_and(|rests| lookup.asked.elapsed() >= rests));
+        let limited = self.limited.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
+        if due && !limited {
+            let repos = kept.remove(&id).and_then(|lookup| lookup.repos);
+            make_room(&mut kept);
+            kept.insert(id, Lookup { repos, asked: Instant::now(), rests: None });
+            drop(kept);
             let shared = Arc::clone(self);
-            // Dropping the handle would cancel the fetch before it runs.
-            match self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.fetch(id, &login))) {
-                Ok(fetching) => fetching.detach(),
+            let asking = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.fetch(id, &login)));
+            kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            match asking {
+                // Dropping the handle would cancel the fetch before it runs.
+                Ok(asking) => asking.detach(),
                 Err(_) => {
-                    kept.remove(&id);
-                    return None;
+                    if let Some(lookup) = kept.get_mut(&id) {
+                        lookup.rests = Some(RETRY);
+                    }
                 }
             }
         }
         loop {
-            match kept.get(&id) {
-                Some(Lookup::Found(repos, _)) => return Some(self.answer(repos)),
-                Some(Lookup::Pending) => {}
-                _ => return None,
+            let lookup = kept.get(&id)?;
+            if let Some(repos) = &lookup.repos {
+                return Some(self.answer(repos));
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            // Counted from when it was asked: a profile is shown several
+            // times in a row, and waits once.
+            let left = WAIT.saturating_sub(lookup.asked.elapsed());
+            if lookup.rests.is_some() || left.is_zero() {
                 return None;
             }
             kept = self.arrived.wait_timeout(kept, left).unwrap_or_else(PoisonError::into_inner).0;
@@ -203,6 +193,9 @@ impl Shared {
             Ok((200, body)) => read_repos(&body, login),
             Ok((status, _)) => {
                 self.host.log(LogLevel::WARN, &format!("GitHub answered {status}"));
+                if matches!(status, 403 | 429) {
+                    *self.limited.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + RETRY);
+                }
                 None
             }
             Err(status) => {
@@ -210,15 +203,13 @@ impl Shared {
                 None
             }
         };
+        if let Some(repos) = &found {
+            self.host.log(LogLevel::INFO, &format!("read {} repositories of a GitHub account", repos.total));
+        }
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        match found {
-            Some(repos) => {
-                self.host.log(LogLevel::INFO, &format!("read {} repositories of a GitHub account", repos.total));
-                kept.insert(id, Lookup::Found(repos, Instant::now()));
-            }
-            None => {
-                kept.insert(id, Lookup::Failed(Instant::now()));
-            }
+        if let Some(lookup) = kept.get_mut(&id) {
+            lookup.rests = Some(if found.is_some() { KEEP } else { RETRY });
+            lookup.repos = found.or(lookup.repos.take());
         }
         self.arrived.notify_all();
     }
@@ -230,7 +221,7 @@ struct GithubRepos {
 
 impl Plugin for GithubRepos {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, options: Options::load(host, OPTIONS)?, kept: Mutex::new(HashMap::new()), arrived: Condvar::new() };
+        let shared = Shared { host, options: Options::load(host, OPTIONS)?, kept: Mutex::new(HashMap::new()), arrived: Condvar::new(), limited: Mutex::new(None) };
         Ok(Self { shared: Arc::new(shared) })
     }
 
@@ -279,6 +270,8 @@ mod tests {
         let profile = json!({"connected_accounts": [{"type": "steam", "id": "1", "name": "x"},
             {"type": "github", "id": "72932384", "name": "ProtonDev-sys", "verified": true}]});
         assert_eq!(github(&profile), Some((72_932_384, "ProtonDev-sys".into())));
+        // An ID may be a number, and an old login or a company's has a `_`.
+        assert_eq!(github(&json!({"connected_accounts": [{"type": "github", "id": 7, "name": "a_b"}]})), Some((7, "a_b".into())));
         assert_eq!(github(&json!({"connected_accounts": [{"type": "github", "id": "1", "name": "a/b"}]})), None);
         assert_eq!(github(&json!({"connected_accounts": []})), None);
     }
@@ -291,11 +284,11 @@ mod tests {
         let repos = read_repos(body, "someone").unwrap();
         assert_eq!(repos.total, 3);
         assert_eq!(repos.top.iter().map(|repo| repo.name.as_str()).collect::<Vec<_>>(), ["big", "mid", "small"]);
-        let shown = lines(&repos, true, true);
+        let shown = lines(&repos, true);
         assert_eq!(shown[0], "**GitHub** · someone · 3 public repositories");
         assert_eq!(shown[1], "★ 120 · **big** · A \\*big\\* one");
         assert_eq!(shown[2], "★ 7 · **mid**");
-        assert_eq!(lines(&repos, false, false)[1], "★ 120 · **big**");
+        assert_eq!(lines(&repos, false)[1], "★ 120 · **big**");
         assert_eq!(read_repos(b"{}", "x"), None);
     }
 
@@ -303,7 +296,20 @@ mod tests {
     fn lines_stay_within_what_the_host_draws() {
         let repo = Repo { name: "n".repeat(300), stars: 1, description: Some("d".repeat(300)) };
         let repos = Repos { login: "a".into(), total: 1, top: vec![repo] };
-        assert!(lines(&repos, true, true).iter().all(|line| line.chars().count() <= MOST_LINE));
+        assert!(lines(&repos, true).iter().all(|line| line.chars().count() <= MOST_LINE));
+    }
+
+    #[test]
+    fn the_account_asked_about_longest_ago_makes_room() {
+        let start = Instant::now();
+        let mut kept: HashMap<u64, Lookup> = (0..MOST_KEPT as u64)
+            .map(|id| (id, Lookup { repos: None, asked: start + Duration::from_secs(id), rests: (id != 0).then_some(KEEP) }))
+            .collect();
+        make_room(&mut kept);
+        // The first is still being asked about.
+        assert_eq!((kept.len(), kept.contains_key(&0), kept.contains_key(&1)), (MOST_KEPT - 1, true, false));
+        make_room(&mut kept);
+        assert_eq!(kept.len(), MOST_KEPT - 1);
     }
 
     #[test]
@@ -312,7 +318,7 @@ mod tests {
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
         let items = manifest["settings"]["items"].as_array().unwrap();
-        assert_eq!((items[1]["id"].as_str(), items[2]["id"].as_str()), (Some(DESCRIPTIONS), Some(COUNT)));
+        assert_eq!((items.len(), items[0]["id"].as_str()), (1, Some(DESCRIPTIONS)));
         assert_eq!(manifest["capabilities"], json!(["profiles", "net", "tasks", "settings", "storage"]));
     }
 }

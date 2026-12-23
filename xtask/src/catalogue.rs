@@ -2462,16 +2462,11 @@ fn write_times_as_set(phoenix: &Phoenix, captures: &Path) -> Result {
 /// in are skipped; none may show a wrong time, and one must show both.
 fn show_their_time(phoenix: &Phoenix, captures: &Path) -> Result {
     let authors = read_author_lines(phoenix, captures, "timezones")?;
-    // `02:52 · 08:22 UTC+5:30`; the OCR may drop the zone, the dot or a
-    // colon, so the second time is checked against the first. The test
-    // machine's own zone is never UTC+5:30 itself, or both would be the
-    // same.
+    // `02:52 · 08:22`; the OCR may drop the dot or a colon, so the second
+    // time is checked against the first. The test machine's own zone is
+    // never UTC+5:30 itself, or both would be the same.
     let times = |time: &str| -> Vec<i32> {
-        // Before the zone, whose `5:30` is not a time.
-        time.split("UTC")
-            .next()
-            .unwrap_or_default()
-            .split(|c: char| !c.is_ascii_digit() && c != ':')
+        time.split(|c: char| !c.is_ascii_digit() && c != ':')
             .map(|part| part.replace(':', ""))
             .filter(|digits| (3..=4).contains(&digits.len()))
             .filter_map(|digits| {

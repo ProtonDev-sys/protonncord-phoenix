@@ -298,7 +298,7 @@ Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpsca
 
 ## CursorBuddy
 
-A pet follows your mouse over Phoenix's window: Oneko the cat, who naps or scratches once it catches up, or with **Fatass Horse** on, the horse, who fades when the mouse is on it and wanders off after 9 seconds of it still. Speed, frame rate, the cat's fur and outline colours and the horse's size can be set. Clicks go through it. The sprites are the ones Equicord uses, downloaded when it starts. The horse does not shake the window, as Equicord's can.
+A pet follows your mouse over Phoenix's window. **Pet** is Oneko the cat, who naps or scratches once it catches up, or the Fatass Horse, who fades when the mouse is on it and wanders off after 9 seconds of it still. **Speed** sets how fast it runs; **Fur** and **Outline** colour the cat, and **Size**, **Fade near the mouse** and **Roam when the mouse is still** are the horse's. It sleeps once the mouse has been still for five minutes, or one with another window in front, and then costs nothing. Clicks go through it. The sprites are the ones Equicord uses, downloaded once. The horse does not shake the window, as Equicord's can.
 
 ## RelationshipNotifier
 
@@ -310,7 +310,7 @@ Other people's profiles are shown without their Nitro theme colours, in the plai
 
 ## FakeProfileThemes
 
-Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Primary and accent** (such as `#5865f2, #eb459e`), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
+Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. A profile with colours from Nitro keeps those. To set yours, pick **Primary** and **Accent** (or paste two such as `#5865f2,#eb459e` in either), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
 
 ## VoiceJoinMessages
 
@@ -326,15 +326,15 @@ Counts the DMs whose last message is from the other person. Its page lists them,
 
 ## ShowMeYourName
 
-The author line of a message shows the author's username in brackets after their display name or server nickname, as `Some One (someone)`. **Username first** writes `someone (Some One)`, and **Username only** shows just the username. A name that already is the username is left alone. A name it changes is drawn in the theme's name colour, without the author's own display name colours or effect.
+The author line of a message shows the author's username in brackets after their display name or server nickname, as `Some One (someone)`. **Show names as** can turn that round, as `someone (Some One)`, or show just the username. A name that already is the username is left alone. A name it changes is drawn in the theme's name colour, without the author's own display name colours or effect.
 
 ## CustomUserColors
 
-Draws the names of the users you list in colours you pick. **Users and colours** takes `who=#rrggbb` pairs separated by commas, where `who` is a user ID, a username or a display name; IDs are matched first. With **Over role colours** off, names that have a role colour keep it.
+Draws the names of people you pick in colours of your choice. **People** picks them by name, and **Colour Their Name** on anybody's menu picks them too; each then has a row to set their colour, and emptying it takes them off. With **Over role colours** off, names that have a role colour keep it.
 
 ## IrcColors
 
-Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness (%)** (10 to 90) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
+Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness** makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
 
 ## CustomTimestamps
 
@@ -342,7 +342,7 @@ The time on a message's author line is written in one of eight ways you pick fro
 
 ## Timezones
 
-After the time on a message's author line goes the time it was for its author, as `12:00 · 16:30 UTC+4:30`, for the users you give a time zone. **Users and time zones** takes `who=UTC+5:30` pairs separated by commas, where `who` is a user ID, a username or a display name. Zones are offsets from UTC, so summer time is not followed. **12-hour clock** writes their time as `4:30 PM`.
+After the time on a message's author line goes the time it was for its author, as `12:00 · 16:30`, with the weekday where their day is another. **People** picks who by name, and **Show Their Time** on anybody's menu picks them too; each then has a row to choose their time zone from, by country. Summer time is followed. The 12 or 24-hour clock is the one Discord uses.
 
 ## PinIcon
 
@@ -450,21 +450,21 @@ A message's menu gets **Suppress Embeds** when the message shows link embeds, wh
 
 ## ShowRolesInChat
 
-The author's highest role in the server goes after their name on the author line. **Hidden roles** takes role names or IDs, separated by commas, that are never shown; the next highest role is shown instead. Bots' roles are shown only with **Bots** on. A role is shown once Phoenix has loaded the author as a member, which it does for the messages on screen soon after a channel opens. The tag is plain text: Equicord's role icon and colour are not drawn.
+The author's highest role in the server goes after their name on the author line. **Hidden roles** is a list of role names that are never shown; the next highest role is shown instead. Roles whose name is only a line or a blank, and a bot's role named like the bot, are passed over. Bots' roles are shown only with **Bots** on. A role is shown once Phoenix has loaded the author as a member, which it does for the messages on screen soon after a channel opens. The tag is plain text: Equicord's role icon and colour are not drawn.
 
 ## MoreUserTags
 
-The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands), **Owner** for the server's owner, **Admin** for the Administrator permission, **Staff** for managing the server, channels or roles, **Mod** for managing messages or kicking or banning, **VC Mod** for moving, muting or deafening in voice, and **Chat Mod** for timing people out. Each tag's text can be changed; an empty text hides that tag, and with **Owner** hidden the owner gets no tag. Permissions are the server's, from `@everyone` and the author's roles; a channel's own overwrites are not counted. **Not on bots** leaves bots untagged, other than webhooks, and **Followed channels** also tags webhook messages that come from a followed channel. Discord's own **APP** tag is left as it is.
+The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands, nor messages from a followed channel), **Owner** for the server's owner, **Admin** for administrators, **Staff** for who manages the server, channels or roles, **Mod** for who manages messages, kicks or bans, **VC Mod** for who moves, mutes or deafens in voice, and **Chat Mod** for who times people out. Each tag's text can be changed; an empty one is no tag, and with none for the server's owner they get no other either. What counts is what the author's own roles allow in the server: not what everybody there may do, nor a channel's own overwrites. **Bots** can be left untagged, other than webhooks. Discord's own **APP** tag is left as it is.
 
 The same tag goes after people's names in a server's member list, unless **Member list** is off. Webhooks have no rows there. A long name, or one with a server tag beside it, can leave no room for the tag.
 
 ## PlatformIndicators
 
-A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words, not icons** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
+A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🕹️ a console. **Show devices as** can write Desktop, Mobile, Web or Console instead. Bots are left out. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
 
 ## ShowTimeoutDuration
 
-A timed-out member's row in a server's member list shows how long the timeout has left after their name, such as ⏳ 1h 29m, and counts down every half minute. Phoenix tells plugins of timeouts in the member list only, so their messages do not show it.
+A timed-out member's row in a server's member list shows how long the timeout has left after their name, such as ⏳ 1h 29m, and counts down. Phoenix tells plugins of timeouts in the member list only, so their messages do not show it.
 
 ## RoleColorEverywhere
 
@@ -508,7 +508,7 @@ Each `@someone` in a message you send becomes a mention of someone in the conver
 
 ## FriendInvites
 
-`/create-friend-invite` makes a friend invite link and shows it in a window with **Copy link**. `/view-friend-invites` lists your invites with when each expires and how often it was used. `/revoke-friend-invites` revokes all of them, or only the one whose code you give.
+`/create-friend-invite` makes a friend invite link and shows it in a window with **Copy link**. `/view-friend-invites` lists your invites with when each expires and how often it was used. `/revoke-friend-invites` revokes all of them, or only the one whose code or link you give. FriendCodes does the same on its page.
 
 ## SpotifyShareCommands
 
@@ -548,7 +548,7 @@ Games and other activities you choose are left out of the presence Phoenix sends
 
 ## FriendCodes
 
-The plugin's page lists your friend codes, Discord's friend invites, with when each expires and how often it was used. **Make** makes a new one, **Copy** copies a code's link, and **Revoke all** revokes them. The list is read once Discord has signed in, after each change, and every five minutes. The original puts this on the Add Friend page; Phoenix's is not mapped yet, so it is on the plugin's page.
+The plugin's page lists your friend codes, Discord's friend invites, with when each expires and how often it was used. **Make** makes a new one, **Copy** copies a code's link, **Revoke this code**, folded under each, revokes one, and **Revoke all** all of them. The list is read once Discord has signed in, whenever a button is pressed, and every quarter of an hour. The original puts this on the Add Friend page; Phoenix's is not mapped yet, so it is on the plugin's page.
 
 ## ViewIcons
 
@@ -556,7 +556,7 @@ The plugin's page lists your friend codes, Discord's friend invites, with when e
 
 ## GithubRepos
 
-A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars and descriptions, and how many public repositories it has. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second and a half: when GitHub is slower, the list shows the next time the profile is opened. Answers are kept for an hour.
+A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars, and how many public repositories it has. **Descriptions** adds what each says it is. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second: when GitHub is slower, the list shows the next time the profile is opened. Answers are asked for again after an hour, and the old one shows until the new one is there.
 
 ## CustomSounds
 
@@ -610,9 +610,7 @@ A server's menu gets **View Server Info**, a window with its name, ID, when it w
 
 ## CleanChannelName
 
-A server's channel list shows channel names without emoji and decoration: `🆕-product-updates` as `product-updates`, `📢 | Announcements` as `Announcements`, small capitals and full-width letters as plain ones. Voice channels and categories keep spaces between words; other channels get dashes. A name made only of emoji is left. The channels keep their names everywhere else, in the window title and in channel settings among them, and nothing is changed on Discord.
-
-A channel's menu gets **Keep Original Name**, which leaves that channel as it is, or cleans it again when it was kept. The plugin's page lists the kept channels by ID. A change shows from the next time Phoenix builds the list, which it does whenever something in it changes; switched off, the list goes back to Phoenix's names the same way.
+A server's channel list shows channel names without emoji and decoration: `🆕-product-updates` as `product-updates`, `📢 | Announcements` as `Announcements`, small capitals and full-width letters as plain ones. Voice channels and categories keep spaces between words; other channels get dashes. A name made only of emoji is left. **Keep Original Name** on a channel's menu leaves that channel as it is, and **Keep original names** on the plugin's page lists those channels. The channels keep their names everywhere else, in the window title and in channel settings among them, and nothing is changed on Discord.
 
 ## PermissionsViewer
 
@@ -632,7 +630,7 @@ An author's pronouns go after their name on the author line, as their profile gi
 
 ## ShowBadgesInChat
 
-An author's profile badges go after their name on the author line as short names, at most three: Staff, Partner, HypeSquad Events, Bravery, Brilliance, Balance, Bug Hunter, Early Supporter, Active Developer, Nitro, Booster and the rest. **Nitro**, **Server boosting** and **Other badges** pick which are shown. As with UserMessagesPronouns, they come from the profile once Phoenix has loaded it. Equicord draws the badges' icons; here they are text.
+An author's profile badges go after their name on the author line as short names, at most three: Staff, Partner, HypeSquad Events, Bravery, Brilliance, Balance, Bug Hunter, Early Supporter, Active Developer, Nitro, Booster and the rest. **Nitro**, **Server boosting** and **Other badges** pick which are shown. As with UserMessagesPronouns, they come from the profile once you have opened it. Equicord draws the badges' icons; here they are text.
 
 ## FriendshipRanks
 
@@ -672,7 +670,7 @@ In a server's member list, the line under the name of someone listening to Spoti
 
 ## BetterActivities
 
-In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Spotify and Twitch first** is off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
+In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first, **Icons** and **List every activity** switch either off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
 
 ## ShowAllMessageButtons
 

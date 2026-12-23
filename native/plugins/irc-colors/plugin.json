@@ -15,7 +15,7 @@
     "title": "IrcColors",
     "description": "Gives every user's name a colour of its own.",
     "items": [
-      {"kind": "input", "id": "lightness", "title": "Lightness (%)", "value": "70"},
+      {"kind": "input", "id": "lightness", "title": "Lightness", "value": "70", "shape": "slider 10 90 5 %"},
       {"kind": "switch", "id": "over_roles", "title": "Over role colours", "checked": false}
     ]
   }

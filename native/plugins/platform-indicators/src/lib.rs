@@ -29,17 +29,22 @@ const DEVICES: &[(&str, &str, &str)] = &[
     ("desktop", "🖥️", "Desktop"),
     ("mobile", "📱", "Mobile"),
     ("web", "🌐", "Web"),
-    ("embedded", "🎮", "Console"),
+    // Not a gamepad: BetterActivities has that for playing a game.
+    ("embedded", "🕹️", "Console"),
 ];
 
-const OPTIONS: &[Opt] = &[
-    Opt::switch("words", "Words, not icons", "", false),
-    Opt::switch("bots", "Bots", "", false),
-];
+const OPTIONS: &[Opt] = &[Opt::choice("words", "Show devices as", "", &["Icons", WORDS], "Icons")];
+const WORDS: &str = "Words";
 
-/// The tag for `member`, if Discord says they are on any device.
-fn platforms(member: &Listed, words: bool, bots: bool) -> Option<String> {
-    if member.bot && !bots {
+/// Whether the row in `json` says nothing of devices, as most do.
+fn none_named(json: &str) -> bool {
+    !json.contains(r#""client_status""#) || json.contains(r#""client_status":{}"#)
+}
+
+/// The tag for `member`, if Discord says they are on any device. A bot is
+/// always on the web, which says nothing.
+fn platforms(member: &Listed, words: bool) -> Option<String> {
+    if member.bot {
         return None;
     }
     let presence = member.presence.as_ref()?;
@@ -76,8 +81,10 @@ impl Plugin for PlatformIndicators {
         // Each tag shown, logged once.
         let logged = Mutex::new(HashSet::new());
         self.host.member_list()?.set(move |row| {
-            let member = listed(row.json)?;
-            let tag = platforms(&member, options.on("words"), options.on("bots"))?;
+            if none_named(row.json) {
+                return None;
+            }
+            let tag = platforms(&listed(row.json)?, options.text("words") == WORDS)?;
             if logged.lock().unwrap_or_else(PoisonError::into_inner).insert(tag.clone()) {
                 host.log(LogLevel::INFO, &format!("showed the devices \"{tag}\""));
             }
@@ -127,22 +134,23 @@ mod tests {
     #[test]
     fn devices_are_shown_in_order() {
         let member = on(&[("web", "online"), ("desktop", "idle")]);
-        assert_eq!(platforms(&member, false, false).as_deref(), Some("🖥️ 🌐"));
-        assert_eq!(platforms(&member, true, false).as_deref(), Some("Desktop Web"));
-        assert_eq!(platforms(&on(&[("embedded", "dnd")]), true, false).as_deref(), Some("Console"));
+        assert_eq!(platforms(&member, false).as_deref(), Some("🖥️ 🌐"));
+        assert_eq!(platforms(&member, true).as_deref(), Some("Desktop Web"));
+        assert_eq!(platforms(&on(&[("embedded", "dnd")]), true).as_deref(), Some("Console"));
     }
 
     #[test]
     fn nobody_offline_or_unknown_is_tagged() {
-        assert_eq!(platforms(&Listed::default(), false, false), None);
-        assert_eq!(platforms(&on(&[]), false, false), None);
+        assert_eq!(platforms(&Listed::default(), false), None);
+        assert_eq!(platforms(&on(&[]), false), None);
         let mut offline = on(&[("mobile", "online")]);
         offline.presence.as_mut().unwrap().status = "offline".into();
-        assert_eq!(platforms(&offline, false, false), None);
+        assert_eq!(platforms(&offline, false), None);
         let mut bot = on(&[("web", "online")]);
         bot.bot = true;
-        assert_eq!(platforms(&bot, false, false), None);
-        assert_eq!(platforms(&bot, false, true).as_deref(), Some("🌐"));
+        assert_eq!(platforms(&bot, false), None);
+        assert!(none_named(r#"{"id":"7","presence":null}"#) && none_named(r#"{"presence":{"client_status":{},"status":"idle"}}"#));
+        assert!(!none_named(r#"{"presence":{"client_status":{"web":"idle"}}}"#));
     }
 
     #[test]
@@ -150,13 +158,9 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        let items = manifest["settings"]["items"].as_array().unwrap();
-        for (item, option) in items.iter().zip(OPTIONS) {
-            let Opt::Switch { id, title, subtitle, default } = *option else { panic!() };
-            assert_eq!((&item["id"], &item["title"], &item["checked"]), (&id.into(), &title.into(), &default.into()));
-            assert_eq!(item["subtitle"].as_str().unwrap_or(""), subtitle);
-        }
-        assert_eq!(items.len(), OPTIONS.len());
+        let [Opt::Choice { id, title, options, default, .. }] = *OPTIONS else { panic!() };
+        assert_eq!(manifest["settings"]["items"], serde_json::json!([{"kind": "choice", "id": id, "title": title, "options": options, "chosen": 0}]));
+        assert_eq!(options[0], default);
         assert_eq!(manifest["capabilities"], serde_json::json!(["member_list", "settings", "storage"]));
     }
 }
