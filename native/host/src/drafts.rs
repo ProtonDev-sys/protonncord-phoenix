@@ -394,21 +394,33 @@ pub(crate) fn arrived(sink: &str) {
 /// file by its name is Phoenix taking back a draft the user removed: its
 /// file goes at once, and is not sealed with the others.
 pub(crate) fn removed(paths: &[String]) {
-    let Some(path) = paths.iter().find(|path| path.starts_with("/attachments/")) else { return };
-    let gone = {
-        let mut drafts = DRAFTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(drafts) = drafts.as_mut() else { return };
-        // The name's last part is random, whatever the path escapes.
-        let named = |uploaded: &str| uploaded.rsplit('/').next().is_some_and(|file| file.len() >= 16 && path.contains(file));
-        let Some(name) = drafts.keys().find(|uploaded| named(uploaded)).cloned() else { return };
-        drafts.remove(&name)
-    };
+    let gone = paths.iter().filter_map(|path| path.strip_prefix("/attachments/")).find_map(|name| {
+        let name = unescaped(name.split('?').next()?)?;
+        DRAFTS.lock().unwrap_or_else(PoisonError::into_inner).as_mut()?.remove(&name)
+    });
     if let Some(draft) = gone {
         media::take_draft(&draft.sink);
         if !draft.held {
             crate::presealed::changed(draft.channel);
         }
     }
+}
+
+/// The text a part of a path stands for, its `%2F` and the like read.
+fn unescaped(part: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(part.len());
+    let mut rest = part.as_bytes();
+    while let [first, after @ ..] = rest {
+        rest = after;
+        if *first != b'%' {
+            bytes.push(*first);
+            continue;
+        }
+        let digit = |at: usize| after.get(at).and_then(|&digit| (digit as char).to_digit(16));
+        bytes.push((digit(0)? * 16 + digit(1)?) as u8);
+        rest = &after[2..];
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Where Discord takes one encrypted file.
@@ -728,7 +740,7 @@ mod tests {
         );
         // The user removes one: Phoenix tells Discord by its uploaded name.
         removed(&["/channels/1/messages".into(), format!("/attachments/{}", first[1].0.replace('/', "%2F"))]);
-        removed(&["/attachments/abc%2Funknown-file-name.png".into()]);
+        removed(&["/attachments/abc%2Funknown-file-name.png".into(), "/attachments/%2".into()]);
         let left = waiting(CHANNEL).unwrap();
         assert_eq!(left.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["holiday photograph.png", "a third file here.bin"]);
         // Sent: what was listed before is still readable.
@@ -737,6 +749,15 @@ mod tests {
         assert_eq!(claimed.files[1].as_ref().unwrap()[..], *b"third");
         assert_eq!(left[0].data[..], *b"photo");
         assert!(waiting(CHANNEL).is_some_and(|files| files.is_empty()));
+    }
+
+    #[test]
+    fn a_name_in_a_path_is_read_as_it_was_written() {
+        assert_eq!(unescaped("abc%2Fa%20b.png").as_deref(), Some("abc/a b.png"));
+        assert_eq!(unescaped("abc/a.png").as_deref(), Some("abc/a.png"));
+        for broken in ["%", "%2", "%zz", "%ff"] {
+            assert_eq!(unescaped(broken), None, "{broken}");
+        }
     }
 
     #[test]

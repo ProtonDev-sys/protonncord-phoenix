@@ -1267,4 +1267,42 @@ mod tests {
             .is_err()
         );
     }
+
+    /// A body larger than one part arrives whole, and one nobody waits for
+    /// any more stops: a speed test's server takes what it is sent.
+    #[test]
+    #[ignore = "uploads a few megabytes of zeros to a public speed test"]
+    fn a_large_body_arrives_in_parts() {
+        let body = vec![0u8; (BODY_PART * 5) + 7];
+        let post = |body: &[u8], going: &(dyn Fn() -> bool + Sync)| {
+            exchange(
+                "speed.cloudflare.com",
+                "POST",
+                "/__up",
+                body,
+                body.len() as u32,
+                "Content-Type: application/octet-stream\r\n",
+                AGENT,
+                64 * 1024,
+                60_000,
+                None,
+                Instant::now(),
+                &mut None,
+                false,
+                None,
+                going,
+            )
+        };
+        let started = Instant::now();
+        let (status, _) = post(&body, &|| true).map_err(|failed| failed.text).unwrap();
+        assert_eq!(status, 200);
+        println!("{} bytes in {} ms", body.len(), started.elapsed().as_millis());
+        let asked = AtomicU64::new(0);
+        let stopped = post(&body, &|| asked.fetch_add(1, Ordering::Relaxed) < 2);
+        assert_eq!(stopped.map(|_| ()).map_err(|failed| failed.text), Err(UNWANTED.to_owned()));
+        assert!(asked.load(Ordering::Relaxed) <= 3);
+        // The connection it was on is not left in a state that breaks the
+        // next request.
+        assert_eq!(post(&body[..100], &|| true).map(|(status, _)| status).map_err(|failed| failed.text), Ok(200));
+    }
 }

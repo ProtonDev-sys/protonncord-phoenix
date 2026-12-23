@@ -41,7 +41,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 const SLOWER: u32 = 4;
 /// After this many of them the files are sealed when the message is sent.
 const MOST_WASTED: u32 = 4;
-/// How long after they were sealed the files are still sent as they are.
+/// How long after they were uploaded the files are still sent as they are.
 /// Discord keeps an upload no message has named for a while, not for ever.
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// The longest a message waits for its files to be sealed here, before it
@@ -68,7 +68,6 @@ pub(crate) struct Ahead {
     /// Each encrypted file's name and the name of its upload.
     pub(crate) sealed: Vec<(String, String)>,
     pub(crate) transfer: Arc<Transfer>,
-    made: Instant,
 }
 
 enum Stage {
@@ -113,10 +112,11 @@ fn board() -> MutexGuard<'static, Board> {
 }
 
 impl Board {
-    /// A file was added in `channel` or removed, and `any` says whether
-    /// there are some. Returns what to seal once they stay the same: for how
-    /// long they must, and the revision they are then at.
-    fn changed(&mut self, channel: u64, any: bool) -> Option<(u64, Duration)> {
+    /// A file was added in `channel` or removed, and `count` says how many
+    /// there are, if all of them are here. Returns what to seal once they
+    /// stay the same: for how long they must, and the revision they are then
+    /// at.
+    fn changed(&mut self, channel: u64, count: Option<usize>) -> Option<(u64, Duration)> {
         let revision = REVISION.fetch_add(1, Ordering::Relaxed);
         let writing =
             self.writing.entry(channel).or_insert(Writing { revision, stage: Stage::Open, wasted: 0 });
@@ -130,7 +130,11 @@ impl Board {
             }
         }
         let wasted = writing.wasted;
-        (any && wasted < MOST_WASTED).then(|| (revision, SETTLE * SLOWER.pow(wasted)))
+        if count == Some(0) {
+            // All were removed: whatever is added next is another message.
+            self.writing.remove(&channel);
+        }
+        (count.is_some_and(|count| count > 0) && wasted < MOST_WASTED).then(|| (revision, SETTLE * SLOWER.pow(wasted)))
     }
 
     /// Whether `channel`'s files are still those of `revision`. Notes that
@@ -175,10 +179,11 @@ impl Board {
                 Taken::Sealing
             }
             Stage::Ready(ahead) => {
-                let fits = ahead.account == account
-                    && ahead.files == files
-                    && now.saturating_duration_since(ahead.made) < LIFETIME
-                    && !matches!(ahead.transfer.ended(), Some((false, _)));
+                let good = match ahead.transfer.ended() {
+                    None => true,
+                    Some((there, at)) => there && now.saturating_duration_since(at) < LIFETIME,
+                };
+                let fits = good && ahead.account == account && ahead.files == files;
                 if fits {
                     return Taken::Ready(ahead);
                 }
@@ -194,8 +199,8 @@ impl Board {
 /// `channel`, when it is here, and when one is removed.
 pub(crate) fn changed(channel: u64) {
     // Before the board is held: what is waiting has a lock of its own.
-    let any = drafts::waiting(channel).is_some_and(|files| !files.is_empty());
-    let next = board().changed(channel, any);
+    let count = drafts::waiting(channel).map(|files| files.len());
+    let next = board().changed(channel, count);
     ENDED.notify_all();
     let Some((revision, settle)) = next.filter(|_| send::has_file_preparer()) else { return };
     let _ = std::thread::Builder::new().name("protoncord-ahead".into()).spawn(move || {
@@ -266,7 +271,7 @@ fn seal_as(
         let bytes: usize = prepared.files.iter().map(|(_, bytes)| bytes.len()).sum();
         let sealed = prepared.files.iter().zip(&slots).map(|((name, _), slot)| (name.clone(), slot.uploaded.clone())).collect();
         let transfer = start(slots, prepared.files);
-        Ok((bytes, Ahead { account, files: files.clone(), generation, number: prepared.number, sealed, transfer, made: Instant::now() }))
+        Ok((bytes, Ahead { account, files: files.clone(), generation, number: prepared.number, sealed, transfer }))
     })();
     match made {
         Ok((bytes, ahead)) => {
@@ -331,7 +336,6 @@ mod tests {
             number: 5,
             sealed: Vec::new(),
             transfer: Transfer::start(Vec::new(), Vec::new()),
-            made: Instant::now(),
         }
     }
 
@@ -340,7 +344,7 @@ mod tests {
         let (mut board, now) = (Board::default(), Instant::now());
         let (a, b) = (file("a.png"), file("b.png"));
         let ready = |board: &mut Board, files: &[Attached]| {
-            let (revision, _) = board.changed(9, true).unwrap();
+            let (revision, _) = board.changed(9, Some(1)).unwrap();
             assert!(board.begin(9, revision, 7, files));
             assert!(matches!(board.take(9, 7, files, now), Taken::Sealing));
             assert!(board.sealed(9, revision, Some(ahead(7, files))));
@@ -391,7 +395,7 @@ mod tests {
             Attached { uploaded: "up/a.jpg".into(), name: "a.jpg".into(), mime: "image/png".into(), spoiler: false },
             Attached { uploaded: "up/b.txt".into(), name: "b.txt".into(), mime: "text/plain".into(), spoiler: false },
         ];
-        let (revision, _) = board().changed(CHANNEL, true).unwrap();
+        let (revision, _) = board().changed(CHANNEL, Some(1)).unwrap();
         let (begun, sealing) = std::sync::mpsc::channel();
         let sealer = std::thread::spawn(move || {
             seal_as(
@@ -421,7 +425,7 @@ mod tests {
         assert!(take(7, CHANNEL, &sent).is_none());
         // Discord refused the reservation: the send seals them itself, and
         // does not wait for what will not come.
-        let (revision, _) = board().changed(CHANNEL, true).unwrap();
+        let (revision, _) = board().changed(CHANNEL, Some(1)).unwrap();
         seal_as(
             7,
             CHANNEL,
@@ -438,14 +442,14 @@ mod tests {
     fn a_change_makes_what_was_sealed_worthless() {
         let mut board = Board::default();
         let a = file("a.png");
-        let (first, settle) = board.changed(9, true).unwrap();
+        let (first, settle) = board.changed(9, Some(1)).unwrap();
         assert_eq!(settle, SETTLE);
         // Another file came before this one was sealed: nothing was wasted.
-        let (second, settle) = board.changed(9, true).unwrap();
+        let (second, settle) = board.changed(9, Some(1)).unwrap();
         assert_eq!(settle, SETTLE);
         assert!(!board.begin(9, first, 7, std::slice::from_ref(&a)));
         assert!(board.begin(9, second, 7, std::slice::from_ref(&a)));
-        let (third, settle) = board.changed(9, true).unwrap();
+        let (third, settle) = board.changed(9, Some(1)).unwrap();
         assert_eq!(settle, SETTLE * SLOWER, "one was");
         assert!(!board.wanted(9, second));
         assert!(!board.sealed(9, second, Some(ahead(7, std::slice::from_ref(&a)))));
@@ -454,13 +458,18 @@ mod tests {
         assert!(matches!(board.take(9, 7, std::slice::from_ref(&a), Instant::now()), Taken::Nothing));
         // Changed again and again: left to the send.
         for _ in 0..MOST_WASTED {
-            let (revision, _) = board.changed(9, true).unwrap();
+            let (revision, _) = board.changed(9, Some(1)).unwrap();
             assert!(board.begin(9, revision, 7, std::slice::from_ref(&a)));
         }
-        assert!(board.changed(9, true).is_none());
+        assert!(board.changed(9, Some(1)).is_none());
         // The next message starts anew.
         assert!(matches!(board.take(9, 7, &[a], Instant::now()), Taken::Nothing));
-        assert_eq!(board.changed(9, true).unwrap().1, SETTLE);
-        assert!(board.changed(9, false).is_none(), "nothing is left to seal");
+        assert_eq!(board.changed(9, Some(1)).unwrap().1, SETTLE);
+        assert!(board.changed(9, None).is_none(), "one is still on its way here");
+        // Emptied: the next files are another message's, sealed at once.
+        let (revision, _) = board.changed(9, Some(1)).unwrap();
+        assert!(board.begin(9, revision, 7, &[file("b.png")]));
+        assert!(board.changed(9, Some(0)).is_none() && board.writing.is_empty());
+        assert_eq!(board.changed(9, Some(1)).unwrap().1, SETTLE);
     }
 }

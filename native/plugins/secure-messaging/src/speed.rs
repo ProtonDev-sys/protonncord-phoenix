@@ -137,7 +137,7 @@ fn speed() {
         assert_eq!(reader::accept_history(&mut next, ME, GROUP, &members, messages()).1.len(), PAGE as usize);
     }));
 
-    say("copy the state, as each send does twice", timed(200, || drop(black_box(state.clone()))));
+    say("copy the state, as each send does", timed(200, || drop(black_box(state.clone()))));
 
     let root = tempfile::tempdir().unwrap();
     let windows = vault::Windows::Direct;
@@ -156,10 +156,20 @@ fn speed() {
         drop(account.seal_text(GROUP, "on my way").unwrap());
     }));
 
+    account.state.shared_identity = false;
     let video = vec![7u8; 25 << 20];
-    let file = pcem::attachment::File { name: "clip.mp4", mime: "video/mp4", data: &video, spoiler: false };
-    let mut sealed = Vec::new();
-    say("seal a 25 MB file", timed(3, || {
-        sealed = pcem::attachment::seal(GROUP, ME, "", std::slice::from_ref(&file)).unwrap().1;
+    let file = FileToSeal { name: "clip.mp4", mime: "video/mp4", data: &video, spoiler: false };
+    let seal = |caption| prepared::Bundle::seal(ME.parse().unwrap(), channel, caption, std::slice::from_ref(&file)).unwrap().0;
+    say("a 25 MB file, sealed when its message is sent", timed(5, || {
+        let bundle = seal("look at this");
+        drop(account.seal_body(GROUP, &bundle.body, &[]).unwrap());
+        // Its copies are kept for the sender's row, not erased here.
+        std::mem::forget(bundle);
+    }));
+    let mut ready: Vec<_> = (0..5).map(|_| seal("")).collect();
+    say("the same, sealed while it was written", timed(5, || {
+        let bundle = ready.pop().unwrap().with_text("look at this").unwrap();
+        drop(account.seal_body(GROUP, &bundle.body, &[]).unwrap());
+        std::mem::forget(bundle);
     }));
 }

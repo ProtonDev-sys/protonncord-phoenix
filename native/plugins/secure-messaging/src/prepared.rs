@@ -49,7 +49,7 @@ impl Bundle {
     }
 
     /// The same files with the text `caption`. None if it cannot be sent.
-    fn with_text(mut self, caption: &str) -> Option<Self> {
+    pub(crate) fn with_text(mut self, caption: &str) -> Option<Self> {
         self.body = pcem::attachment::retext(&self.body, caption).ok()?;
         Some(self)
     }
@@ -131,8 +131,9 @@ impl Shared {
     /// cannot be sent: the host then has it sealed whole.
     pub(crate) fn finish_files(&self, user: u64, channel: u64, number: u64, text: &str) -> Option<String> {
         let bundle = self.shelf().take(user, channel, number)?.with_text(text)?;
-        let destination = self.check_destination(user, channel).ok()?;
-        self.sent(user, channel, self.seal_bundle(destination, text, bundle))
+        let envelope = self.check_destination(user, channel).and_then(|target| self.seal_bundle(target, text, bundle)).ok()?;
+        // Why it could not be sent is said by the sealer asked next.
+        self.sent(user, channel, Ok(envelope))
     }
 
     /// Seals the body of a message whose text is `text` and whose files are

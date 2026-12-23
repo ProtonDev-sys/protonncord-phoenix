@@ -26,6 +26,9 @@
 //! only for the open one, and only when the future names no protected
 //! one. Where any of this cannot be told nothing waits, and the gates do
 //! the work in the poll, as they always did.
+//!
+//! A message with encrypted files waits here too, for their upload: its
+//! envelope is made by then, and only the bytes are still on their way.
 
 use crate::{log, policy, send, sites::Site, tweaks::Tweak};
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
