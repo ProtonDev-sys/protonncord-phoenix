@@ -16,7 +16,7 @@ use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options, Row, table_text},
 };
-use protonncord_plugin_kit::edit_content;
+use protonncord_plugin_kit::{edit_content, one_line};
 use rules::Rules;
 use std::{
     ffi::c_void,
@@ -54,7 +54,8 @@ impl Shared {
     /// cannot be.
     fn read(&self) {
         let rules = Rules::new(&self.options.rows("rules"));
-        let problems = rules.problems.iter().map(|(find, why)| Row::Text { title: find.clone(), subtitle: why.clone() }).collect();
+        // The page is refused whole for a title that is too long.
+        let problems = rules.problems.iter().map(|(find, why)| Row::Text { title: one_line(find, 48), subtitle: one_line(why, 120) }).collect();
         *self.rules.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(rules);
         let _ = self.options.set_extra(problems);
     }
@@ -67,7 +68,11 @@ impl Shared {
             self.host.log(LogLevel::WARN, "rules.json cannot be read; its rules are not used");
             return;
         };
-        if self.options.rows("rules").is_empty() && !rows.is_empty() && self.options.set_text("rules", &table_text(&rows)).is_err() {
+        if self.options.rows("rules").is_empty()
+            && !rows.is_empty()
+            && let Err(status) = self.options.set_text("rules", &table_text(&rows))
+        {
+            self.host.log(LogLevel::WARN, &format!("the rules in rules.json could not be taken over: status {status}"));
             return;
         }
         let _ = fs::rename(&file, folder.join("rules.imported.json"));
@@ -82,8 +87,11 @@ impl Plugin for TextReplace {
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        shared.import(&shared.host.data_dir()?);
         shared.options.publish("TextReplace", "Replaces text in the messages you send, by your own rules.")?;
+        // A changed option is published at once, so the page is there first.
+        if let Ok(folder) = shared.host.data_dir() {
+            shared.import(&folder);
+        }
         shared.read();
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the

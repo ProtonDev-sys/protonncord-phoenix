@@ -10,10 +10,21 @@ mod steg;
 use protoncord_phoenix_api::{
     COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, Dialog, Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE,
     MenuClick, MenuItem, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options},
+    options::{Opt, Options, table_text},
 };
-use protonncord_plugin_kit::{clicked_message, render::Change};
-use std::{ffi::c_void, sync::Arc};
+use protonncord_plugin_kit::{
+    clicked_message,
+    render::Change,
+    saved::{Saved, take_over},
+};
+use std::{
+    ffi::c_void,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const DESCRIPTION: &str = "Hides an encrypted message inside an ordinary-looking one.";
 const ITEM: &str = "open-hidden";
@@ -22,13 +33,66 @@ const ITEM: &str = "open-hidden";
 const LINE: usize = 300;
 const LINES: usize = 8;
 
+/// The password until another is typed, as Vencord's.
+const USUAL: &str = "password";
+/// How many messages' secrets are kept: opening one takes a while, on
+/// purpose, and a message is drawn many times.
+const KEPT: usize = 64;
+
 const OPTIONS: &[Opt] = &[
-    Opt::text("passwords", "Passwords", "The first hides your messages", "password, Password"),
+    Opt::text("password", "Password", "", USUAL),
+    Opt::table("others", "Also open with", &["Password"]),
 ];
 
-/// The saved passwords, in order.
-fn passwords(saved: &str) -> Vec<String> {
-    saved.split(',').map(str::trim).filter(|password| !password.is_empty()).map(str::to_owned).collect()
+/// The password that hides and the others that open, in place of what was
+/// one list of both with commas.
+fn passwords_before(saved: &Saved) -> Vec<(&'static str, String)> {
+    let list = saved.text("passwords").unwrap_or_default();
+    let mut passwords = list.split(',').map(str::trim).filter(|password| !password.is_empty());
+    let Some(first) = passwords.next() else { return Vec::new() };
+    let others: Vec<[&str; 1]> = passwords.map(|password| [password]).collect();
+    vec![("password", first.to_owned()), ("others", table_text(&others))]
+}
+
+/// The password that hides a message.
+fn password(options: &Options) -> String {
+    let typed = options.text("password");
+    if typed.trim().is_empty() { USUAL.to_owned() } else { typed }
+}
+
+/// Every password that opens one, that one first.
+fn passwords(options: &Options) -> Vec<String> {
+    let others = options.rows("others").into_iter().filter_map(|row| row.into_iter().next());
+    std::iter::once(password(options)).chain(others.map(|other| other.trim().to_owned())).collect()
+}
+
+/// What messages were found to hide: by a hash of the message's text and
+/// the passwords tried, `None` for one none of them opens.
+#[derive(Default)]
+struct Opened(Mutex<Vec<(u64, Option<String>)>>);
+
+impl Opened {
+    fn list(&self) -> MutexGuard<'_, Vec<(u64, Option<String>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `content` hides, opened with one of `passwords`, and whether it
+    /// was known already.
+    fn get(&self, content: &str, passwords: &[String]) -> (Option<String>, bool) {
+        let mut hasher = DefaultHasher::new();
+        (content, passwords).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((_, secret)) = self.list().iter().find(|(known, _)| *known == key) {
+            return (secret.clone(), true);
+        }
+        let secret = steg::open(content, passwords.iter().map(String::as_str));
+        let mut list = self.list();
+        if list.len() == KEPT {
+            list.remove(0);
+        }
+        list.push((key, secret.clone()));
+        (secret, false)
+    }
 }
 
 /// The lines drawn under a message that hides `secret`.
@@ -63,6 +127,17 @@ struct InvisibleChat {
     options: Arc<Options>,
 }
 
+/// Puts the menu item that opens a message with another password in place.
+fn show_item(host: Host) -> Result<(), Status> {
+    host.menus()?.set_items(&[MenuItem {
+        menu: MENU_MESSAGE,
+        id: ITEM,
+        label: "Open Hidden Message",
+        flags: MENU_ITEM_NEEDS_TEXT,
+        icon: MENU_ICON_NONE,
+    }])
+}
+
 impl InvisibleChat {
     /// Asks for the secret and the cover, and puts the cover with the
     /// secret hidden in it into the message box of `channel`.
@@ -77,7 +152,7 @@ impl InvisibleChat {
                 break cover.trim().to_owned();
             }
         };
-        let password = passwords(&self.options.text("passwords")).into_iter().next().unwrap_or_else(|| "password".into());
+        let password = password(&self.options);
         let pick = |words: usize| salt().map_or(0, |random| usize::from(random[0]) % words.max(1));
         let text = steg::hide(&format!("{secret}{}", steg::MARK), &password, &cover, salt()?, pick)
             .ok_or(protoncord_phoenix_api::INVALID_ARGUMENT)?;
@@ -86,7 +161,11 @@ impl InvisibleChat {
             desktop.show(&Dialog { title: "Too long", body, markdown: false, buttons: &[], image: None, active: None })?;
             return Ok(());
         }
-        self.host.send_hooks()?.insert_text(channel, &text)?;
+        if let Err(status) = self.host.send_hooks().and_then(|hooks| hooks.insert_text(channel, &text)) {
+            let body = "It could not be put in the message box.";
+            desktop.show(&Dialog { title: "Not hidden", body, markdown: false, buttons: &[], image: None, active: None })?;
+            return Err(status);
+        }
         self.host.log(LogLevel::INFO, &format!("hid {} characters in the message box", secret.chars().count()));
         Ok(())
     }
@@ -118,6 +197,7 @@ impl InvisibleChat {
 
 impl Plugin for InvisibleChat {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "password", &["passwords"], passwords_before);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -128,43 +208,60 @@ impl Plugin for InvisibleChat {
         // drains events before dropping it.
         unsafe { settings.set_handler(Some(on_event), (self as *mut Self).cast())? };
         let _ = settings.set_composer_icon("EyeSlash");
-        settings.set_composer(0, COMPOSER_NEUTRAL, "Hide a message in your text")?;
+        let hides = settings.set_composer(0, COMPOSER_NEUTRAL, "Hide a message in your text");
 
-        let (host, options) = (self.host, Arc::clone(&self.options));
-        self.host.render()?.set(move |shown_message| {
-            let message = protonncord_plugin_kit::render::message(shown_message.json)?;
-            if !steg::holds_secret(&message.content) {
-                return None;
-            }
-            let saved = passwords(&options.text("passwords"));
-            let change = match steg::open(&message.content, saved.iter().map(String::as_str)) {
-                Some(secret) => {
-                    host.log(LogLevel::INFO, "opened a hidden message with a saved password");
-                    shown(&secret)
-                }
-                None => Change::accessory("🔒 Hides a message none of your passwords open"),
-            };
-            change.answer()
-        })?;
-
-        let menus = self.host.menus()?;
         let plugin: *const Self = self;
         let plugin = plugin as usize;
-        menus.set_handler(move |click| {
-            // SAFETY: the plugin instance outlives its handlers; the host
-            // drains them before dropping it.
-            let plugin = unsafe { &*(plugin as *const Self) };
-            if let Err(status) = plugin.open_with(click) {
-                plugin.host.log(LogLevel::WARN, &format!("could not open a hidden message: {status}"));
-            }
-        })?;
-        menus.set_items(&[MenuItem {
-            menu: MENU_MESSAGE,
-            id: ITEM,
-            label: "Open Hidden Message",
-            flags: MENU_ITEM_NEEDS_TEXT,
-            icon: MENU_ICON_NONE,
-        }])
+        let asks = self.host.menus().and_then(|menus| {
+            menus.set_handler(move |click| {
+                // SAFETY: the plugin instance outlives its handlers; the host
+                // drains them before dropping it.
+                let plugin = unsafe { &*(plugin as *const Self) };
+                if let Err(status) = plugin.open_with(click) {
+                    plugin.host.log(LogLevel::WARN, &format!("could not open a hidden message: {status}"));
+                }
+            })
+        });
+        if let Err(status) = asks {
+            self.host.log(LogLevel::WARN, &format!("no other password can be tried: {status}"));
+        }
+
+        let (host, options, opened) = (self.host, Arc::clone(&self.options), Opened::default());
+        // Every message's menu would have the item, so it waits until there
+        // is a message it opens.
+        let has_item = AtomicBool::new(asks.is_err());
+        let opens = self.host.render().and_then(|render| {
+            render.set(move |shown_message| {
+                if !shown_message.json.contains(steg::ZWC) {
+                    return None;
+                }
+                let message = protonncord_plugin_kit::render::message(shown_message.json)?;
+                if !steg::holds_secret(&message.content) {
+                    return None;
+                }
+                let (secret, known) = opened.get(&message.content, &passwords(&options));
+                let change = match secret {
+                    Some(secret) => {
+                        if !known {
+                            host.log(LogLevel::INFO, "opened a hidden message with a saved password");
+                        }
+                        shown(&secret)
+                    }
+                    None => {
+                        if !has_item.swap(true, Ordering::Relaxed)
+                            && let Err(status) = show_item(host)
+                        {
+                            host.log(LogLevel::WARN, &format!("could not set the menu item: {status}"));
+                        }
+                        Change::accessory("🔒 Hides a message none of your passwords open")
+                    }
+                };
+                change.answer()
+            })
+        });
+        // Messages can be hidden without being able to open any, and the
+        // other way round.
+        hides.or(opens)
     }
 }
 
@@ -198,10 +295,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_saved_passwords() {
-        assert_eq!(passwords("password, Password"), ["password", "Password"]);
-        assert_eq!(passwords(" a ,, b,"), ["a", "b"]);
-        assert!(passwords("").is_empty());
+    fn passwords_saved_before_are_kept() {
+        let before = |list: &str| passwords_before(&Saved::of(&[("passwords", list.as_bytes())]));
+        assert_eq!(before("a"), [("password", "a".to_owned()), ("others", String::new())]);
+        assert_eq!(before(" a ,, b,c"), [("password", "a".to_owned()), ("others", table_text(&[["b"], ["c"]]))]);
+        assert!(before(" , ").is_empty());
+        assert!(passwords_before(&Saved::default()).is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_opened_once() {
+        let hidden = steg::hide(&format!("one{}", steg::MARK), "a", "two words", [1; 8], |_| 0).unwrap();
+        let (right, wrong) = (["b".to_owned(), "a".to_owned()], ["b".to_owned()]);
+        let opened = Opened::default();
+        assert_eq!(opened.get(&hidden, &wrong), (None, false));
+        assert_eq!(opened.get(&hidden, &wrong), (None, true));
+        // Other passwords are tried at once.
+        assert_eq!(opened.get(&hidden, &right), (Some("one".into()), false));
+        assert_eq!(opened.get(&hidden, &right), (Some("one".into()), true));
+        for at in 0..KEPT {
+            opened.get(&at.to_string(), &wrong);
+        }
+        assert_eq!(opened.list().len(), KEPT);
+        assert_eq!(opened.get(&hidden, &right), (Some("one".into()), false));
     }
 
     #[test]

@@ -1,18 +1,16 @@
 //! WriteUpperCase: Equicord's plugin of the same name for Phoenix. The
 //! first letter of each sentence you send becomes a capital, unless the
-//! sentence starts with one of the words left as they are. Code is left as
-//! it is.
+//! sentence starts with one of the words left as they are. Code, links,
+//! mentions and emojis are left as they are.
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::{edit_content, outside_code};
+use protonncord_plugin_kit::{code_spans, edit_content, text::fixed_parts};
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::field("blocked", "Leave sentences starting with", "http, www", "http, https, ok"),
-];
+const OPTIONS: &[Opt] = &[Opt::field("blocked", "Never capitalise", "iPhone, eBay", "")];
 
 /// The words, lowercase, from a comma-separated list.
 fn words(list: &str) -> Vec<String> {
@@ -22,41 +20,60 @@ fn words(list: &str) -> Vec<String> {
     words
 }
 
-/// `text` with each sentence's first character a capital: the first one,
-/// and each after `.`, `!` or `?` (and any closing quotes or brackets) and
-/// whitespace.
-fn capitalized(text: &str, blocked: &[String]) -> String {
+/// Whether `text` starts with `word`, a lowercase one, and no longer one.
+fn starts_with_word(text: &str, word: &str) -> bool {
+    let mut letters = text.chars().flat_map(char::to_lowercase);
+    word.chars().all(|letter| letters.next() == Some(letter)) && !letters.next().is_some_and(char::is_alphanumeric)
+}
+
+/// Whether the full stop after `text` is an abbreviation's or an ellipsis's,
+/// not a sentence's: `e.g`, `a.m`, `..`.
+fn is_abbreviation(text: &str) -> bool {
+    let word = text.rsplit(char::is_whitespace).next().unwrap_or_default().trim_start_matches(['(', '[', '"', '\'']);
+    let mut parts = word.split('.');
+    text.ends_with('.')
+        || (word.contains('.') && parts.all(|part| part.chars().count() == 1 && part.chars().all(char::is_alphabetic)))
+}
+
+/// `text` with each sentence's first letter a capital: the first one, the
+/// first of each line, and each after `.`, `!` or `?` (and any closing
+/// quotes or brackets) and whitespace.
+fn capitalised(text: &str, blocked: &[String]) -> String {
     let mut out = String::with_capacity(text.len());
-    let ascii = text.is_ascii();
-    let mut start = true;
-    let mut ended = false;
-    for (at, ch) in text.char_indices() {
-        if start && !ch.is_whitespace() {
-            start = false;
-            let rest = &text[at..];
-            let skip = if blocked.is_empty() {
-                false
-            } else if ascii {
-                blocked.iter().any(|word| rest.get(..word.len()).is_some_and(|s| s.eq_ignore_ascii_case(word)))
-            } else {
-                let lower = rest.to_lowercase();
-                blocked.iter().any(|word| lower.starts_with(word.as_str()))
-            };
-            if !skip {
-                out.extend(ch.to_uppercase());
-                continue;
-            }
+    let (mut start, mut ended) = (true, false);
+    let parts = code_spans(text).into_iter().flat_map(|(code, part)| if code { vec![(true, part)] } else { fixed_parts(part) });
+    for (fixed, part) in parts {
+        if fixed {
+            // A word of the sentence it is in, whatever it is.
+            out.push_str(part);
+            (start, ended) = (false, false);
+            continue;
         }
-        out.push(ch);
-        if matches!(ch, '.' | '!' | '?') {
-            ended = true;
-        } else if ended && matches!(ch, '\'' | '"' | ')' | ']') {
-            // Closing quotes and brackets belong to the sentence that ended.
-        } else if ended && ch.is_whitespace() {
-            start = true;
-            ended = false;
-        } else {
-            ended = false;
+        for (at, letter) in part.char_indices() {
+            if start && letter.is_alphanumeric() {
+                start = false;
+                let rest = &part[at..];
+                if !starts_with_word(rest, "www") && !blocked.iter().any(|word| starts_with_word(rest, word)) {
+                    out.extend(letter.to_uppercase());
+                    continue;
+                }
+            }
+            out.push(letter);
+            match letter {
+                '\n' => (start, ended) = (true, false),
+                '.' => ended = !is_abbreviation(&part[..at]),
+                '!' | '?' => ended = true,
+                // Closing quotes and brackets belong to the sentence that
+                // ended.
+                '\'' | '"' | ')' | ']' if ended => {}
+                _ if ended && letter.is_whitespace() => (start, ended) = (true, false),
+                _ => {
+                    ended = false;
+                    // Quotes, brackets and Markdown's marks may come before
+                    // the first letter; a face such as `:p` is not one.
+                    start &= letter.is_whitespace() || matches!(letter, '\'' | '"' | '(' | '[' | '*' | '_' | '~' | '|' | '>' | '#' | '-');
+                }
+            }
         }
     }
     out
@@ -83,9 +100,7 @@ impl Plugin for WriteUpperCase {
                 return None;
             }
             let blocked = words(&options.text("blocked"));
-            // Each code span splits the text, so a sentence after one is
-            // judged on its own.
-            edit_content(outgoing.body, |content| Some(outside_code(content, |part| capitalized(part, &blocked))))
+            edit_content(outgoing.body, |content| Some(capitalised(content, &blocked)))
         })?;
         Ok(())
     }
@@ -115,17 +130,36 @@ mod tests {
 
     #[test]
     fn sentences_start_with_capitals() {
-        let blocked = words("http, https, ok");
-        assert_eq!(capitalized("hello there. how are you? fine!  good", &blocked), "Hello there. How are you? Fine!  Good");
-        assert_eq!(capitalized("he said \"hi.\" then left", &blocked), "He said \"hi.\" Then left");
-        assert_eq!(capitalized("ok then. https://x.com is a link", &blocked), "ok then. https://x.com is a link");
-        assert_eq!(capitalized("e.g. this", &blocked), "E.g. This");
-        assert_eq!(capitalized("ünicode. ß", &blocked), "Ünicode. SS");
+        let capitalised = |text| capitalised(text, &[]);
+        assert_eq!(capitalised("hello there. how are you? fine!  good"), "Hello there. How are you? Fine!  Good");
+        assert_eq!(capitalised("he said \"hi.\" then left"), "He said \"hi.\" Then left");
+        assert_eq!(capitalised("ünicode. ß"), "Ünicode. SS");
+        assert_eq!(capitalised("one\ntwo\n- three\n**four** five"), "One\nTwo\n- Three\n**Four** five");
+        assert_eq!(capitalised(":p ok"), ":p ok");
     }
 
     #[test]
-    fn code_is_left_alone() {
-        let blocked = words("");
-        assert_eq!(outside_code("run `ls`. then go", |part| capitalized(part, &blocked)), "Run `ls`. then go");
+    fn not_every_full_stop_ends_a_sentence() {
+        let capitalised = |text| capitalised(text, &[]);
+        assert_eq!(capitalised("fruit, e.g. apples (i.e. red) at 9 a.m. today"), "Fruit, e.g. apples (i.e. red) at 9 a.m. today");
+        assert_eq!(capitalised("well... maybe. yes"), "Well... maybe. Yes");
+        assert_eq!(capitalised("version 1.2. then 3.5 more"), "Version 1.2. Then 3.5 more");
+    }
+
+    #[test]
+    fn words_never_capitalised_are_whole_ones() {
+        let blocked = words("iPhone, ok");
+        assert_eq!(capitalised("ok then. iPhone it is", &blocked), "ok then. iPhone it is");
+        assert_eq!(capitalised("okay. iphones", &blocked), "Okay. Iphones");
+    }
+
+    #[test]
+    fn code_links_and_markup_are_left_alone() {
+        let capitalised = |text| capitalised(text, &[]);
+        assert_eq!(capitalised("run `ls`. then go"), "Run `ls`. Then go");
+        assert_eq!(capitalised("run `ls` now"), "Run `ls` now");
+        assert_eq!(capitalised("`ls` now. ok"), "`ls` now. Ok");
+        assert_eq!(capitalised("https://x.com is a link. www.x.com too"), "https://x.com is a link. www.x.com too");
+        assert_eq!(capitalised("<@1> hi. <:pog:2> yes"), "<@1> hi. <:pog:2> yes");
     }
 }

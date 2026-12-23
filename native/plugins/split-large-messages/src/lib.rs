@@ -1,62 +1,114 @@
 //! SplitLargeMessages: Equicord's plugin of the same name for Phoenix. A
 //! message longer than Discord allows is sent in parts: the first in place
-//! of the message, the rest after it, a moment apart. Phoenix refuses such a
+//! of the message, the rest after it, a moment apart. A code block that goes
+//! on in the next part is closed and opened again. Phoenix refuses such a
 //! message before it is sent; the host's `long-messages` tweak lets it
 //! through to the send hook that splits it.
 
 use protoncord_phoenix_api::{
-    DENIED, Dialog, DialogOutcome, Host, LogLevel, PcStr, Plugin, Status, TWEAK_LONG_MESSAGES, export_plugin,
+    DENIED, Dialog, DialogOutcome, Host, LogLevel, MAX_POST_TEXT, PcStr, Plugin, Status, TWEAK_LONG_MESSAGES, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::edit_content;
+use protonncord_plugin_kit::{
+    edit_content,
+    text::{LIMIT, NITRO_LIMIT, units},
+};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 
 const TITLE: &str = "SplitLargeMessages";
 const DESCRIPTION: &str = "Sends a message longer than Discord allows in parts.";
-/// Discord's limits, in UTF-16 units, without and with Nitro.
-const LIMIT: usize = 2000;
-const NITRO_LIMIT: usize = 4000;
 /// The fewest and most seconds between parts.
 const SHORTEST_WAIT: f64 = 0.5;
 const LONGEST_WAIT: f64 = 10.0;
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("lines", "At line ends first", "", true),
     Opt::switch("nitro", "I have Nitro", "", false),
-    Opt::number("wait", "Seconds between parts", 0.5, 10.0, "1"),
+    Opt::slider("wait", "Pause between parts", (SHORTEST_WAIT, LONGEST_WAIT, 0.5), "s", "1"),
 ];
 
-/// Where `text`'s first part ends, as a byte index: within `limit` UTF-16
-/// units, after the last line end (with `lines`) or space in that much, or
-/// at the limit if there is none.
-fn split_at(text: &str, limit: usize, lines: bool) -> usize {
+const FENCE: &str = "```";
+/// What closes a code block at the end of a part.
+const CLOSE: &str = "\n```";
+
+/// Where `text`'s first part ends, as a byte index: within `most` UTF-16
+/// units and `most_bytes`, after the last line end if that is past the
+/// middle, else after the last space or line end, else where it is full.
+fn split_at(text: &str, most: usize, most_bytes: usize) -> usize {
     let mut units = 0;
     let mut end = text.len();
     for (index, c) in text.char_indices() {
-        if units + c.len_utf16() > limit {
+        units += c.len_utf16();
+        if units > most || index + c.len_utf8() > most_bytes {
             end = index;
             break;
         }
-        units += c.len_utf16();
     }
     let head = &text[..end];
-    let after = |boundary: char| head.rfind(boundary).filter(|&at| at > 0).map(|at| at + boundary.len_utf8());
-    let found = if lines { after('\n').or_else(|| after(' ')) } else { after(' ') };
+    let after = |boundary: &[char]| head.rfind(boundary).filter(|&at| at > 0).map(|at| at + 1);
+    let found = after(&['\n']).filter(|&at| at > end / 2).or_else(|| after(&[' ', '\n']));
     found.unwrap_or(end).max(head.chars().next().map_or(0, char::len_utf8))
 }
 
-/// `text` in parts of at most `limit` UTF-16 units each.
-pub fn split(text: &str, limit: usize, lines: bool) -> Vec<String> {
-    let mut parts = Vec::new();
+/// The code block `part` ends inside of: where it starts, and the line that
+/// opens it.
+fn open_block(part: &str) -> Option<(usize, String)> {
+    let fences: Vec<usize> = part.match_indices(FENCE).map(|(at, _)| at).collect();
+    if fences.len().is_multiple_of(2) {
+        return None;
+    }
+    let at = *fences.last()?;
+    // What follows the marks names a language when nothing else is on the
+    // line. No language's name is long.
+    let language = part[at + FENCE.len()..].split_once('\n').map_or("", |(line, _)| line);
+    let named = language.len() <= 20 && !language.contains(char::is_whitespace);
+    Some((at, format!("{FENCE}{}\n", if named { language } else { "" })))
+}
+
+/// `text` in parts of at most `limit` UTF-16 units each. The first goes in
+/// place of the message; the rest are posted, which takes no more than
+/// `MAX_POST_TEXT` bytes at a time.
+fn split(text: &str, limit: usize) -> Vec<String> {
+    let room_to_close = if text.contains(FENCE) { CLOSE.len() } else { 0 };
+    let mut parts: Vec<String> = Vec::new();
+    // The line that opens again the block the part before ended in.
+    let mut opened = String::new();
     let mut rest = text;
-    while rest.encode_utf16().count() > limit {
-        let at = split_at(rest, limit, lines);
-        parts.push(rest[..at].to_owned());
+    loop {
+        let most = limit - units(&opened);
+        let most_bytes = if parts.is_empty() { usize::MAX } else { MAX_POST_TEXT - opened.len() };
+        if units(rest) <= most && rest.len() <= most_bytes {
+            parts.push(format!("{opened}{rest}"));
+            break;
+        }
+        let mut at = split_at(rest, most - room_to_close, most_bytes - room_to_close);
+        let mut part = format!("{opened}{}", &rest[..at]);
+        // Marks nothing closes are no block.
+        let block = open_block(&part).filter(|_| rest[at..].contains(FENCE));
+        match block {
+            // The block ends right here.
+            Some(_) if rest[at..].starts_with(FENCE) => {
+                part.push_str(FENCE);
+                at += FENCE.len();
+                opened.clear();
+            }
+            // It has only begun, so it goes in the next part whole.
+            Some((start, opening)) if start > opened.len() && part[start..].trim() == opening.trim() => {
+                at = start - opened.len();
+                part.truncate(start);
+                opened.clear();
+            }
+            Some((_, opening)) => {
+                part.truncate(part.trim_end_matches('\n').len());
+                part.push_str(CLOSE);
+                opened = opening;
+            }
+            None => opened.clear(),
+        }
+        parts.push(part);
         rest = &rest[at..];
     }
-    if !rest.is_empty() {
-        parts.push(rest.to_owned());
-    }
+    // Discord takes no message of spaces alone.
+    parts.retain(|part| !part.trim().is_empty());
     parts
 }
 
@@ -126,13 +178,17 @@ impl Plugin for SplitLargeMessages {
             let limit = if options.on("nitro") { NITRO_LIMIT } else { LIMIT };
             let mut rest = Vec::new();
             let body = edit_content(outgoing.body, |content| {
-                if content.encode_utf16().count() <= limit {
+                if units(content) <= limit {
                     return None;
                 }
-                let mut parts = split(content, limit, options.on("lines"));
-                rest = parts.split_off(1);
-                parts.pop()
+                let mut parts = split(content, limit).into_iter();
+                let first = parts.next();
+                rest = parts.collect();
+                first
             })?;
+            if rest.is_empty() {
+                return Some(body);
+            }
             let (channel, gap) = (outgoing.channel, wait(&options.text("wait")));
             // Detached: dropping the handle would cancel the task.
             match host.tasks().and_then(|tasks| tasks.spawn(move || post_rest(host, channel, rest, gap))) {
@@ -171,51 +227,72 @@ export_plugin! {
 mod tests {
     use super::*;
 
-    fn units(text: &str) -> usize {
-        text.encode_utf16().count()
-    }
-
     #[test]
     fn splits_only_what_is_too_long() {
-        assert_eq!(split("short", LIMIT, true), ["short"]);
+        assert_eq!(split("short", LIMIT), ["short"]);
         let exactly = "a".repeat(LIMIT);
-        assert_eq!(split(&exactly, LIMIT, true), [exactly.clone()]);
+        assert_eq!(split(&exactly, LIMIT), [exactly.as_str()]);
         // One character over: a word of its own goes on.
         let over = format!("{} b", "a".repeat(LIMIT - 1));
-        assert_eq!(split(&over, LIMIT, true), [format!("{} ", "a".repeat(LIMIT - 1)), "b".to_owned()]);
+        assert_eq!(split(&over, LIMIT), [format!("{} ", "a".repeat(LIMIT - 1)), "b".to_owned()]);
     }
 
     #[test]
     fn prefers_line_ends_then_spaces() {
-        let text = format!("{}\n{} {}", "a".repeat(10), "b".repeat(5), "c".repeat(10));
-        assert_eq!(split(&text, 20, true), [format!("{}\n", "a".repeat(10)), format!("{} {}", "b".repeat(5), "c".repeat(10))]);
-        assert_eq!(split(&text, 20, false)[0], format!("{}\n{} ", "a".repeat(10), "b".repeat(5)));
+        let text = format!("{}\n{} {}", "a".repeat(12), "b".repeat(5), "c".repeat(10));
+        assert_eq!(split(&text, 20), [format!("{}\n", "a".repeat(12)), format!("{} {}", "b".repeat(5), "c".repeat(10))]);
+        // A line end near the start would leave most of the part empty.
+        assert_eq!(split("a\nbbbbbbbbbb cccccccccc", 20), ["a\nbbbbbbbbbb ", "cccccccccc"]);
         // No boundary: at the limit.
-        assert_eq!(split(&"x".repeat(45), 20, true).iter().map(String::len).collect::<Vec<_>>(), [20, 20, 5]);
+        assert_eq!(split(&"x".repeat(45), 20).iter().map(String::len).collect::<Vec<_>>(), [20, 20, 5]);
     }
 
     #[test]
     fn counts_as_discord_does_and_keeps_characters_whole() {
-        // Each emoji is two UTF-16 units.
-        let text = "😀".repeat(1500);
-        let parts = split(&text, LIMIT, true);
+        // Each emoji is two UTF-16 units and four bytes.
+        let text = "😀".repeat(2500);
+        let parts = split(&text, LIMIT);
         assert_eq!(parts.concat(), text);
-        assert!(parts.iter().all(|part| units(part) <= LIMIT));
-        assert_eq!(units(&parts[0]), LIMIT);
+        assert_eq!(parts.iter().map(|part| units(part)).collect::<Vec<_>>(), [2000, 2000, 1000]);
         let odd = format!("a{}", "😀".repeat(10));
-        let parts = split(&odd, 4, true);
+        let parts = split(&odd, 4);
         assert_eq!(parts.concat(), odd);
         assert!(parts.iter().all(|part| units(part) <= 4 && !part.is_empty()));
     }
 
     #[test]
+    fn what_is_posted_is_no_longer_than_the_host_takes() {
+        // Three bytes each: 2000 of them are 6000.
+        let text = "語".repeat(6000);
+        let parts = split(&text, LIMIT);
+        assert_eq!(parts.concat(), text);
+        assert_eq!(units(&parts[0]), LIMIT);
+        assert!(parts[1..].iter().all(|part| part.len() <= MAX_POST_TEXT && part.len() > MAX_POST_TEXT - 3 || part == &parts[parts.len() - 1]));
+    }
+
+    #[test]
     fn every_part_fits_and_nothing_is_lost() {
         let text = "The quick brown fox jumps over the lazy dog.\n".repeat(150);
-        for lines in [true, false] {
-            let parts = split(&text, LIMIT, lines);
-            assert_eq!(parts.concat(), text);
-            assert!(parts.iter().all(|part| units(part) <= LIMIT));
-        }
+        let parts = split(&text, LIMIT);
+        assert_eq!(parts.concat(), text);
+        assert!(parts.iter().all(|part| units(part) <= LIMIT));
+        // Spaces alone are no message.
+        assert_eq!(split(&format!("{}{}", "a".repeat(20), " ".repeat(30)), 20), ["a".repeat(20)]);
+    }
+
+    #[test]
+    fn a_code_block_goes_on_in_the_next_part() {
+        let text = format!("look:\n```rust\n{}```\nthat is it", "let x = 1;\n".repeat(8));
+        let parts = split(&text, 60);
+        assert!(parts.len() > 2, "{parts:?}");
+        assert!(parts.iter().all(|part| units(part) <= 60 && part.matches(FENCE).count() % 2 == 0), "{parts:?}");
+        assert!(parts[1].starts_with("```rust\nlet x = 1;\n") && parts[1].ends_with("let x = 1;\n```"), "{parts:?}");
+        assert_eq!(parts.concat().matches("let x = 1;").count(), 8);
+        // It is not cut off from the line that opens it, nor closed twice.
+        assert_eq!(split("aaaaaaaaaaaaaaaaaaaa\n```rs\nbbbbbbbbbbbbbbbb\n```", 32), ["aaaaaaaaaaaaaaaaaaaa\n", "```rs\nbbbbbbbbbbbbbbbb\n```"]);
+        assert_eq!(split("```\naaaaaaaaaaaaaaaa\n```\nbbbbbbbbbbbb", 26), ["```\naaaaaaaaaaaaaaaa\n```", "\nbbbbbbbbbbbb"]);
+        // Marks nothing closes are text.
+        assert_eq!(split("a ``` bbbbbbbbbb cccccccccc", 20), ["a ``` ", "bbbbbbbbbb ", "cccccccccc"]);
     }
 
     #[test]

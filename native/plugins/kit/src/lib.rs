@@ -18,6 +18,8 @@ pub mod servers;
 pub mod zip;
 pub mod palette;
 pub mod gif;
+pub mod saved;
+pub mod text;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.

@@ -46,20 +46,21 @@ impl Plugin for NormalizeMessageLinks {
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         let options = Arc::clone(&self.options);
-        self.host.render()?.set(move |shown| {
+        let shown = self.host.render().and_then(|render| render.set(move |shown| {
             if !options.on("shown") || !RELEASE_HOST.is_match(shown.json) {
                 return None;
             }
             change_content(shown.json, |message| Some(normalize(&message.content).into_owned()))
-        })?;
+        }));
         let options = Arc::clone(&self.options);
-        self.host.send_hooks()?.set(move |outgoing| {
-            if !options.on("sent") {
+        let sent = self.host.send_hooks().and_then(|hooks| hooks.set(move |outgoing| {
+            if !outgoing.body.contains(".discord") || !options.on("sent") {
                 return None;
             }
             edit_content(outgoing.body, |content| Some(normalize(content).into_owned()))
-        })?;
-        Ok(())
+        }));
+        // Either works without the other.
+        shown.or(sent)
     }
 }
 

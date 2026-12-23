@@ -1,394 +1,274 @@
 //! CustomCommands: your own slash commands that send saved text, for
-//! Phoenix. They are written in `commands.json` in the plugin's data
-//! folder, which the settings page opens in Notepad:
-//!
-//! ```json
-//! {
-//!   "commands": [
-//!     {
-//!       "name": "hello",
-//!       "description": "Greets someone",
-//!       "text": "Hello, {who}!",
-//!       "options": { "who": "Who to greet" }
-//!     }
-//!   ]
-//! }
-//! ```
-//!
-//! `name` and `text` are needed. Each `{word}` in the text is an option the
-//! command asks for, filled in with what you type; `options` describes them.
-//! `description` and `enabled` (default true) are not needed. Saved changes
-//! apply within seconds.
+//! Phoenix. They are a table on the settings page: a name, the text it
+//! sends and, if anything, a description for Phoenix's command list, which
+//! otherwise shows the text. Each `{word}` in the text is an option the
+//! command asks for, filled in with what you type, and a typed `\n` is a
+//! line break. Commands an earlier version kept in `commands.json` are taken
+//! from there once.
 
 use protoncord_phoenix_api::{
-    CommandReply, Commands, Desktop, Host, Invocation, LogLevel, PcStr, Plugin, Status, TaskHandle, TimerAction,
-    export_plugin,
-    options::{Options, Row},
+    CONFLICT, Command, CommandOption, CommandReply, Host, Invocation, LogLevel, MAX_COMMAND_OPTIONS, MAX_COMMAND_REPLY,
+    MAX_COMMANDS, PcStr, Plugin, Status, export_plugin,
+    options::{Opt, Options, Row, table_text},
 };
 use protonncord_plugin_kit::{
-    commands::{CommandSet, OwnedCommand, OwnedOption, command_description, command_name},
+    commands::{command_name, set_untaken},
     one_line,
     serde_json::{self, Value},
 };
 use std::{
     ffi::c_void,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    fs,
+    path::Path,
     sync::{Arc, Mutex, PoisonError, RwLock},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 const TITLE: &str = "CustomCommands";
 const DESCRIPTION: &str = "Your own slash commands that send saved text.";
+/// Commands were once written in this file, in the plugin's data folder.
 const FILE: &str = "commands.json";
-/// The largest file read.
-const FILE_LIMIT: u64 = 1024 * 1024;
-/// A command without a description of its own gets this.
-const DEFAULT_DESCRIPTION: &str = "Sends saved text";
+const OPTIONS: &[Opt] = &[Opt::table("commands", "", &["/command", "Text to send, {word} is asked for", "Description"])];
 
-/// The file written when there is none: one example, switched off.
-const STARTER: &str = r#"{
-  "commands": [
-    {
-      "name": "hello",
-      "description": "Greets someone",
-      "text": "Hello, {who}!",
-      "options": { "who": "Who to greet" },
-      "enabled": false
-    }
-  ]
-}
-"#;
-
-/// A command from the file.
+/// A command of the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Custom {
     name: String,
     description: String,
     text: String,
-    /// The options, in the order the text first names them, with their
-    /// descriptions.
-    options: Vec<(String, String)>,
+    /// The options its text names, in order, each once.
+    options: Vec<String>,
 }
 
-/// The commands the file holds, and the first thing wrong with it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The commands of the table, and each that cannot be used and why.
+#[derive(Default)]
 struct Customs {
     commands: Vec<Custom>,
-    problem: Option<String>,
+    problems: Vec<(String, String)>,
 }
 
-/// The `{word}` options `text` names, each once, in order.
-fn placeholders(text: &str) -> Vec<&str> {
-    let mut found: Vec<&str> = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        rest = &rest[open + 1..];
-        let Some(close) = rest.find('}') else { break };
-        let word = &rest[..close];
-        if command_name(word) && !found.contains(&word) {
-            found.push(word);
-        }
-        if !word.contains('{') {
-            rest = &rest[close + 1..];
-        }
-    }
-    found
+/// `typed` as Phoenix takes a name: small letters, and `-` for spaces.
+fn name_of(typed: &str) -> String {
+    typed.trim().trim_start_matches('/').split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
 }
 
-/// `text` with each `{word}` it names replaced by that option's value.
-fn fill(text: &str, value: impl Fn(&str) -> String) -> String {
-    let mut out = String::with_capacity(text.len());
+/// `text` split at each `{word}` in it: `(option, part)`, the option's name
+/// or the text as it is.
+fn parts(text: &str) -> Vec<(bool, String)> {
+    let mut parts = Vec::new();
+    let mut plain = String::new();
     let mut rest = text;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
+        plain.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        match after.find('}') {
-            Some(close) if command_name(&after[..close]) => {
-                out.push_str(&value(&after[..close]));
-                rest = &after[close + 1..];
+        let word = after.find('}').map(|close| (name_of(&after[..close]), &after[close + 1..]));
+        match word.filter(|(word, _)| command_name(word)) {
+            Some((word, next)) => {
+                parts.push((false, std::mem::take(&mut plain)));
+                parts.push((true, word));
+                rest = next;
             }
-            _ => {
-                out.push('{');
+            None => {
+                plain.push('{');
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    out
+    plain.push_str(rest);
+    parts.push((false, plain));
+    parts
 }
 
 impl Customs {
-    fn parse(text: &str) -> Self {
-        let value: Value = match serde_json::from_str(text) {
-            Ok(value) => value,
-            Err(error) => return Self::failed(format!("{FILE} is not JSON: {error}")),
-        };
-        let Some(entries) = value.get("commands").and_then(Value::as_array) else {
-            return Self::failed(format!("{FILE} has no \"commands\" list."));
-        };
+    /// The commands of the page's table. A row without a name or a text is
+    /// one still being written.
+    fn new(rows: &[Vec<String>]) -> Self {
         let mut customs = Self::default();
-        for (index, entry) in entries.iter().enumerate() {
-            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        for row in rows {
+            let cell = |at: usize| row.get(at).map_or("", |cell| cell.trim());
+            let (name, text) = (name_of(cell(0)), cell(1).replace("\\n", "\n"));
+            if name.is_empty() || text.trim().is_empty() {
                 continue;
             }
-            match custom(entry, &customs.commands) {
-                Ok(command) if customs.commands.len() < protoncord_phoenix_api::MAX_COMMANDS => {
-                    customs.commands.push(command)
+            let mut options: Vec<String> = Vec::new();
+            for (_, word) in parts(&text).into_iter().filter(|(option, _)| *option) {
+                if !options.contains(&word) {
+                    options.push(word);
                 }
-                Ok(command) => customs.note(format!(
-                    "/{} is left out: there can be at most {} commands.",
-                    command.name,
-                    protoncord_phoenix_api::MAX_COMMANDS
-                )),
-                Err(problem) => customs.note(format!("Command {} is left out: {problem}", index + 1)),
             }
+            let problem = if !command_name(&name) {
+                "A name is up to 32 letters a to z, digits, - and _"
+            } else if customs.commands.iter().any(|command| command.name == name) {
+                "There is another of this name"
+            } else if text.len() > MAX_COMMAND_REPLY || options.len() > MAX_COMMAND_OPTIONS {
+                "Its text is too long"
+            } else if customs.commands.len() == MAX_COMMANDS {
+                "There can be 25 commands"
+            } else {
+                let description = one_line(if cell(2).is_empty() { &text } else { cell(2) }, 99);
+                customs.commands.push(Custom { name, description, text, options });
+                continue;
+            };
+            customs.problems.push((format!("/{name}"), problem.to_owned()));
         }
         customs
     }
+}
 
-    fn failed(problem: String) -> Self {
-        Self { commands: Vec::new(), problem: Some(problem) }
-    }
-
-    /// Keeps the first problem found.
-    fn note(&mut self, problem: String) {
-        self.problem.get_or_insert(problem);
-    }
-
-    fn commands(&self) -> Vec<OwnedCommand> {
-        self.commands
-            .iter()
-            .map(|command| OwnedCommand {
-                name: command.name.clone(),
-                description: command.description.clone(),
-                options: command
-                    .options
-                    .iter()
-                    .map(|(name, description)| OwnedOption { name: name.clone(), description: description.clone(), required: true })
-                    .collect(),
-            })
-            .collect()
-    }
-
+impl Custom {
     fn run(&self, invocation: &Invocation) -> CommandReply {
-        let Some(command) = self.commands.iter().find(|command| command.name == invocation.name) else {
-            return CommandReply::Nothing;
-        };
-        let text = fill(&command.text, |name| invocation.text(name).unwrap_or_default().trim().to_owned());
+        let text: String = parts(&self.text)
+            .into_iter()
+            .map(|(option, part)| if option { invocation.text(&part).unwrap_or_default().trim().to_owned() } else { part })
+            .collect();
         if text.trim().is_empty() {
-            CommandReply::Notice(format!("/{} has nothing to send.", command.name))
-        } else if text.len() > protoncord_phoenix_api::MAX_COMMAND_REPLY {
-            CommandReply::Notice(format!(
-                "/{} would send more than {} bytes.",
-                command.name,
-                protoncord_phoenix_api::MAX_COMMAND_REPLY
-            ))
+            CommandReply::Notice("There is nothing to send.".into())
+        } else if text.len() > MAX_COMMAND_REPLY {
+            CommandReply::Notice("With that filled in it is too long to send.".into())
         } else {
             CommandReply::Send(text)
         }
     }
 }
 
-/// One command of the file, checked against those before it.
-fn custom(entry: &Value, before: &[Custom]) -> Result<Custom, String> {
-    let name = entry.get("name").and_then(Value::as_str).ok_or("it has no \"name\".")?.trim().trim_start_matches('/');
-    if !command_name(name) {
-        return Err(format!("\"{name}\" is not a name Discord takes: use 1 to 32 small letters, digits, - and _."));
+/// The table's rows for the commands in a commands file. Those that were
+/// off are left out, and what described an option goes: its name does.
+fn from_file(text: &str) -> Option<Vec<[String; 3]>> {
+    let file: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    let mut rows = Vec::new();
+    for command in file.get("commands").and_then(Value::as_array)? {
+        let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+        let row = [text("name"), text("text").replace("\r\n", "\n").replace('\n', "\\n"), text("description")];
+        if command.get("enabled") != Some(&Value::Bool(false)) && !row[0].is_empty() && !row[1].is_empty() {
+            rows.push(row);
+        }
     }
-    if before.iter().any(|command| command.name == name) {
-        return Err(format!("/{name} is named twice."));
-    }
-    let description = entry.get("description").and_then(Value::as_str).map_or(DEFAULT_DESCRIPTION, str::trim);
-    if !command_description(description) {
-        return Err(format!("/{name}'s description must be 1 to 100 characters on one line."));
-    }
-    let text = entry.get("text").and_then(Value::as_str).ok_or_else(|| format!("/{name} has no \"text\"."))?;
-    if text.trim().is_empty() {
-        return Err(format!("/{name}'s text is empty."));
-    }
-    if text.len() > protoncord_phoenix_api::MAX_COMMAND_REPLY {
-        return Err(format!("/{name}'s text is longer than {} bytes.", protoncord_phoenix_api::MAX_COMMAND_REPLY));
-    }
-    let described = entry.get("options");
-    let mut options = Vec::new();
-    for option in placeholders(text) {
-        let description = described.and_then(|options| options.get(option)).and_then(Value::as_str).map(str::trim);
-        let description = match description {
-            Some(description) if command_description(description) => description.to_owned(),
-            Some(_) => return Err(format!("the description of /{name}'s {{{option}}} must be 1 to 100 characters on one line.")),
-            None => format!("Fills in {{{option}}}"),
-        };
-        options.push((option.to_owned(), description));
-    }
-    if options.len() > protoncord_phoenix_api::MAX_COMMAND_OPTIONS {
-        return Err(format!("/{name} names more than {} options.", protoncord_phoenix_api::MAX_COMMAND_OPTIONS));
-    }
-    Ok(Custom { name: name.to_owned(), description: description.to_owned(), text: text.to_owned(), options })
+    Some(rows)
 }
 
-/// A file's size and time, or `None` while there is no such file.
-type Stamp = Option<(u64, Option<SystemTime>)>;
+/// How long the host keeps the place of a command that went, and a little.
+const AGAIN: Duration = Duration::from_secs(12);
+
+/// The commands Phoenix was given, and the places of those it refused.
+type Offered = (Vec<Custom>, Vec<usize>);
 
 struct Shared {
     host: Host,
-    commands: Commands,
     options: Options,
-    desktop: Desktop,
-    path: PathBuf,
-    customs: RwLock<Arc<Customs>>,
-    set: CommandSet,
-    /// The file's stamp when the timer last looked.
-    seen: Mutex<Option<Stamp>>,
+    commands: RwLock<Arc<Vec<Custom>>>,
+    offered: Mutex<Option<Offered>>,
 }
 
 impl Shared {
-    fn customs(&self) -> Arc<Customs> {
-        Arc::clone(&self.customs.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Whether the file is another than when this was last asked, by its
-    /// size and time; the first asking always says so.
-    fn file_changed(&self) -> bool {
-        let stamp = fs::metadata(&self.path).ok().map(|meta| (meta.len(), meta.modified().ok()));
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).replace(stamp) != Some(stamp)
-    }
-
-    /// Reads the file again, gives Phoenix its commands and shows them.
-    fn reload(self: &Arc<Self>) {
-        let mut customs = match read(&self.path) {
-            Ok(Some(text)) => Customs::parse(&text),
-            Ok(None) => Customs::default(),
-            Err(problem) => Customs::failed(problem.into()),
+    /// Gives Phoenix the commands as the table has them now, and names
+    /// those it cannot have. `again` tries once more later when there is no
+    /// room: each change takes new places while the old ones are kept a
+    /// while.
+    fn read(self: &Arc<Self>, again: bool) {
+        let mut customs = Customs::new(&self.options.rows("commands"));
+        *self.commands.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(customs.commands.clone());
+        // What one sends is looked up when it runs, so Phoenix is told only
+        // of what it lists.
+        let listed: Vec<Custom> = customs.commands.iter().map(|command| Custom { text: String::new(), ..command.clone() }).collect();
+        let offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|(before, _)| *before == listed);
+        let taken = match offered {
+            Some((_, taken)) => Ok(taken),
+            None => self.offer(&customs.commands),
         };
-        let handler = Arc::clone(self);
-        match self.set.sync(self.commands, &customs.commands(), move |invocation| handler.customs().run(invocation)) {
-            None | Some(Ok(())) => {}
-            Some(Err(protoncord_phoenix_api::CONFLICT)) => {
-                customs.problem =
-                    Some("One of the names is already a command, of Discord's or another plugin's, so none are in the list.".into());
-                customs.commands.clear();
+        match taken {
+            Ok(taken) => {
+                let names = taken.iter().map(|&at| format!("/{}", customs.commands[at].name));
+                customs.problems.extend(names.map(|name| (name, "Discord or another plugin has this command".to_owned())));
+                *self.offered.lock().unwrap_or_else(PoisonError::into_inner) = Some((listed, taken));
             }
-            Some(Err(status)) => {
-                self.host.log(LogLevel::WARN, &format!("could not set the commands ({status})"));
-                // Tried again on the next change of the file.
-                self.set.forget();
+            Err(status) => {
+                self.host.log(LogLevel::WARN, &format!("could not set the commands: status {status}"));
+                let shared = Arc::clone(self);
+                if again && let Ok(task) = self.host.tasks().and_then(|tasks| tasks.after(AGAIN, move || shared.read(false))) {
+                    task.detach();
+                }
             }
         }
-        self.show(&customs);
-        *self.customs.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(customs);
+        let problems = customs.problems.into_iter().map(|(name, why)| Row::Text { title: one_line(&name, 40), subtitle: why });
+        let _ = self.options.set_extra(problems.collect());
     }
 
-    fn show(&self, customs: &Customs) {
-        let active = match customs.commands.len() {
-            0 => "None active".to_owned(),
-            1 => "1 command".to_owned(),
-            count => format!("{count} commands"),
-        };
-        let mut rows = vec![
-            Row::Button { id: "edit".into(), title: FILE.into(), subtitle: active, label: "Edit commands".into() },
-        ];
-        if let Some(problem) = &customs.problem {
-            rows.push(Row::Text { title: "Commands file".into(), subtitle: problem.clone() });
+    /// Lists `customs` among Phoenix's commands, and gives the places of
+    /// those whose names are taken.
+    fn offer(self: &Arc<Self>, customs: &[Custom]) -> Result<Vec<usize>, Status> {
+        let commands = self.host.commands()?;
+        if customs.is_empty() {
+            return commands.clear().map(|()| Vec::new());
         }
-        rows.extend(customs.commands.iter().map(|command| Row::Text {
-            title: format!("/{}", command.name),
-            subtitle: one_line(&command.text, 80),
-        }));
-        let _ = self.options.set_extra(rows);
+        let options: Vec<Vec<CommandOption<'_>>> = customs
+            .iter()
+            .map(|custom| custom.options.iter().map(|word| CommandOption::text(word, "Goes in the text", true)).collect())
+            .collect();
+        let list: Vec<Command<'_>> = customs
+            .iter()
+            .zip(&options)
+            .map(|(custom, options)| Command { name: &custom.name, description: &custom.description, options })
+            .collect();
+        let shared = Arc::clone(self);
+        let run = move |invocation: &Invocation| {
+            let commands = Arc::clone(&shared.commands.read().unwrap_or_else(PoisonError::into_inner));
+            commands.iter().find(|command| command.name == invocation.name).map_or(CommandReply::Nothing, |command| command.run(invocation))
+        };
+        match set_untaken(commands, &list, run) {
+            // Every one of them is: those listed before go.
+            Err(CONFLICT) => commands.clear().map(|()| (0..customs.len()).collect()),
+            done => done,
+        }
     }
 
-    /// Opens the file in Notepad, writing the starter first if there is
-    /// none.
-    fn edit(&self) {
-        let opened = write_starter(&self.path).is_ok() && self.desktop.edit_file(FILE).is_ok();
-        self.options.set_notice(if opened { "" } else { "Could not open commands.json." });
-    }
-}
-
-/// The file's text, or `None` while there is no file.
-fn read(path: &Path) -> Result<Option<String>, &'static str> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("Could not read commands.json."),
-    };
-    let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| "Could not read commands.json.")?;
-    if bytes.len() as u64 > FILE_LIMIT {
-        return Err("commands.json is larger than 1 MB.");
-    }
-    let text = String::from_utf8(bytes).map_err(|_| "commands.json is not UTF-8 text.")?;
-    Ok(Some(text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text)))
-}
-
-fn write_starter(path: &Path) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    match OpenOptions::new().create_new(true).write(true).open(path) {
-        Ok(mut file) => file.write_all(STARTER.as_bytes()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+    /// Takes the commands of the file an earlier version kept them in, once.
+    fn import(&self, folder: &Path) {
+        let file = folder.join(FILE);
+        let Ok(text) = fs::read_to_string(&file) else { return };
+        let Some(rows) = from_file(&text) else {
+            self.host.log(LogLevel::WARN, "commands.json cannot be read; its commands are not used");
+            return;
+        };
+        if self.options.rows("commands").is_empty() && !rows.is_empty() && self.options.set_text("commands", &table_text(&rows)).is_err() {
+            self.host.log(LogLevel::WARN, "the commands in commands.json could not be kept");
+            return;
+        }
+        let _ = fs::rename(&file, folder.join("commands.imported.json"));
     }
 }
 
 struct CustomCommands {
     shared: Arc<Shared>,
-    timer: Option<TaskHandle>,
 }
 
 impl Plugin for CustomCommands {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared {
-            host,
-            commands: host.commands()?,
-            options: Options::load(host, &[])?,
-            desktop: host.desktop()?,
-            path: host.data_dir()?.join(FILE),
-            customs: RwLock::new(Arc::new(Customs::default())),
-            set: CommandSet::default(),
-            seen: Mutex::new(None),
-        };
-        Ok(Self { shared: Arc::new(shared), timer: None })
+        let shared = Shared { host, options: Options::load(host, OPTIONS)?, commands: RwLock::default(), offered: Mutex::default() };
+        Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        if write_starter(&shared.path).is_err() {
-            shared.host.log(LogLevel::WARN, "could not write the starter commands.json");
-        }
         shared.options.publish(TITLE, DESCRIPTION)?;
-        shared.file_changed();
-        shared.reload();
+        if let Ok(folder) = shared.host.data_dir() {
+            shared.import(&folder);
+        }
+        shared.read(true);
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
-        unsafe { shared.options.settings().set_handler(Some(on_event), user)? };
-        // Saved edits to the file apply without a reload button.
-        let watcher = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(Duration::from_secs(1), Duration::from_secs(1), move || {
-            if watcher.file_changed() {
-                watcher.reload();
-            }
-            TimerAction::Continue
-        })?);
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), Status> {
-        self.timer = None;
-        Ok(())
+        unsafe { shared.options.settings().set_handler(Some(on_event), user) }
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, _value: u8) {
+unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
-        if unsafe { id.as_str() } == Ok("edit") {
-            shared.edit();
+        if let Ok(id) = unsafe { id.as_str() }
+            && shared.options.handle(id, value) == Ok(true)
+        {
+            shared.read(true);
         }
     });
 }
@@ -398,7 +278,7 @@ export_plugin! {
     id: "protonncord.custom-commands",
     name: "CustomCommands",
     version: "0.1.0",
-    capabilities: ["commands", "settings", "storage", "desktop", "tasks"]
+    capabilities: ["commands", "settings", "storage", "tasks"]
 }
 
 #[cfg(test)]
@@ -406,81 +286,73 @@ mod tests {
     use super::*;
     use protoncord_phoenix_api::OptionValue;
 
-    fn invoke(customs: &Customs, name: &str, options: &[(&str, &str)]) -> CommandReply {
-        customs.run(&Invocation {
+    fn customs(rows: &[[&str; 3]]) -> Customs {
+        Customs::new(&rows.iter().map(|row| row.map(str::to_owned).to_vec()).collect::<Vec<_>>())
+    }
+
+    fn invoke(command: &Custom, options: &[(&str, &str)]) -> CommandReply {
+        command.run(&Invocation {
             channel: 0,
-            name: name.into(),
+            name: command.name.clone(),
             options: options.iter().map(|(name, value)| ((*name).into(), OptionValue::Text((*value).into()))).collect(),
         })
     }
 
     #[test]
-    fn the_starter_example_is_off() {
-        let customs = Customs::parse(STARTER);
-        assert_eq!(customs, Customs::default());
-        let on = STARTER.replace("\"enabled\": false", "\"enabled\": true");
-        let customs = Customs::parse(&on);
-        assert_eq!(customs.problem, None);
-        assert_eq!(customs.commands[0].options, [("who".to_owned(), "Who to greet".to_owned())]);
-        assert_eq!(invoke(&customs, "hello", &[("who", " Sam ")]), CommandReply::Send("Hello, Sam!".into()));
+    fn a_row_is_a_command() {
+        let read = customs(&[["/Hello There", "Hello, {Who}!\\nAnd {who} again", ""], ["bye", "Goodbye", "Says goodbye"], ["half", "", ""], ["", "x", ""]]);
+        assert_eq!(read.problems, []);
+        let [hello, bye] = &read.commands[..] else { panic!("{:?}", read.commands) };
+        assert_eq!((hello.name.as_str(), hello.options.as_slice()), ("hello-there", &["who".to_owned()][..]));
+        assert_eq!(hello.description, "Hello, {Who}! And {who} again");
+        assert_eq!(bye.description, "Says goodbye");
+        assert_eq!(invoke(hello, &[("who", " Sam ")]), CommandReply::Send("Hello, Sam!\nAnd Sam again".into()));
+        assert_eq!(invoke(bye, &[]), CommandReply::Send("Goodbye".into()));
     }
 
     #[test]
     fn options_come_from_the_text() {
-        assert_eq!(placeholders("{a} and {b-2}, {a} again, {Not} {} {two words} {c"), ["a", "b-2"]);
-        assert_eq!(placeholders("{{x}}"), ["x"]);
-        assert_eq!(fill("{a}+{b} {Not} {c", |name| name.to_uppercase()), "A+B {Not} {c");
-        assert_eq!(fill("{{x}}", |_| "1".into()), "{1}");
-        let customs = Customs::parse(r#"{"commands":[{"name":"say","text":"{what} said {who}"}]}"#);
-        let command = &customs.commands[0];
-        assert_eq!(command.description, DEFAULT_DESCRIPTION);
-        assert_eq!(command.options, [("what".into(), "Fills in {what}".into()), ("who".into(), "Fills in {who}".into())]);
-        let owned = customs.commands();
-        assert!(owned[0].options.iter().all(|option| option.required));
+        let words = |text: &str| parts(text).into_iter().filter(|(option, _)| *option).map(|(_, word)| word).collect::<Vec<_>>();
+        assert_eq!(words("{a} and {b-2}, {a} again, {} {two words} {é} {c"), ["a", "b-2", "a", "two-words"]);
+        assert_eq!(words("{{x}} ¯\\_(ツ)_/¯"), ["x"]);
+        for text in ["{ \"a\": 1 }", "{é} {} {c", "no options"] {
+            assert_eq!(parts(text), [(false, text.to_owned())]);
+        }
     }
 
     #[test]
-    fn a_wrong_command_is_left_out_and_named() {
-        let text = r#"{"commands":[
-            {"name":"ok","text":"fine"},
-            {"name":"Bad Name","text":"x"},
-            {"name":"ok","text":"twice"},
-            {"name":"empty","text":"  "},
-            {"name":"long","description":"x","text":"{y}","options":{"y":"two\nlines"}}
+    fn one_that_cannot_be_used_is_named_and_the_others_kept() {
+        let read = customs(&[["ok", "fine", ""], ["naïve", "x", ""], ["OK", "twice", ""], ["last", "too", ""]]);
+        assert_eq!(read.commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(), ["ok", "last"]);
+        let [(first, _), (second, why)] = &read.problems[..] else { panic!("{:?}", read.problems) };
+        assert_eq!((first.as_str(), second.as_str(), why.as_str()), ("/naïve", "/ok", "There is another of this name"));
+        let names: Vec<String> = (0..30).map(|index| format!("c{index}")).collect();
+        let many: Vec<[&str; 3]> = names.iter().map(|name| [name.as_str(), "t", ""]).collect();
+        let many = customs(&many);
+        assert_eq!((many.commands.len(), many.problems.len()), (MAX_COMMANDS, 5));
+    }
+
+    #[test]
+    fn nothing_and_too_much_are_not_sent() {
+        let read = customs(&[["x", "{a}", ""]]);
+        assert!(matches!(invoke(&read.commands[0], &[("a", " ")]), CommandReply::Notice(_)));
+        assert!(matches!(invoke(&read.commands[0], &[("a", &"x".repeat(4001))]), CommandReply::Notice(_)));
+    }
+
+    #[test]
+    fn a_commands_file_becomes_rows() {
+        let file = r#"{"commands":[
+            {"name":"hello","description":"Greets someone","text":"Hello,\n{who}!","options":{"who":"Who to greet"}},
+            {"name":"off","text":"x","enabled":false},
+            {"name":"bare","text":"y"},
+            {"name":"empty","text":" "}
         ]}"#;
-        let customs = Customs::parse(text);
-        assert_eq!(customs.commands.len(), 1);
-        assert_eq!(
-            customs.problem.as_deref(),
-            Some("Command 2 is left out: \"Bad Name\" is not a name Discord takes: use 1 to 32 small letters, digits, - and _.")
-        );
-        assert!(Customs::parse("nope").problem.unwrap().starts_with("commands.json is not JSON"));
-        assert_eq!(Customs::parse("{}").problem.as_deref(), Some("commands.json has no \"commands\" list."));
-        let many: Vec<String> = (0..30).map(|index| format!(r#"{{"name":"c{index}","text":"t"}}"#)).collect();
-        let customs = Customs::parse(&format!(r#"{{"commands":[{}]}}"#, many.join(",")));
-        assert_eq!(customs.commands.len(), 25);
-        assert_eq!(customs.problem.as_deref(), Some("/c25 is left out: there can be at most 25 commands."));
-    }
-
-    #[test]
-    fn unknown_commands_send_nothing() {
-        let customs = Customs::parse(r#"{"commands":[{"name":"x","text":"{a}"}]}"#);
-        assert_eq!(invoke(&customs, "other", &[]), CommandReply::Nothing);
-        assert!(matches!(invoke(&customs, "x", &[("a", " ")]), CommandReply::Notice(_)));
-    }
-
-    #[test]
-    fn the_file_is_written_once_and_read_back() {
-        let folder = std::env::temp_dir().join(format!("custom-commands-test-{}", std::process::id()));
-        let path = folder.join(FILE);
-        let _ = fs::remove_dir_all(&folder);
-        assert_eq!(read(&path), Ok(None));
-        write_starter(&path).unwrap();
-        fs::write(&path, format!("\u{feff}{STARTER}")).unwrap();
-        write_starter(&path).unwrap();
-        assert_eq!(read(&path).unwrap().as_deref(), Some(STARTER));
-        fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert_eq!(read(&path), Err("commands.json is not UTF-8 text."));
-        let _ = fs::remove_dir_all(&folder);
+        let rows = from_file(file).unwrap();
+        assert_eq!(rows, [["hello", "Hello,\\n{who}!", "Greets someone"], ["bare", "y", ""]].map(|row| row.map(str::to_owned)));
+        let read = Customs::new(&rows.into_iter().map(Vec::from).collect::<Vec<_>>());
+        assert_eq!(invoke(&read.commands[0], &[("who", "Sam")]), CommandReply::Send("Hello,\nSam!".into()));
+        assert_eq!(from_file("nope"), None);
+        assert_eq!(from_file("{}"), None);
+        assert_eq!(from_file("\u{feff}{\"commands\":[]}"), Some(Vec::new()));
     }
 }

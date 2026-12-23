@@ -7,12 +7,10 @@
 //! menus cannot change while open, so each has an item of its own.
 
 use protoncord_phoenix_api::{
-    DENIED, Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, POST_NO_PINGS, PcStr,
-    Plugin, Status, export_plugin,
-    options::Options,
+    DENIED, Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, POST_NO_PINGS, Plugin,
+    Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_message, id_field};
-use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "RepeatMessages";
 const DESCRIPTION: &str = "Sends a message again from its menu.";
@@ -34,19 +32,15 @@ fn repeat(click: &MenuClick<'_>) -> Option<(u64, String, u64)> {
 
 struct RepeatMessages {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for RepeatMessages {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, &[])?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish(TITLE, DESCRIPTION)?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
+        self.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
         let (host, actions, menus) = (self.host, self.host.actions()?, self.host.menus()?);
         menus.set_handler(move |click| {
             let Some((channel, text, reply_to)) = repeat(click) else { return };
@@ -63,22 +57,12 @@ impl Plugin for RepeatMessages {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<RepeatMessages>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: RepeatMessages,
     id: "protonncord.repeat-messages",
     name: "RepeatMessages",
     version: "0.1.0",
-    capabilities: ["menus", "actions", "settings", "storage"]
+    capabilities: ["menus", "actions", "settings"]
 }
 
 #[cfg(test)]

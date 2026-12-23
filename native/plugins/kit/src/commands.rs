@@ -1,8 +1,8 @@
 //! Slash commands a plugin makes at run time, from its own data: names and
 //! descriptions it owns, set again whenever they change.
 
-use protoncord_phoenix_api::{Command, CommandOption, CommandReply, Commands, Invocation, Status};
-use std::sync::{Mutex, PoisonError};
+use protoncord_phoenix_api::{CONFLICT, Command, CommandOption, CommandReply, Commands, Invocation, Status};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A text option of an [`OwnedCommand`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,9 +93,52 @@ pub fn set(
     commands.set(&records, run)
 }
 
+/// Sets those of `list` whose names nobody else has, all run by `run`, and
+/// gives the places in it of the others. The host refuses a whole list when
+/// Discord or another plugin has one of its names, and Discord may add a
+/// command of any name.
+pub fn set_untaken(
+    commands: Commands,
+    list: &[Command<'_>],
+    run: impl Fn(&Invocation) -> CommandReply + Send + Sync + 'static,
+) -> Result<Vec<usize>, Status> {
+    let run = Arc::new(run);
+    untaken(list, |list| {
+        let run = Arc::clone(&run);
+        commands.set(list, move |invocation| run(invocation))
+    })
+}
+
+fn untaken<T: Copy>(list: &[T], mut set: impl FnMut(&[T]) -> Result<(), Status>) -> Result<Vec<usize>, Status> {
+    match set(list) {
+        Err(CONFLICT) => {}
+        done => return done.map(|()| Vec::new()),
+    }
+    // Which name is taken is not said, so each is tried on its own.
+    let taken: Vec<usize> = (0..list.len()).filter(|&at| set(&list[at..=at]) == Err(CONFLICT)).collect();
+    let free: Vec<T> = (0..list.len()).filter(|at| !taken.contains(at)).map(|at| list[at]).collect();
+    if free.is_empty() { Err(CONFLICT) } else { set(&free).map(|()| taken) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_name_costs_only_its_own_command() {
+        let mut kept = Vec::new();
+        let mut set = |list: &[&'static str]| {
+            if list.iter().any(|name| ["shrug", "me"].contains(name)) {
+                return Err(CONFLICT);
+            }
+            kept = list.to_vec();
+            Ok(())
+        };
+        assert_eq!(untaken(&["a", "shrug", "b", "me"], &mut set), Ok(vec![1, 3]));
+        assert_eq!(untaken(&["me"], &mut set), Err(CONFLICT));
+        assert_eq!(untaken(&["a", "c"], &mut set), Ok(vec![]));
+        assert_eq!(kept, ["a", "c"]);
+    }
 
     #[test]
     fn names_and_descriptions_are_phoenix_s() {

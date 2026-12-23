@@ -1,13 +1,17 @@
-//! The ClearURLs catalogue and what it does to a message: the providers'
-//! regexes, compiled once, and the cleaning of each link.
+//! The ClearURLs catalogue and what it does to a message.
+//!
+//! The catalogue is some 200 sites and 1,000 regexes, of which a link needs
+//! a handful. They are kept as they are written, in under 100 KB, and those
+//! a link needs are compiled for it: a few milliseconds, once for a message
+//! with a link in it, instead of a megabyte held all day.
 
 use protonncord_plugin_kit::{outside_code, serde_json};
 use regex::{Regex, RegexBuilder};
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
-use std::{borrow::Cow, fmt, sync::{LazyLock, OnceLock}};
+use std::{borrow::Cow, fmt, sync::LazyLock};
 use url::{Url, form_urlencoded};
 
 /// A link in a message, as the original's `MESSAGE_URL_REGEX` finds it.
@@ -50,67 +54,19 @@ pub const BUILT_IN: &str = r#"{"providers":{
   "exceptions":["^https?:\\/\\/(?:[a-z0-9-]+\\.)*?amazon(?:\\.[a-z]{2,}){1,}\\/gp\\/.*?(?:redirector.html|cart\\/ajax-update.html|video\\/api\\/)"]}
 }}"#;
 
-/// Compiled rules for a single provider, built lazily on first URL match so
-/// the ~250 catalogue providers that never match stay as tiny raw strings
-/// instead of ~1,500 resident Regex DFAs.
-struct CompiledRules {
-    /// Combined query parameter regex `^(?:r1|r2|...)$` (falls back to
-    /// individual regexes only if combining ever exceeds the size limit).
-    rules_combined: Option<Regex>,
-    rules_fallback: Vec<Regex>,
-    raw_rules: Vec<Regex>,
-    exceptions_combined: Option<Regex>,
-    exceptions_fallback: Vec<Regex>,
-}
-
-/// One provider's rules.
-struct Provider {
-    url_pattern: Regex,
-    rule_patterns: Box<[Box<str>]>,
-    raw_rule_patterns: Box<[Box<str>]>,
-    exception_patterns: Box<[Box<str>]>,
-    compiled: OnceLock<CompiledRules>,
-}
-
-impl Provider {
-    fn compiled(&self) -> &CompiledRules {
-        self.compiled.get_or_init(|| {
-            let (rules_combined, rules_fallback) = compile_combined(&self.rule_patterns, true);
-            let raw_rules = self
-                .raw_rule_patterns
-                .iter()
-                .filter_map(|p| compile(p))
-                .collect();
-            let (exceptions_combined, exceptions_fallback) =
-                compile_combined(&self.exception_patterns, false);
-            CompiledRules {
-                rules_combined,
-                rules_fallback,
-                raw_rules,
-                exceptions_combined,
-                exceptions_fallback,
-            }
-        })
-    }
-}
-
-/// A compiled catalogue.
+/// A catalogue: each site's rules, in the order they apply in.
 pub struct Rules {
     providers: Vec<Provider>,
-    /// How many `rules` and `rawRules` compiled.
-    pub count: usize,
-    /// How many patterns did not compile and were left out.
-    pub skipped: usize,
 }
 
 #[derive(Deserialize)]
-struct RawCatalogue {
+struct Catalogue {
     providers: Ordered,
 }
 
 /// The providers in the order the catalogue lists them, which is the order
 /// they apply in.
-struct Ordered(Vec<RawProvider>);
+struct Ordered(Vec<Provider>);
 
 impl<'de> Deserialize<'de> for Ordered {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -122,7 +78,7 @@ impl<'de> Deserialize<'de> for Ordered {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
                 let mut providers = Vec::new();
-                while let Some((_, provider)) = map.next_entry::<String, RawProvider>()? {
+                while let Some((_, provider)) = map.next_entry::<IgnoredAny, Provider>()? {
                     providers.push(provider);
                 }
                 Ok(Ordered(providers))
@@ -132,16 +88,39 @@ impl<'de> Deserialize<'de> for Ordered {
     }
 }
 
+/// One site's rules, as the catalogue writes them.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawProvider {
-    url_pattern: String,
+struct Provider {
+    url_pattern: Box<str>,
     #[serde(default)]
-    rules: Vec<String>,
+    rules: Box<[Box<str>]>,
     #[serde(default)]
-    raw_rules: Vec<String>,
+    raw_rules: Box<[Box<str>]>,
     #[serde(default)]
-    exceptions: Vec<String>,
+    exceptions: Box<[Box<str>]>,
+}
+
+impl Provider {
+    /// Whether these are rules for the link `href`.
+    fn is_for(&self, href: &str) -> bool {
+        site(&self.url_pattern).is_none_or(|site| href.contains(site))
+            && compile(&self.url_pattern).is_some_and(|pattern| pattern.is_match(href))
+            && !self.exceptions.iter().any(|exception| compile(exception).is_some_and(|pattern| pattern.is_match(href)))
+    }
+}
+
+/// The name every link that `pattern` matches has in its address, where how
+/// the catalogue writes its patterns shows one: `amazon` for
+/// `^https?:\/\/(?:[a-z0-9-]+\.)*?amazon(?:\.[a-z]{2,}){1,}`. It tells
+/// most sites apart without a regex.
+fn site(pattern: &str) -> Option<&str> {
+    let rest = pattern.strip_prefix(r"^https?:\/\/")?;
+    let rest = rest.strip_prefix(r"(?:[a-z0-9-]+\.)*?").unwrap_or(rest);
+    let end = rest.find(|letter: char| !letter.is_ascii_lowercase() && !letter.is_ascii_digit() && letter != '-').unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    // A choice may be of another name, and a last letter may be optional.
+    (!name.is_empty() && !pattern.contains('|') && !after.starts_with(['?', '*', '{'])).then_some(name)
 }
 
 /// A JavaScript `i` pattern as a compact Rust regex, if it compiles.
@@ -165,101 +144,20 @@ fn compile(pattern: &str) -> Option<Regex> {
         .ok()
 }
 
-fn compile_combined(patterns: &[Box<str>], whole: bool) -> (Option<Regex>, Vec<Regex>) {
-    if patterns.is_empty() {
-        return (None, Vec::new());
-    }
-    let mut joined = String::new();
-    if whole {
-        joined.push_str("^(?:");
-    } else {
-        joined.push_str("(?:");
-    }
-    for (index, pattern) in patterns.iter().enumerate() {
-        if index > 0 {
-            joined.push('|');
-        }
-        joined.push_str("(?:");
-        joined.push_str(pattern);
-        joined.push(')');
-    }
-    if whole {
-        joined.push_str(")$");
-    } else {
-        joined.push(')');
-    }
-    if let Some(regex) = compile(&joined) {
-        return (Some(regex), Vec::new());
-    }
-    let fallback = patterns
-        .iter()
-        .filter_map(|pattern| {
-            if whole {
-                compile(&format!("^(?:{pattern})$"))
-            } else {
-                compile(pattern)
-            }
-        })
-        .collect();
-    (None, fallback)
-}
-
 impl Rules {
-    /// Compiles a catalogue in ClearURLs' `data.min.json` form. A catalogue
-    /// that is not that form, or has no provider, is refused whole; a
-    /// pattern that does not compile is left out and counted.
+    /// Reads a catalogue in ClearURLs' `data.min.json` form. One that is not
+    /// that form, or has no provider, is refused whole; a pattern in it that
+    /// Rust's regexes cannot be is passed over when its turn comes.
     pub fn parse(json: &[u8]) -> Result<Self, String> {
-        let raw: RawCatalogue = serde_json::from_slice(json).map_err(|error| error.to_string())?;
-        let mut rules = Self { providers: Vec::with_capacity(raw.providers.0.len() + 1), count: 0, skipped: 0 };
-        for provider in raw.providers.0 {
-            rules.push(provider);
-        }
-        if rules.providers.is_empty() {
+        let catalogue: Catalogue = serde_json::from_slice(json).map_err(|error| error.to_string())?;
+        let mut providers = catalogue.providers.0;
+        if providers.is_empty() {
             return Err("no providers".to_owned());
         }
-        // Ours are not the catalogue's, so are left out of its counts.
-        let (count, skipped) = (rules.count, rules.skipped);
-        let ours: RawCatalogue = serde_json::from_str(OURS).expect("our rules are a catalogue");
-        for provider in ours.providers.0 {
-            rules.push(provider);
-        }
-        (rules.count, rules.skipped) = (count, skipped);
-        Ok(rules)
-    }
-
-    /// Validates a provider and keeps only its `url_pattern` compiled up front;
-    /// its rules, raw rules and exceptions compile lazily on first match.
-    fn push(&mut self, provider: RawProvider) {
-        let Some(url_pattern) = compile(&provider.url_pattern) else {
-            self.skipped += 1 + provider.rules.len() + provider.raw_rules.len() + provider.exceptions.len();
-            return;
-        };
-        let mut keep = |patterns: Vec<String>, whole: bool| -> Box<[Box<str>]> {
-            let valid: Vec<Box<str>> = patterns
-                .iter()
-                .filter(|pattern| {
-                    if whole {
-                        compile(&format!("^(?:{pattern})$")).is_some()
-                    } else {
-                        compile(pattern).is_some()
-                    }
-                })
-                .map(|pattern| pattern.as_str().into())
-                .collect();
-            self.skipped += patterns.len() - valid.len();
-            valid.into_boxed_slice()
-        };
-        let rule_patterns = keep(provider.rules, true);
-        let raw_rule_patterns = keep(provider.raw_rules, false);
-        let exception_patterns = keep(provider.exceptions, false);
-        self.count += rule_patterns.len() + raw_rule_patterns.len();
-        self.providers.push(Provider {
-            url_pattern,
-            rule_patterns,
-            raw_rule_patterns,
-            exception_patterns,
-            compiled: OnceLock::new(),
-        });
+        let ours: Catalogue = serde_json::from_str(OURS).expect("our rules are a catalogue");
+        providers.extend(ours.providers.0);
+        providers.shrink_to_fit();
+        Ok(Self { providers })
     }
 
     /// The built-in rules.
@@ -273,24 +171,16 @@ impl Rules {
         let mut url = Url::parse(link).ok()?;
         let original = url.as_str().to_owned();
         for provider in &self.providers {
-            let href = url.as_str();
-            if !provider.url_pattern.is_match(href) {
+            // Most rules name a parameter to take out.
+            if url.query().is_none() && provider.raw_rules.is_empty() {
                 continue;
             }
-            let compiled = provider.compiled();
-            let excepted = compiled
-                .exceptions_combined
-                .as_ref()
-                .is_some_and(|exception| exception.is_match(href))
-                || compiled
-                    .exceptions_fallback
-                    .iter()
-                    .any(|exception| exception.is_match(href));
-            if excepted {
+            let href = url.as_str();
+            if !provider.is_for(href) {
                 continue;
             }
             let mut cleaned = Cow::Borrowed(href);
-            for raw in &compiled.raw_rules {
+            for raw in provider.raw_rules.iter().filter_map(|pattern| compile(pattern)) {
                 if let Cow::Owned(changed) = raw.replace_all(&cleaned, "") {
                     cleaned = Cow::Owned(changed);
                 }
@@ -301,7 +191,7 @@ impl Rules {
                     return None;
                 }
             }
-            strip_parameters(&mut url, compiled.rules_combined.as_ref(), &compiled.rules_fallback);
+            strip_parameters(&mut url, &provider.rules);
         }
         (url.as_str() != original).then(|| url.into())
     }
@@ -318,29 +208,23 @@ impl Rules {
     }
 }
 
-/// Removes each query parameter whose name a rule matches. The parameters
-/// kept stay as they were written.
-fn strip_parameters(url: &mut Url, combined: Option<&Regex>, fallback: &[Regex]) {
-    if combined.is_none() && fallback.is_empty() {
-        return;
-    }
+/// Removes each query parameter whose name one of `rules` matches. The
+/// parameters kept stay as they were written.
+fn strip_parameters(url: &mut Url, rules: &[Box<str>]) {
     let Some(query) = url.query().map(str::to_owned) else { return };
-    let mut removed = false;
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            if pair.is_empty() {
-                return false;
-            }
-            let name = form_urlencoded::parse(pair.as_bytes()).next().map(|(name, _)| name).unwrap_or_default();
-            let tracking = combined.is_some_and(|rule| rule.is_match(&name))
-                || fallback.iter().any(|rule| rule.is_match(&name));
-            removed |= tracking;
-            !tracking
-        })
-        .collect();
-    if removed {
-        let query = kept.join("&");
+    let name = |pair: &str| form_urlencoded::parse(pair.as_bytes()).next().map(|(name, _)| name.into_owned()).unwrap_or_default();
+    let mut pairs: Vec<(String, &str)> = query.split('&').filter(|pair| !pair.is_empty()).map(|pair| (name(pair), pair)).collect();
+    let before = pairs.len();
+    for rule in rules {
+        if pairs.is_empty() {
+            break;
+        }
+        if let Some(rule) = compile(&format!("^(?:{rule})$")) {
+            pairs.retain(|(name, _)| !rule.is_match(name));
+        }
+    }
+    if pairs.len() < before {
+        let query = pairs.iter().map(|(_, pair)| *pair).collect::<Vec<_>>().join("&");
         url.set_query((!query.is_empty()).then_some(query.as_str()));
     }
 }
@@ -441,9 +325,8 @@ mod tests {
     }
 
     #[test]
-    fn patterns_that_do_not_compile_are_skipped_and_counted() {
+    fn patterns_that_do_not_compile_are_passed_over() {
         let rules = rules();
-        assert_eq!(rules.skipped, 1);
         assert_eq!(rules.clean_url("https://broken.example/?ok=1&keep=2").as_deref(), Some("https://broken.example/?keep=2"));
         assert!(Rules::parse(br#"{"providers":{}}"#).is_err());
         assert!(Rules::parse(br#"{"providers":{"a":{"rules":[]}}}"#).is_err());
@@ -451,9 +334,18 @@ mod tests {
     }
 
     #[test]
+    fn a_site_is_told_by_its_name() {
+        assert_eq!(site(r"^https?:\/\/(?:[a-z0-9-]+\.)*?amazon(?:\.[a-z]{2,}){1,}"), Some("amazon"));
+        assert_eq!(site(r"^https?:\/\/open\.spotify\.com"), Some("open"));
+        // The "u" of "colou?r" may be missing, and so its name.
+        for pattern in [".*", r"^https?:\/\/(?:www\.)?a\.b", r"^https?:\/\/colou?r\.example", r"^https?:\/\/a\.b|^https?:\/\/c\.d"] {
+            assert_eq!(site(pattern), None, "{pattern}");
+        }
+    }
+
+    #[test]
     fn spotify_is_cleaned_whatever_the_catalogue() {
         let rules = Rules::parse(br#"{"providers":{"a":{"urlPattern":"^https://a\\.example","rules":["x"]}}}"#).unwrap();
-        assert_eq!(rules.count, 1);
         assert_eq!(
             rules.clean_url("https://open.spotify.com/track/1?si=abc").as_deref(),
             Some("https://open.spotify.com/track/1")
@@ -463,7 +355,11 @@ mod tests {
     #[test]
     fn the_built_in_rules_cover_the_common_trackers() {
         let rules = Rules::built_in();
-        assert_eq!(rules.skipped, 0);
+        for provider in &rules.providers {
+            for pattern in provider.rules.iter().chain(&provider.raw_rules).chain(&provider.exceptions).chain([&provider.url_pattern]) {
+                assert!(compile(pattern).is_some(), "{pattern}");
+            }
+        }
         assert_eq!(
             rules.clean_url("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc123").as_deref(),
             Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")

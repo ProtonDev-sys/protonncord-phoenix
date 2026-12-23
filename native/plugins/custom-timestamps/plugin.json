@@ -15,7 +15,7 @@
     "title": "CustomTimestamps",
     "description": "Writes message times in a format you choose.",
     "items": [
-      {"kind": "input", "id": "format", "title": "Author line time", "subtitle": "YYYY MM DD ddd HH hh mm ss A [as is]", "value": "YYYY-MM-DD HH:mm:ss"}
+      {"kind": "choice", "id": "style", "title": "Message times", "options": ["2026-12-23 18:30:45", "23/12/2026 18:30", "12/23/2026 6:30 PM", "23 Dec 2026, 18:30", "Wed 23 Dec, 18:30", "18:30:45", "18:30", "6:30 PM", "My own format"], "chosen": 0}
     ]
   }
 }

@@ -7,13 +7,14 @@ use protoncord_phoenix_api::{Host, Plugin, Replacement, Status, export_plugin, i
 const DESCRIPTION: &str = "Renames files you send with rare extensions to the common one Discord plays or shows.";
 
 /// Each common extension and the rare ones renamed to it, as Equicord has
-/// them, with `.jfif` and the other JPEG names.
+/// them, with `.jfif` and the other JPEG names. Not the ones a new name
+/// makes worse: Illustrator and EPS files are no SVG, which Discord does not
+/// show anyway, and Ogg videos become a player with sound alone.
 const EXTENSIONS: &[(&str, &[&str])] = &[
-    ("ogg", &["ogv", "oga", "ogx", "ogm", "spx", "aac", "wma"]),
+    ("ogg", &["oga", "spx", "aac", "wma"]),
     ("jpg", &["jfif", "jpe", "jif", "jfi", "pjpeg", "pjp", "bmp", "tiff", "tif"]),
-    ("svg", &["svgz", "ai", "eps"]),
-    ("mp4", &["m4v", "m4r", "m4p", "avi", "mkv", "wmv", "flv", "3gp"]),
-    ("m4a", &["m4b", "aiff"]),
+    ("mp4", &["m4v", "m4p", "avi", "mkv", "wmv", "flv", "3gp"]),
+    ("m4a", &["m4b", "m4r", "aiff"]),
     ("mov", &["movie", "qt", "asf", "rm", "rmvb"]),
     ("png", &["ico", "cur"]),
 ];
@@ -65,7 +66,10 @@ mod tests {
         assert_eq!(fixed("cat.JFIF").as_deref(), Some("cat.jpg"));
         assert_eq!(fixed("book.part1.m4b").as_deref(), Some("book.part1.m4a"));
         assert_eq!(fixed("clip.mkv").as_deref(), Some("clip.mp4"));
-        assert_eq!(fixed("photo.png"), None);
+        assert_eq!(fixed("ringtone.m4r").as_deref(), Some("ringtone.m4a"));
+        for kept in ["photo.png", "logo.ai", "logo.eps", "drawing.svgz", "film.ogv"] {
+            assert_eq!(fixed(kept), None);
+        }
         assert_eq!(fixed("notes"), None);
         assert_eq!(fixed(".aac"), None);
     }
