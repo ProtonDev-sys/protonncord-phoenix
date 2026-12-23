@@ -1339,13 +1339,12 @@ const CHECKS: &[Check] = &[Check {
     folder: "better-sessions",
     lines: &[
         "[protonncord.better-sessions] active",
+        "[protonncord.better-sessions] learned the",
         "[protonncord.better-sessions] knows 1 device;",
-        "[protonncord.better-sessions] notified of",
-        "BetterSessions showed a notification",
     ],
     environment: &[],
     within: Duration::from_secs(120),
-    action: Some(show_the_sessions_page),
+    action: Some(notify_of_a_sign_in),
 }, Check {
     // Questify's Complete takes the place of Discord's own button on each
     // quest's tile. The check opens Quest Home and reads the tiles; nothing
@@ -1415,10 +1414,32 @@ const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe So
 /// something.
 const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
-/// Opens BetterSessions' page once it has notified; the page says what it
-/// may do, and nothing about the devices.
-fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
-    phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
+/// BetterSessions learns the devices of an account it has not checked
+/// before, without a notification. With one of them alone in its storage,
+/// as if the others had signed in since, it notifies of the others. The page
+/// says what it may do, and nothing about the devices.
+fn notify_of_a_sign_in(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ID: &str = "protonncord.better-sessions";
+    let within = Duration::from_secs(120);
+    phoenix.wait_for_log(&format!("[{ID}] learned the"), 1, within)?;
+    if phoenix.log().contains("BetterSessions showed a notification") {
+        return Err("the devices of the first check were notified of".into());
+    }
+    let plugin = installed_plugin(captures, ID)?;
+    set_enabled(&plugin, false)?;
+    phoenix.wait_for_log(&format!("[{ID}] unloaded"), 1, Duration::from_secs(30))?;
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let keys = stored_keys(home, ID, "sessions")?;
+    let one = keys.first().ok_or("the plugin learned no device")?;
+    seed_store(home, ID, "sessions", &[(one, &[1])])?;
+    set_enabled(&plugin, true)?;
+    phoenix.wait_for_log(&format!("[{ID}] knows 1 device;"), 1, within)?;
+    if keys.len() > 1 {
+        phoenix.wait_for_log(&format!("[{ID}] notified of"), 1, within)?;
+        phoenix.wait_for_log("BetterSessions showed a notification", 1, within)?;
+    } else {
+        println!("Only one device is signed in to the test account, so there was none to notify of.");
+    }
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Permissions", "sessions-page")?;
     Ok(())
@@ -1764,49 +1785,33 @@ fn toggle_spotify(phoenix: &Phoenix, captures: &Path) -> Result {
     toggle_an_activity(phoenix, captures, "spotify", "protonncord.spotify-activity-toggle", "2:Spotify")
 }
 
-/// RpcEditor's edits file for the check: the probe's game shown as
-/// Listening, under another name.
-fn rpc_edits(name: &str) -> String {
-    format!(r#"{{"apps":[{{"app":"Probe Game","type":"Listening","name":"{name}","details":"Edited :name:"}}]}}"#)
-}
-
-fn rpc_edits_file(home: &Path) -> std::path::PathBuf {
-    home.join("data").join("protonncord.rpc-editor").join("edits.json")
-}
-
-/// RpcEditor: Discord shows the probe's game as the edit says, then as the
-/// file says once it is saved again; with the edit switched off in the
-/// file, Phoenix sends the game as it was.
+/// RpcEditor: Discord shows the probe's game as the edits file that
+/// `PREPARE` wrote says, which the plugin takes over; then under the name
+/// typed on the plugin's page; and with the game's switch there off, Phoenix
+/// sends the game as it was.
 fn edit_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
     let shown = everyone_sees(phoenix, 0, |shown| shown.contains("2:Edited Game (Edited Probe Game)"), "the edited game")?;
     println!("RpcEditor: Discord shows everyone {shown}");
-    // A saved change applies without anything pressed.
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
+    // The game's row folds open on its edit.
+    let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
+    ui.press("Probe Game", "rpc-editor-row")?;
     let (seen, sent) = (seen_count(phoenix), sent_count(phoenix));
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let file = rpc_edits_file(home);
-    let save = |text: String| std::fs::write(&file, text).map_err(|error| format!("{}: {error}", file.display()));
-    save(rpc_edits("Edited Again"))?;
+    ui.type_beside("Name", "Edited Again", "rpc-editor-name")?;
     let shown = presence_sent(
         phoenix,
         sent,
         |shown| shown.contains("2:Edited Again") && !shown.contains("0:Probe Game") && !shown.contains("Edited Game"),
-        "the edit saved again, alone",
+        "the name typed, alone",
     )?;
-    println!("RpcEditor, edits saved again: Phoenix sent {shown}");
-    let shown = everyone_sees(phoenix, seen, |shown| shown.contains("2:Edited Again"), "the edit saved again")?;
-    println!("RpcEditor, edits saved again: Discord shows everyone {shown}");
-    // The page lists the activity as Phoenix gives it, before the edits.
-    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
-    if !lines.iter().any(|line| line.text.contains("Playing, no app")) {
-        return Err("the page does not list the game as Playing; see rpc-editor-page.bmp".into());
-    }
-    screen::press_escape(window);
-    thread::sleep(Duration::from_secs(2));
+    println!("RpcEditor, a name typed: Phoenix sent {shown}");
+    let shown = everyone_sees(phoenix, seen, |shown| shown.contains("2:Edited Again"), "the name typed")?;
+    println!("RpcEditor, a name typed: Discord shows everyone {shown}");
     let sent = sent_count(phoenix);
-    save(rpc_edits("Edited Again").replace(r#""app":"#, r#""enabled":false,"app":"#))?;
+    ui.toggle("Probe Game", "rpc-editor-off")?;
     let shown =
         presence_sent(phoenix, sent, |shown| shown.contains("0:Probe Game") && !shown.contains("Edited"), "the game unedited")?;
     println!("RpcEditor, edit switched off: Phoenix sent {shown}");
@@ -2258,7 +2263,7 @@ fn seed_options(folder: &str, home: &Path) -> Result {
 
 /// Saves `values` in the `namespace` of the storage of the plugin `id`
 /// under `home`, in the host's storage format.
-fn seed_store(home: &Path, id: &str, namespace: &str, values: Values) -> Result {
+fn seed_store(home: &Path, id: &str, namespace: &str, values: &[(&str, &[u8])]) -> Result {
     let mut values: Vec<_> = values.to_vec();
     values.sort_unstable();
     let mut bytes = Vec::new();
@@ -2278,6 +2283,22 @@ fn seed_store(home: &Path, id: &str, namespace: &str, values: Values) -> Result 
     std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     let file = folder.join(format!("ns-{namespace}.kv"));
     std::fs::write(&file, bytes).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The keys in the `namespace` of the storage of the plugin `id` under
+/// `home`.
+fn stored_keys(home: &Path, id: &str, namespace: &str) -> Result<Vec<String>> {
+    let file = home.join("data").join(id).join("storage").join(format!("ns-{namespace}.kv"));
+    let bytes = std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let mut rest = bytes.get(16..).ok_or("the storage has no header")?;
+    let mut keys = Vec::new();
+    while let Some((lengths, after)) = rest.split_first_chunk::<8>() {
+        let length = |at: usize| u32::from_le_bytes([lengths[at], lengths[at + 1], lengths[at + 2], lengths[at + 3]]) as usize;
+        let (key, value) = (length(0), length(4));
+        keys.push(String::from_utf8_lossy(after.get(..key).ok_or("the storage ends within a key")?).into_owned());
+        rest = after.get(key + value..).ok_or("the storage ends within a value")?;
+    }
+    Ok(keys)
 }
 
 /// The CRC-32 the host's storage keeps of each file.
@@ -3904,10 +3925,13 @@ fn play_a_youtube_embed(phoenix: &Phoenix, captures: &Path) -> Result {
 /// What a plugin's check sets up in its home before Phoenix starts, beside
 /// the options `SEEDS` saves: themes to choose from.
 const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
+    // Edits as the plugin kept them before its page did: the probe's game
+    // shown as Listening, under another name.
     ("rpc-editor", |home| {
-        let file = rpc_edits_file(home);
-        std::fs::create_dir_all(file.parent().ok_or("no folder")?).map_err(|error| error.to_string())?;
-        std::fs::write(&file, rpc_edits("Edited Game")).map_err(|error| error.to_string())
+        const EDITS: &str = r#"{"apps":[{"app":"Probe Game","type":"Listening","name":"Edited Game","details":"Edited :name:"}]}"#;
+        let folder = home.join("data").join("protonncord.rpc-editor");
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("edits.json"), EDITS).map_err(|error| error.to_string())
     }),
     ("quick-theme-switcher", |home| {
         let folder = home.join("themes").join("check-green");
@@ -3920,9 +3944,6 @@ const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
         std::fs::write(folder.join("sounds").join("message1.wav"), silent_wav(300)).map_err(|error| error.to_string())?;
         std::fs::write(folder.join("sounds.json"), r#"{"message1":"check-tone.wav"}"#).map_err(|error| error.to_string())
     }),
-    // As if the plugin had checked before and seen one other session only,
-    // so every session signed in now is new to it.
-    ("better-sessions", |home| seed_store(home, "protonncord.better-sessions", "sessions", &[("probe-session", &[1])])),
 ];
 
 /// A WAV file of `millis` of silence: 16-bit mono at 22050 Hz.
@@ -7597,7 +7618,8 @@ fn own_reaction(capture: &screen::Capture, stamp: &str) -> Result<Option<(i32, i
 /// Reacts to a sent line with Husk from its menu, checks the reaction is
 /// shown as the account's, then takes it off again by clicking it.
 fn react_from_the_menu(phoenix: &Phoenix, captures: &Path) -> Result {
-    let line = pick_from_a_message_menu(phoenix, captures, "husk", "husk check", "Husk")?;
+    // The item ends with the emoji, which is read as a sign or not at all.
+    let line = pick_from_a_message_menu(phoenix, captures, "husk", "husk check", "React With")?;
     let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
     // Away from the line, so the hover bar does not cover the pill.
@@ -8618,8 +8640,8 @@ fn copy_user_media_urls(phoenix: &Phoenix, captures: &Path) -> Result {
 const PROBE_TWO: &str = r#"[{"name":"Probe Game","type":0},{"name":"Probe Tune","type":2}]"#;
 
 /// IgnoreActivities, started hiding "Probe Game" by name: Phoenix sends
-/// the probe's music without the game, and the page lists both. Once the
-/// list names the music instead, Phoenix sends the game without it.
+/// the probe's music without the game, and the page lists both. Once their
+/// switches hide the music instead, Phoenix sends the game without it.
 fn ignore_an_activity(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
@@ -8631,10 +8653,11 @@ fn ignore_an_activity(phoenix: &Phoenix, captures: &Path) -> Result {
     if !lines.iter().any(|line| line.text == "Probe Game") {
         return Err("the page does not list the hidden game; see ignore-activities-page.bmp".into());
     }
-    screen::press_escape(window);
-    thread::sleep(Duration::from_secs(2));
     let after = sent_count(phoenix);
-    set_text_option(phoenix, captures, "IgnoreActivities", "Hidden activities", "Probe Tune", "ignore-activities-names")?;
+    crate::e2e::toggle_row(phoenix, window, captures, "Probe Tune", "ignore-activities-tune")?;
+    presence_sent(phoenix, after, |shown| !shown.contains("Probe"), "neither of them")?;
+    let after = sent_count(phoenix);
+    crate::e2e::toggle_row(phoenix, window, captures, "Probe Game", "ignore-activities-game")?;
     let alone = |shown: &str| shown.contains("0:Probe Game") && !shown.contains("Probe Tune");
     let shown = presence_sent(phoenix, after, alone, "the game alone")?;
     println!("IgnoreActivities, hiding Probe Tune: Phoenix sent {shown}");

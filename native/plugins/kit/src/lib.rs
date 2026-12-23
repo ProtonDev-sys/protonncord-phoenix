@@ -11,6 +11,7 @@ pub mod render;
 pub mod header;
 pub mod invites;
 pub mod kept;
+pub mod known;
 pub mod member_list;
 pub mod people;
 pub mod lzutf8;

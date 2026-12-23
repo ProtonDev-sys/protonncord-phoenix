@@ -15,14 +15,7 @@
     "title": "ClientTheme",
     "description": "One colour tints the whole client.",
     "items": [
-      {"kind": "section", "title": "Colour"},
-      {"kind": "input", "id": "colour", "title": "Colour", "value": "#313338"},
-      {"kind": "section", "title": "Ready-made"},
-      {"kind": "button", "id": "preset.#313338", "title": "Discord", "subtitle": "#313338", "label": "Use"},
-      {"kind": "button", "id": "preset.#1a2238", "title": "Midnight blue", "subtitle": "#1a2238", "label": "Use"},
-      {"kind": "button", "id": "preset.#1f2b22", "title": "Forest", "subtitle": "#1f2b22", "label": "Use"},
-      {"kind": "button", "id": "preset.#2b1f33", "title": "Plum", "subtitle": "#2b1f33", "label": "Use"},
-      {"kind": "button", "id": "preset.#f4f1ea", "title": "Paper", "subtitle": "#f4f1ea", "label": "Use"}
+      {"kind": "input", "id": "colour", "title": "Colour", "value": "#1a2238", "shape": "colour"}
     ]
   }
 }
