@@ -8,7 +8,11 @@
 //! as the mark and a run of ideographs.
 
 use protoncord_phoenix_api::{Host, LogLevel, PcStr, Plugin, Status, TWEAK_LONG_MESSAGES, export_plugin, options::{Opt, Options}};
-use protonncord_plugin_kit::{edit_content, lzutf8, render::Change};
+use protonncord_plugin_kit::{
+    edit_content, lzutf8,
+    render::Change,
+    text::{LIMIT, NITRO_LIMIT, units},
+};
 use std::{
     ffi::c_void,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -16,9 +20,6 @@ use std::{
 
 const TITLE: &str = "MessageCompression";
 const DESCRIPTION: &str = "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.";
-/// Discord's limits, in UTF-16 units, without and with Nitro.
-const LIMIT: usize = 2000;
-const NITRO_LIMIT: usize = 4000;
 /// What a compressed message starts with.
 const MARK: char = '🗜';
 const FIRST: u32 = 0x4e00;
@@ -78,11 +79,6 @@ pub fn expand(message: &str) -> Option<String> {
     lzutf8::decompress(&bytes)
 }
 
-/// The UTF-16 units Discord counts.
-fn units(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
 /// At most `MOST_SHOWN` bytes of `text`, whole characters.
 fn shown(text: &str) -> &str {
     let mut end = text.len().min(MOST_SHOWN);
@@ -126,6 +122,9 @@ impl Plugin for MessageCompression {
         })?;
         let expanded = AtomicBool::new(false);
         self.host.render()?.set(move |shown_message| {
+            if !shown_message.json.contains(MARK) {
+                return None;
+            }
             let message = protonncord_plugin_kit::render::message(shown_message.json)?;
             let text = expand(&message.content)?;
             if !expanded.swap(true, Ordering::Relaxed) {
@@ -137,8 +136,14 @@ impl Plugin for MessageCompression {
             }
             change.answer()
         })?;
-        // The host turns it off again when the plugin unloads.
-        self.host.client()?.on(TWEAK_LONG_MESSAGES)
+        // The host turns it off again when the plugin unloads. Without it,
+        // Phoenix refuses a long message before it gets here, and those
+        // others send are expanded all the same.
+        if let Err(status) = self.host.client().and_then(|client| client.on(TWEAK_LONG_MESSAGES)) {
+            host.log(LogLevel::WARN, &format!("long messages cannot be sent: status {status}"));
+            self.options.set_notice("Long messages cannot be sent with this version of Discord.");
+        }
+        Ok(())
     }
 }
 

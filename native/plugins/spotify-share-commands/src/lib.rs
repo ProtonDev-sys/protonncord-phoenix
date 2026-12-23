@@ -8,12 +8,14 @@
 //! link when the answer comes. With nothing playing, a window says so.
 
 use protoncord_phoenix_api::{
-    Actions, Command, CommandReply, DENIED, Desktop, Dialog, Host, INVALID_STATE, Invocation, LogLevel, NOT_FOUND, PcStr, Plugin,
+    Actions, Command, CommandReply, DENIED, Desktop, Dialog, Host, INVALID_STATE, Invocation, LogLevel, NOT_FOUND, Plugin,
     Status, export_plugin,
-    options::Options,
 };
-use protonncord_plugin_kit::serde_json::{self, Value};
-use std::{ffi::c_void, sync::Arc};
+use protonncord_plugin_kit::{
+    commands::set_untaken,
+    serde_json::{self, Value},
+};
+use std::sync::Arc;
 
 const TITLE: &str = "SpotifyShareCommands";
 const DESCRIPTION: &str = "Sends links to what you are listening to on Spotify, with /track, /album and /artist.";
@@ -40,7 +42,6 @@ struct Shared {
     host: Host,
     actions: Actions,
     desktop: Desktop,
-    options: Options,
 }
 
 impl Shared {
@@ -84,37 +85,27 @@ struct SpotifyShareCommands {
 
 impl Plugin for SpotifyShareCommands {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, actions: host.actions()?, desktop: host.desktop()?, options: Options::load(host, &[])? };
+        let shared = Shared { host, actions: host.actions()?, desktop: host.desktop()? };
         Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        shared.options.publish(TITLE, DESCRIPTION)?;
-        let user = (&raw const self.shared).cast_mut().cast();
-        // SAFETY: the plugin instance, and the Arc in it, outlive the
-        // registration; the host drains events before dropping it.
-        unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
+        shared.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
         let commands = Arc::clone(shared);
-        shared.host.commands()?.set(COMMANDS, move |invocation: &Invocation| {
+        let taken = set_untaken(shared.host.commands()?, COMMANDS, move |invocation: &Invocation| {
             let (shared, name, channel) = (Arc::clone(&commands), invocation.name.clone(), invocation.channel);
             match commands.host.tasks().and_then(|tasks| tasks.spawn(move || shared.share(&name, channel))) {
                 Ok(task) => task.detach(),
                 Err(status) => commands.host.log(LogLevel::WARN, &format!("could not start /{}: status {status}", invocation.name)),
             }
             CommandReply::Nothing
-        })
-    }
-}
-
-unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
-        let shared = unsafe { &*user.cast::<Arc<Shared>>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = shared.options.handle(id, value);
+        })?;
+        for taken in taken {
+            shared.host.log(LogLevel::INFO, &format!("/{} is left out: there is one already", COMMANDS[taken].name));
         }
-    });
+        Ok(())
+    }
 }
 
 export_plugin! {
@@ -122,7 +113,7 @@ export_plugin! {
     id: "protonncord.spotify-share-commands",
     name: "SpotifyShareCommands",
     version: "0.1.0",
-    capabilities: ["commands", "actions", "desktop", "tasks", "settings", "storage"]
+    capabilities: ["commands", "actions", "desktop", "tasks", "settings"]
 }
 
 #[cfg(test)]

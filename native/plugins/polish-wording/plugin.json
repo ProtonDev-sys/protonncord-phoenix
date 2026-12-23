@@ -15,15 +15,9 @@
     "title": "PolishWording",
     "description": "Fixes apostrophes, capitals and full stops in the messages you send.",
     "items": [
-      {"kind": "section", "title": "Contractions"},
-      {"kind": "switch", "id": "fixApostrophes", "title": "Add apostrophes", "subtitle": "dont → don't", "checked": true},
-      {"kind": "switch", "id": "expandContractions", "title": "Expand contractions", "subtitle": "don't → do not", "checked": false},
-      {"kind": "section", "title": "Capitals"},
-      {"kind": "switch", "id": "fixCapitalization", "title": "Capitalize sentences", "checked": false},
-      {"kind": "input", "id": "blockedWords", "title": "Never capitalize", "hint": "iPhone, eBay"},
-      {"kind": "section", "title": "Full stops"},
-      {"kind": "switch", "id": "fixPunctuation", "title": "Add full stops", "checked": false},
-      {"kind": "input", "id": "fixPunctuationFrequency", "title": "Messages given full stops (%)", "value": "100"}
+      {"kind": "choice", "id": "contractions", "title": "Write \"dont\" as", "options": ["dont", "don't", "do not"], "chosen": 1},
+      {"kind": "switch", "id": "fixCapitalization", "title": "Capitalise sentences", "checked": false},
+      {"kind": "switch", "id": "fixPunctuation", "title": "Full stops at line ends", "checked": false}
     ]
   }
 }

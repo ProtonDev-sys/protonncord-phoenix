@@ -19,9 +19,8 @@
     "title": "SplitLargeMessages",
     "description": "Sends a message longer than Discord allows in parts.",
     "items": [
-      {"kind": "switch", "id": "lines", "title": "At line ends first", "checked": true},
       {"kind": "switch", "id": "nitro", "title": "I have Nitro", "checked": false},
-      {"kind": "input", "id": "wait", "title": "Seconds between parts", "value": "1"}
+      {"kind": "input", "id": "wait", "title": "Pause between parts", "value": "1", "shape": "slider 0.5 10 0.5 s"}
     ]
   }
 }

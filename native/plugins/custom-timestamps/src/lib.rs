@@ -5,17 +5,59 @@ use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::header::{Decoration, Moment, headed};
+use protonncord_plugin_kit::{
+    header::{Decoration, Moment, headed},
+    saved::{Saved, take_over},
+};
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::text(
-        "format",
-        "Author line time",
-        "YYYY MM DD ddd HH hh mm ss A [as is]",
-        "YYYY-MM-DD HH:mm:ss",
-    ),
+/// The formats to pick from: each as it writes one evening, and how it is
+/// written.
+const STYLES: &[(&str, &str)] = &[
+    ("2026-12-23 18:30:45", USUAL_FORMAT),
+    ("23/12/2026 18:30", "DD/MM/YYYY HH:mm"),
+    ("12/23/2026 6:30 PM", "MM/DD/YYYY h:mm A"),
+    ("23 Dec 2026, 18:30", "D MMM YYYY, HH:mm"),
+    ("Wed 23 Dec, 18:30", "ddd D MMM, HH:mm"),
+    ("18:30:45", "HH:mm:ss"),
+    ("18:30", "HH:mm"),
+    ("6:30 PM", "h:mm A"),
 ];
+const USUAL_FORMAT: &str = "YYYY-MM-DD HH:mm:ss";
+const OWN: &str = "My own format";
+
+const NAMES: [&str; STYLES.len() + 1] = {
+    let mut names = [OWN; STYLES.len() + 1];
+    let mut at = 0;
+    while at < STYLES.len() {
+        names[at] = STYLES[at].0;
+        at += 1;
+    }
+    names
+};
+
+const OPTIONS: &[Opt] = &[
+    Opt::choice("style", "Message times", "", &NAMES, STYLES[0].0),
+    Opt::only("style", OWN),
+    // Until one is typed, times are left as Discord writes them.
+    Opt::field("format", "Format", "ddd D MMM YYYY, h:mm:ss A", ""),
+];
+
+/// The style in place of what was only a format to type.
+fn style_before(saved: &Saved) -> Vec<(&'static str, String)> {
+    let Some(format) = saved.text("format").filter(|format| *format != USUAL_FORMAT) else { return Vec::new() };
+    let style = STYLES.iter().find(|(_, known)| *known == format).map_or(OWN, |(name, _)| name);
+    vec![("style", style.to_owned())]
+}
+
+/// The format times are written in.
+fn chosen_format(options: &Options) -> String {
+    let style = options.text("style");
+    match STYLES.iter().find(|(name, _)| *name == style) {
+        Some((_, format)) => (*format).to_owned(),
+        None => options.text("format"),
+    }
+}
 
 const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -101,6 +143,7 @@ struct CustomTimestamps {
 
 impl Plugin for CustomTimestamps {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "style", &["format"], style_before);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -112,7 +155,7 @@ impl Plugin for CustomTimestamps {
         let options = Arc::clone(&self.options);
         self.host.header()?.set(move |line| {
             let line = headed(line.json)?;
-            let pattern = options.text("format");
+            let pattern = chosen_format(&options);
             if pattern.trim().is_empty() {
                 return None;
             }
@@ -157,6 +200,24 @@ mod tests {
         assert_eq!(format(&moment, "dddd Do MMMM [at] HH:mm"), "Sunday 27th October at 03:33");
         assert_eq!(format(&Moment::at(1_730_000_000_000, 600), "hh:mm a"), "01:33 pm");
         assert_eq!(format(&moment, "[unclosed"), "unclosed");
+    }
+
+    #[test]
+    fn each_style_is_named_as_it_writes() {
+        // 2026-12-23 18:30:45 UTC.
+        let moment = Moment::at(1_798_050_645_000, 0);
+        for (name, pattern) in STYLES {
+            assert_eq!(format(&moment, pattern), *name);
+        }
+        assert_eq!(NAMES.last(), Some(&OWN));
+    }
+
+    #[test]
+    fn a_format_typed_before_is_kept() {
+        let style = |format: &str| style_before(&Saved::of(&[("format", format.as_bytes())])).pop().map(|(_, style)| style);
+        assert_eq!(style(USUAL_FORMAT), None);
+        assert_eq!(style("HH:mm").as_deref(), Some("18:30"));
+        assert_eq!(style("YYYY/MM/DD HH:mm:ss").as_deref(), Some(OWN));
     }
 
     #[test]

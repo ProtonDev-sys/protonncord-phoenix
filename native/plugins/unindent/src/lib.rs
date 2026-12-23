@@ -14,8 +14,9 @@ const OPTIONS: &[Opt] = &[
     Opt::switch("sent", "In messages you send", "", true),
 ];
 
-/// `code` without the indentation all its lines share. Tabs count as four
-/// spaces: people cannot send tabs, but bots can.
+/// `code` without the indentation all its lines share, a tab counting as
+/// four spaces. Code that shares none is left as it is: a tab in a Makefile
+/// has to stay one.
 fn unindent(code: &str) -> String {
     let mut normalized = String::with_capacity(code.len());
     for line in code.split_inclusive('\n') {
@@ -26,17 +27,17 @@ fn unindent(code: &str) -> String {
         }
         normalized.push_str(body);
     }
-    let code = normalized;
-    let indent = code
+    let indent = normalized
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| line.len() - line.trim_start_matches(' ').len())
         .min()
         .unwrap_or(0);
     if indent == 0 {
-        return code;
+        return code.to_owned();
     }
-    code.split('\n')
+    normalized
+        .split('\n')
         .map(|line| {
             let spaces = line.len() - line.trim_start_matches(' ').len();
             &line[spaces.min(indent)..]
@@ -89,20 +90,21 @@ impl Plugin for Unindent {
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         let options = Arc::clone(&self.options);
-        self.host.render()?.set(move |shown| {
+        let shown = self.host.render().and_then(|render| render.set(move |shown| {
             if !options.on("shown") || !shown.json.contains("```") {
                 return None;
             }
             change_content(shown.json, |message| Some(unindent_blocks(&message.content)))
-        })?;
+        }));
         let options = Arc::clone(&self.options);
-        self.host.send_hooks()?.set(move |outgoing| {
-            if !options.on("sent") {
+        let sent = self.host.send_hooks().and_then(|hooks| hooks.set(move |outgoing| {
+            if !options.on("sent") || !outgoing.body.contains("```") {
                 return None;
             }
             edit_content(outgoing.body, |content| Some(unindent_blocks(content)))
-        })?;
-        Ok(())
+        }));
+        // Either works without the other.
+        shown.or(sent)
     }
 }
 
@@ -138,6 +140,7 @@ mod tests {
         assert_eq!(unindent("    a\n      b\n    c"), "a\n  b\nc");
         assert_eq!(unindent("\ta\n\t\tb"), "a\n    b");
         assert_eq!(unindent("a\n  b"), "a\n  b");
+        assert_eq!(unindent("all:\n\tcargo build"), "all:\n\tcargo build");
         // Blank lines do not count, and keep what they have.
         assert_eq!(unindent("    a\n\n    b"), "a\n\nb");
     }

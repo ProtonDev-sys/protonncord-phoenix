@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["commands", "actions", "desktop", "tasks", "settings", "storage"],
+  "capabilities": ["commands", "actions", "desktop", "tasks", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["send"], "account": ["activity"], "desktop": ["dialogs"] },
   "description": "Sends what you are listening to, with /track, /album and /artist.",
   "authors": ["ProtonnCord"],

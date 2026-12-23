@@ -13,7 +13,7 @@ use protoncord_phoenix_api::{
     COMPOSER_ACTIVE, COMPOSER_EVENT_ID, COMPOSER_HIDDEN, COMPOSER_NEUTRAL, Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::{code_spans, edit_content};
+use protonncord_plugin_kit::{code_spans, edit_content, text::still_fits};
 use std::{
     ffi::c_void,
     hash::{BuildHasher, RandomState},
@@ -22,8 +22,10 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("on", "Add -ington", "", true),
     Opt::switch("button", "Button beside the message box", "", true),
+    // The button turns it on and off where there is one.
+    Opt::only("button", "off"),
+    Opt::switch("on", "Add -ington", "", true),
 ];
 
 /// The byte ranges of the words in `text` that may be changed.
@@ -186,9 +188,11 @@ impl Plugin for Ingtoninator {
             if outgoing.message != 0 || !options.on("on") {
                 return None;
             }
-            edit_content(outgoing.body, |content| ingtonize(content, random))
+            edit_content(outgoing.body, |content| ingtonize(content, random).filter(|new| still_fits(content, new)))
         })?;
-        self.show_button()
+        // Words get their "ington" without the button too.
+        let _ = self.show_button();
+        Ok(())
     }
 }
 

@@ -11,9 +11,13 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "GoogleThat";
 const DESCRIPTION: &str = "Adds /googlethat, which sends a search link for what you type.";
 
+const ADDRESS: &str = "The address";
+const SEARCH: &str = "What you search for";
+
 const OPTIONS: &[Opt] = &[
     Opt::choice("engine", "Search engine", "", &["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia", "Startpage"], "Google"),
-    Opt::switch("hyperlink", "Show the search, not the address", "", true),
+    // Once a switch; its off is the first, its on the second.
+    Opt::choice("hyperlink", "Link text", "", &[ADDRESS, SEARCH], SEARCH),
 ];
 
 const COMMANDS: &[Command<'static>] = &[Command {
@@ -21,6 +25,9 @@ const COMMANDS: &[Command<'static>] = &[Command {
     description: "Sends a link to a web search",
     options: &[CommandOption::text("search", "What to search for", true)],
 }];
+
+/// The longest message Discord takes from everybody.
+const LONGEST: usize = 2000;
 
 /// The engines, by name, with the address a search's words follow.
 const ENGINES: &[(&str, &str)] = &[
@@ -53,15 +60,31 @@ fn encoded(text: &str) -> String {
 }
 
 /// The message to send for `search`: a link, or the search as the link's
-/// text. Brackets in the text would end it early, so they are left out.
+/// text. Brackets in the text would end it early, so they are left out, and
+/// Discord shows no link whose text is an address itself.
 fn message(search: &str, engine_name: &str, hyperlink: bool) -> String {
     let search = search.split_whitespace().collect::<Vec<_>>().join(" ");
     let address = format!("{}{}", engine(engine_name), encoded(&search));
-    if !hyperlink {
-        return address;
+    let mut text = String::with_capacity(search.len());
+    for character in search.chars().filter(|character| !matches!(character, '[' | ']')) {
+        if matches!(character, '\\' | '*' | '_' | '~' | '`' | '|' | '<') {
+            text.push('\\');
+        }
+        text.push(character);
     }
-    let text: String = search.chars().filter(|character| !matches!(character, '[' | ']')).collect();
-    format!("[{text}](<{address}>)")
+    if !hyperlink || text.trim().is_empty() || text.contains("://") { address } else { format!("[{text}](<{address}>)") }
+}
+
+/// What `/googlethat` answers.
+fn reply(search: &str, engine_name: &str, hyperlink: bool) -> CommandReply {
+    if search.trim().is_empty() {
+        return CommandReply::Notice("Type what to search for.".into());
+    }
+    let mut message = message(search, engine_name, hyperlink);
+    if message.len() > LONGEST {
+        message = self::message(search, engine_name, false);
+    }
+    if message.len() > LONGEST { CommandReply::Notice("That search is too long.".into()) } else { CommandReply::Send(message) }
 }
 
 struct GoogleThat {
@@ -81,10 +104,8 @@ impl Plugin for GoogleThat {
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         let options = Arc::clone(&self.options);
         self.host.commands()?.set(COMMANDS, move |invocation| {
-            match invocation.text("search").map(str::trim).filter(|search| !search.is_empty()) {
-                Some(search) => CommandReply::Send(message(search, &options.text("engine"), options.on("hyperlink"))),
-                None => CommandReply::Notice("Type what to search for.".into()),
-            }
+            let search = invocation.text("search").unwrap_or_default();
+            reply(search, &options.text("engine"), options.text("hyperlink") == SEARCH)
         })
     }
 }
@@ -122,5 +143,19 @@ mod tests {
             "[a&b c](<https://duckduckgo.com/?q=a%26b+%5Bc%5D>)"
         );
         assert_eq!(message("é", "nothing known", false), "https://www.google.com/search?q=%C3%A9");
+        // Markdown in the search is shown as typed.
+        assert_eq!(message("2*3*4", "Google", true), "[2\\*3\\*4](<https://www.google.com/search?q=2%2A3%2A4>)");
+        // Neither of these can be a link's text.
+        assert_eq!(message("[]", "Google", true), "https://www.google.com/search?q=%5B%5D");
+        assert_eq!(message("https://a.b", "Google", true), "https://www.google.com/search?q=https%3A%2F%2Fa.b");
+    }
+
+    #[test]
+    fn a_search_that_cannot_be_sent_is_said() {
+        assert!(matches!(reply("  ", "Google", true), CommandReply::Notice(_)));
+        assert!(matches!(reply(&"é".repeat(400), "Google", true), CommandReply::Notice(_)));
+        // One too long as a link's text as well goes as the address.
+        let long = "a".repeat(1200);
+        assert_eq!(reply(&long, "Google", true), CommandReply::Send(message(&long, "Google", false)));
     }
 }

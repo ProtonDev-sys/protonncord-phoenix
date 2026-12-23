@@ -62,7 +62,7 @@ Nobody sees you typing: Phoenix's typing requests never reach Discord. A button 
 
 ## Signature
 
-Ends each message you send with a line of your own: **Signature** sets it, and **Before it** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
+Ends each message you send with a line of your own, quoted, small or plain. A button beside the message box turns it on and off. Edits keep the signature the message was sent with, and a message with no room for one goes without.
 
 ## SilentMessageToggle
 
@@ -70,15 +70,15 @@ A button beside the message box sends your messages without notifying anyone, as
 
 ## WriteUpperCase
 
-Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Leave sentences starting with** (`http, https, ok` to begin with) are not changed, and neither is code.
+Starts each sentence and line you send with a capital letter. Words under **Never capitalise**, such as `iPhone`, stay as they are, and so do code, links, mentions and emojis. The full stops of `e.g.` and of an ellipsis end no sentence.
 
 ## TalkInReverse
 
-Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages too** reverses a message when you edit it too; it is off to begin with.
+Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. Links, mentions and emojis stay as they are, so they keep working. A button beside the message box turns it on and off. Edits are left as typed.
 
 ## PolishWording
 
-Tidies what you send: puts apostrophes back into contractions (`dont` becomes `don't`), and, when switched on, expands contractions, starts sentences with capitals and ends lines with full stops (in the share of messages you choose). Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so is code.
+Tidies what you send. `dont` becomes `don't`, or `do not` if you prefer; switched on, sentences start with capitals and lines end with full stops, in the share of messages you choose. Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so are code, links, mentions and emojis.
 
 ## ClearURLs
 
@@ -92,7 +92,7 @@ Replaces text in the messages you send by your own rules, a table on its page th
 
 Write a time in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, and it is sent as a Discord timestamp for the next time it is that time where you are. Everyone sees it in their own time zone.
 
-The calendar button beside the message box puts the time now in the message box, as a time, a date, both, or how long ago it was. Nothing is sent until you send it.
+The calendar button beside the message box asks for a time, such as `18:30`, `tomorrow 9:00`, `friday 6pm`, `25 Dec 18:30` or `in 20 minutes`, and puts it in the message box as a time, a date, both, or how long it is until then. With nothing typed it is the time now. Nothing is sent until you send it.
 
 ## NoF1
 
@@ -110,25 +110,17 @@ Adds slash commands that work on text. Type `/` in the message box and they are 
 - `/choose` sends one of your comma-separated choices, picked at random;
 - `/wordcount` counts the words and characters in your text and shows the count to you alone.
 
-The plugin's page lists them too.
+Links, mentions and server emojis stay as they are, so they keep working. A command whose name Phoenix or another plugin has already is left out.
 
 ## GoogleThat
 
-Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Show the search, not the address** on, the message shows what you searched for, linked to the search.
+Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. **Link text** is what you searched for, linked to the search, or the address itself.
 
 ## CustomCommands
 
-Your own slash commands that send saved text. They are kept in `commands.json` in the plugin's data folder: **Edit commands** opens it.
+Your own slash commands that send saved text, in a table on the plugin's page: the command, what it sends and, if you like, the description Phoenix lists it with.
 
-```json
-{
-  "commands": [
-    { "name": "hello", "description": "Greets someone", "text": "Hello, {who}!", "options": { "who": "Who to greet" } }
-  ]
-}
-```
-
-Each `{word}` in the text is an option the command asks for, filled in with what you type. `name` and `text` are needed; `description`, `options` and `enabled` are not. Changes to the file apply within two seconds. A command that cannot be used is named on the settings page.
+Each `{word}` in the text is an option the command asks for, filled in with what you type: `Hello, {who}!` asks for `who`. A typed `\n` is a line break. A name is made one Phoenix takes, `Good Morning` becoming `/good-morning`, and a command that cannot be used is named under the table with the reason. Commands an earlier version kept in `commands.json` are taken over.
 
 ## MessageTags
 
@@ -148,7 +140,7 @@ Middle-clicking a link or an image does not open it in the browser. A left click
 
 ## Unindent
 
-Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Tabs count as four spaces.
+Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Where there is indentation to take off, tabs count as four spaces.
 
 ## NormalizeMessageLinks
 
@@ -346,7 +338,7 @@ Every user's name gets a colour of its own, worked out from their user ID, so th
 
 ## CustomTimestamps
 
-The time on a message's author line is written in a format you choose, such as `YYYY-MM-DD HH:mm:ss`. `YYYY` and `YY` are the year, `MMMM`, `MMM`, `MM` and `M` the month, `DD`, `D` and `Do` the day, `dddd` and `ddd` the weekday, `HH`, `H`, `hh` and `h` the hour, `mm` the minute, `ss` the second, `SSS` the millisecond, and `A` or `a` AM or PM. Text in `[brackets]` is kept as it is. An empty format leaves the time alone. The times beside the other messages of a group, shown when you hover them, are not changed.
+The time on a message's author line is written in one of eight ways you pick from, or in **My own format**. In that, `YYYY` and `YY` are the year, `MMMM`, `MMM`, `MM` and `M` the month, `DD`, `D` and `Do` the day, `dddd` and `ddd` the weekday, `HH`, `H`, `hh` and `h` the hour, `mm` the minute, `ss` the second, `SSS` the millisecond, and `A` or `a` AM or PM. Text in `[brackets]` is kept as it is. An empty format leaves the time alone. The times beside the other messages of a group, shown when you hover them, are not changed.
 
 ## Timezones
 
@@ -442,7 +434,7 @@ A Spotify button beside the message box turns showing what you listen to on Spot
 
 ## Ingtoninator
 
-Adds "ington" to a random word of each message you send: "I want cheese" goes as "I wantington cheese". "I" and words ending in a, e, o, u or y are never picked, and a word ending in part of "ington" is finished instead. Words in links, code, mentions and emojis are left alone. A button beside the message box turns it on and off. Edits are left as typed.
+Adds "ington" to a random word of each message you send: "I want cheese" goes as "I wantington cheese". "I" and words ending in a, e, o, u or y are never picked, and a word ending in part of "ington" is finished instead. Words in links, code, mentions and emojis are left alone. A button beside the message box turns it on and off. Edits are left as typed, and so is a message with no room for it.
 
 ## OpenInApp
 
@@ -450,7 +442,7 @@ Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram ope
 
 ## SongLink
 
-A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link's page does not list Apple Music or YouTube, so those links are rarely shown. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
+A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link gives no address for Apple Music, YouTube, YouTube Music and SoundCloud, so those open a search there for the song. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
 
 ## UnsuppressEmbeds
 
@@ -508,7 +500,7 @@ A message's menu gets **Pin or Unpin**, which pins the message, or unpins it if 
 
 ## AtSomeone
 
-Each `@someone` in a message you send becomes a mention of someone in the conversation, picked at random. In a DM or group DM that is one of its other people; in a server, one of the members Discord has sent Phoenix, such as those in the member list of a channel you opened and people who wrote or typed. Bots are not picked. If nobody is known yet, `@someone` is sent as it is. `@someone` is not offered among Phoenix's mention suggestions.
+Each `@someone` in a message you send becomes a mention of someone in the conversation, picked at random, and nobody twice before everybody once. In a DM or group DM that is one of its other people; in a server, one of the members Discord has sent Phoenix, such as those in the member list of a channel you opened and people who wrote or typed. Bots are not picked. If nobody is known yet, `@someone` is sent as it is. `@someone` is not offered among Phoenix's mention suggestions.
 
 ## ScheduledMessages
 
@@ -578,7 +570,7 @@ Pasting a link over selected text in the message box pastes the link in place of
 
 ## SplitLargeMessages
 
-A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
+A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart unless **Pause between parts** says otherwise. A part ends after a line end if that is past its middle, else after a space, and mid-word only when there is neither. A code block that goes on in the next part is closed and opened again. The first part replaces the message as you sent it, with its reply; the rest follow as new messages. A message with files is left to Discord. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
 
 ## MessageCompression
 
@@ -586,7 +578,7 @@ A message longer than Discord allows is sent compressed, so it fits, and message
 
 ## InvisibleChat
 
-The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your first password. Send it as usual. Messages with something hidden in them are shown with it opened underneath when one of your **Passwords** opens it, and with a lock line when none does; **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default passwords are the same too.
+The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your **Password**. Send it as usual. Messages with something hidden in them are shown with it opened underneath when that password or one under **Also open with** opens it, and with a lock line when none does; from then on **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default password is the same too.
 
 ## CopyRoleMention
 
@@ -660,11 +652,11 @@ Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`),
 
 ## AnonymiseFileNames
 
-The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **One name for every file** gives them all one name of your choosing, such as `image`, and **The time instead of letters** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
+The files you send get names that say nothing, and keep their extension (`.tar.gz` and the like whole). **File names** picks seven random letters and digits, the time each is sent, in milliseconds, or one name for all of them, such as `image`. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
 
 ## FixFileExtensions
 
-A file you send with a rare extension for a common format gets the common one, so Discord plays or shows it: `.jfif`, `.jpe`, `.bmp` and `.tif` become `.jpg`, `.oga`, `.aac` and `.wma` become `.ogg`, `.m4v`, `.mkv` and `.avi` become `.mp4`, `.m4b` becomes `.m4a`, `.qt` becomes `.mov`, `.ico` becomes `.png`, and the rest of Equicord's list. Only the name changes. As with AnonymiseFileNames, files upload when you send the message.
+A file you send with a rare extension for a common format gets the common one, so Discord plays or shows it: `.jfif`, `.jpe`, `.bmp` and `.tif` become `.jpg`, `.oga`, `.aac` and `.wma` become `.ogg`, `.m4v`, `.mkv` and `.avi` become `.mp4`, `.m4b` and `.m4r` become `.m4a`, `.qt` becomes `.mov`, `.ico` becomes `.png`, and most of the rest of Equicord's list. Only the name changes. As with AnonymiseFileNames, files upload when you send the message.
 
 ## AutoZipper
 

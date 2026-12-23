@@ -2216,6 +2216,12 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("custom-user-colors", "protonncord.custom-user-colors", &[("colors", b"Protonn=#ff0000")]),
     ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
     ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
+    (
+        "custom-commands",
+        "protonncord.custom-commands",
+        // A table's row: its cells end with \x1f.
+        &[("commands", b"customcheck\x1fcustom check {stamp}\x1fSends the custom check")],
+    ),
     ("husk", "protonncord.husk", &[("emoji", "💀".as_bytes())]),
     (
         "custom-rpc",
@@ -2427,8 +2433,9 @@ fn colour_every_user(phoenix: &Phoenix, captures: &Path) -> Result {
     names_drawn(phoenix, captures, "irc-colors", |pixel| pixel.iter().max().unwrap_or(&0) - pixel.iter().min().unwrap_or(&0) > 120)
 }
 
-/// CustomTimestamps, seeded with `YYYY/MM/DD HH:mm:ss`: every author line's
-/// time is written so.
+/// CustomTimestamps, seeded with `YYYY/MM/DD HH:mm:ss`, as it was saved
+/// before there were styles to pick from: every author line's time is
+/// written so.
 fn write_times_as_set(phoenix: &Phoenix, captures: &Path) -> Result {
     let authors = read_author_lines(phoenix, captures, "custom-timestamps")?;
     // The OCR drops some spaces and colons between the parts, and now and
@@ -3538,15 +3545,10 @@ fn share_a_track(phoenix: &Phoenix, captures: &Path) -> Result {
     }
 }
 
-/// Writes a command to CustomCommands' file, waits for Phoenix to list it,
-/// and sends it in the @Protonn DM with its option filled in.
+/// Sends the command `SEEDS` gives CustomCommands' table in the @Protonn DM,
+/// with its option filled in.
 fn send_a_custom_command(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "custom")?;
-    let folder = captures.parent().ok_or("the captures have no home")?.join("data").join("protonncord.custom-commands");
-    let file = r#"{"commands": [{"name": "customcheck", "description": "Sends the custom check", "text": "custom check {stamp}", "options": {"stamp": "The stamp"}}]}"#;
-    let partial = folder.join("commands.json.partial");
-    std::fs::write(&partial, file).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, folder.join("commands.json")).map_err(|error| error.to_string())?;
     phoenix.wait_for_log("protonncord.custom-commands added /customcheck", 1, Duration::from_secs(15))?;
     let stamp = stamp().to_string();
     let lines = send_a_command(window, captures, "/customch", "custom check", &stamp)?;
@@ -5269,15 +5271,20 @@ fn caret_dropped(text: &str) -> String {
     }
 }
 
-/// Clicks SendTimestamps' button beside the message box, picks Relative,
-/// and checks that the message box then holds a timestamp, typed in where
-/// the button had taken the focus. Clears it again.
+/// Clicks SendTimestamps' button beside the message box, asks for the time
+/// now, picks Relative, and checks that the message box then holds a
+/// timestamp, typed in where the button had taken the focus. Clears it
+/// again.
 fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
+    const WHEN: &str = "When? Such as 18:30 or tomorrow 9:00";
     const TITLE: &str = "Timestamp";
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
     let (field, x) = crate::live::lock(&screen::capture(window)?)?;
     let y = field.center().1;
     screen::click(window, x, y);
+    // Nothing typed is the time now.
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when")?;
+    press(phoenix, dialog, WHEN, "Next")?;
     let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "timestamp-window")?;
     if !lines.iter().any(|line| line.text.contains("their own time")) {
         let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
@@ -5321,8 +5328,8 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
     // A click beside the window closes it, as it does one of Discord's own
     // dialogs, and nothing is put in the message box.
     screen::click(window, x, y);
-    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-2")?;
-    ended(phoenix, dialog, TITLE, "a click beside it", || {
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when-2")?;
+    ended(phoenix, dialog, WHEN, "a click beside it", || {
         screen::click_surface(window, field.x + 10, y);
     })?;
     if phoenix.log().matches("put a timestamp in the message box").count() != 1 {
@@ -5335,7 +5342,14 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::type_text(window, "abc ");
     thread::sleep(Duration::from_secs(1));
     screen::click(window, x, y);
-    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-3")?;
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when-3")?;
+    edit_in_plugin_window(phoenix, dialog, "tomorrow 18:30")?;
+    ended(phoenix, dialog, WHEN, "Enter", || screen::press_enter(dialog))?;
+    let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "timestamp-window-3")?;
+    if !lines.iter().any(|line| squeezed(&line.text).contains("18:30")) {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("the window reads {read:?}, not the time typed"));
+    }
     press(phoenix, dialog, TITLE, "Time")?;
     phoenix.wait_for_log("put a timestamp in the message box", 2, Duration::from_secs(5))?;
     thread::sleep(Duration::from_secs(1));
