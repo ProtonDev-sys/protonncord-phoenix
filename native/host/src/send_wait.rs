@@ -29,6 +29,11 @@
 //!
 //! A message with encrypted files waits here too, for their upload: its
 //! envelope is made by then, and only the bytes are still on their way.
+//!
+//! An edit in a protected conversation waits as a message does. No gate
+//! sees it made, but Phoenix's length check is given its text just before
+//! ([`checked`]), and the message is one whose editor was opened
+//! ([`editor_opened`]), whose ID the future holds.
 
 use crate::{log, policy, send, sites::Site, tweaks::Tweak};
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -79,9 +84,14 @@ const SEALED_FOR: Duration = Duration::from_secs(120);
 /// its caller's code says pending is, before the gate gives that answer
 /// itself.
 const AGREED: u32 = 2;
-/// The longest text looked for in a future: 4,000 characters of three bytes
-/// each, and some of four.
-const MAX_TEXT: usize = 16_000;
+/// The longest text given to send hooks ahead, and the longest uploaded in
+/// a moment where it goes as a file: 4,000 characters of three bytes each,
+/// and some of four.
+const SHORT_TEXT: usize = 16_000;
+/// The most messages kept whose editors were opened.
+const MOST_EDITED: usize = 16;
+/// The most texts kept that were made or checked and no request held yet.
+const MOST_TYPED: usize = 8;
 /// How many blocks of memory are read at most to find a text in a future,
 /// how much of each the future points at, and how many pointers deep.
 const MAX_BLOCKS: usize = 4096;
@@ -132,22 +142,48 @@ struct Work {
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
 /// A message just made: its text, and the conversation open then (0 for
-/// none).
+/// none). Or a text just checked, which may be an edit's.
 struct Typed {
     text: String,
     open: u64,
+    edit: bool,
     at: Instant,
 }
 
+/// A message of `account`'s own whose editor was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Edited {
+    pub(crate) account: u64,
+    pub(crate) channel: u64,
+    pub(crate) message: u64,
+}
+
+static EDITED: Mutex<VecDeque<Edited>> = Mutex::new(VecDeque::new());
+
 static TYPED: Mutex<VecDeque<Typed>> = Mutex::new(VecDeque::new());
 
-/// A message sealed ahead of its send.
+/// A message or an edit sealed ahead of its send.
 struct Sealed {
     account: u64,
     channel: u64,
+    /// The message edited, and whether its files become those it was sealed
+    /// with.
+    edit: Option<(u64, bool)>,
     text: String,
     sending: send::Sending,
     at: Instant,
+}
+
+impl Sealed {
+    /// Whether it is still the send's to take: it is while its files are
+    /// being uploaded.
+    fn fresh(&self) -> bool {
+        match self.sending.transfer.as_ref().map(|transfer| transfer.ended()) {
+            Some(None) => true,
+            Some(Some((_, ended))) => ended.max(self.at).elapsed() < SEALED_FOR,
+            None => self.at.elapsed() < SEALED_FOR,
+        }
+    }
 }
 
 static SEALED: Mutex<Vec<Sealed>> = Mutex::new(Vec::new());
@@ -305,16 +341,48 @@ pub(crate) fn typed(message: usize) {
         return trace(|| "a message's text cannot be read as it is made".to_owned());
     };
     trace(|| format!("a message of {} bytes of text is made", text.len()));
-    if text.is_empty() || text.len() > MAX_TEXT {
+    if text.is_empty() {
         return;
     }
+    note_typed(text, false);
+}
+
+fn note_typed(text: String, edit: bool) {
     let open = crate::navigation::current().unwrap_or(0);
     let mut typed = lock(&TYPED);
-    typed.retain(|typed| typed.at.elapsed() < TYPED_FOR);
-    if typed.len() == 8 {
+    // One checked text is enough: an edit's request follows it.
+    typed.retain(|typed| typed.at.elapsed() < TYPED_FOR && !(edit && typed.edit));
+    if typed.len() == MOST_TYPED {
         typed.pop_front();
     }
-    typed.push_back(Typed { text, open, at: Instant::now() });
+    typed.push_back(Typed { text, open, edit, at: Instant::now() });
+}
+
+/// The editor of the account's own encrypted message was opened: a text
+/// checked from now on may be an edit of it.
+pub(crate) fn editor_opened(edited: Edited) {
+    let mut opened = lock(&EDITED);
+    opened.retain(|other| other.message != edited.message);
+    if opened.len() == MOST_EDITED {
+        opened.pop_front();
+    }
+    opened.push_back(edited);
+}
+
+/// Phoenix checks the length of a text before it sends it, a message's or
+/// an edit's.
+pub(crate) fn checked(text: usize, len: usize) {
+    if len == 0
+        || len > send::LONGEST_TEXT
+        || LAYOUT.get().is_none()
+        || WRONG.load(Ordering::Acquire)
+        || lock(&EDITED).is_empty()
+    {
+        return;
+    }
+    if let Some(text) = memory::read(text, len).and_then(|bytes| String::from_utf8(bytes).ok()) {
+        note_typed(text, true);
+    }
 }
 
 /// Called with the executor's arguments before each poll. True when the
@@ -456,13 +524,20 @@ fn wrong(what: &str) {
 
 /// The work a request's message needs before its first poll, if any.
 fn work(future: usize, layout: Layout) -> Option<Work> {
-    let Typed { text, open, .. } = {
+    let Typed { text, open, edit, .. } = {
         let mut typed = lock(&TYPED);
         let texts: Vec<&[u8]> = typed.iter().map(|typed| typed.text.as_bytes()).collect();
         let index = holds(future, layout.state, &texts)?;
-        typed.remove(index)?
+        // A new message's text was checked too, before it was made.
+        let made = typed.iter().position(|other| !other.edit && other.text == typed[index].text);
+        let taken = typed.remove(made.unwrap_or(index))?;
+        typed.retain(|other| !other.edit || other.text != taken.text);
+        taken
     };
     trace(|| "a request never polled holds the text of a message just made".to_owned());
+    if edit {
+        return edit_work(future, layout, text);
+    }
     // An envelope typed by hand is sent as it is, and so is one the body
     // gate made of a message with files, once those are uploaded.
     if send::looks_encrypted(&text) {
@@ -503,6 +578,9 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
         return None;
     }
     if !sealed {
+        if text.len() > SHORT_TEXT {
+            return None;
+        }
         let run = Box::new(move || send::ask_ahead(account, channel, &text));
         return Some(Work { run, longest: LONGEST, text: None });
     }
@@ -511,17 +589,53 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
         // One that is refused is asked for again where it is sent, and
         // refused there.
         let Ok(sending) = send::seal_message(account, channel, &text) else { return };
-        let transfer = sending.transfer.clone();
-        {
-            let mut made = lock(&SEALED);
-            made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
-            made.push(Sealed { account, channel, text, sending, at: Instant::now() });
-        }
-        if let Some(transfer) = transfer {
-            let _ = transfer.wait();
-        }
+        keep(Sealed { account, channel, edit: None, text, sending, at: Instant::now() });
     });
-    Some(Work { run, longest: LONGEST_SEALING, text: Some(held) })
+    let longest = if held.len() > SHORT_TEXT { LONGEST_UPLOAD } else { LONGEST_SEALING };
+    Some(Work { run, longest, text: Some(held) })
+}
+
+/// The work of a request that holds `text`, which was checked but is no new
+/// message's: an edit, if it names one message whose editor was opened.
+fn edit_work(future: usize, layout: Layout, text: String) -> Option<Work> {
+    let Edited { account, channel, message } = edited_in(future, layout.state)?;
+    if send::looks_encrypted(&text)
+        || send::sender_in(future, channel) != Some(account)
+        || !policy::is_protected(account, channel)
+    {
+        return None;
+    }
+    let held = text.clone();
+    let run = Box::new(move || {
+        // As for a message, a refusal is said where the edit is sent.
+        let Ok((sending, refiles)) = send::seal_edit(account, channel, message, &text) else { return };
+        keep(Sealed { account, channel, edit: Some((message, refiles)), text, sending, at: Instant::now() });
+    });
+    // It may have files to fetch and upload again.
+    Some(Work { run, longest: LONGEST_UPLOAD, text: Some(held) })
+}
+
+/// The one message whose editor was opened that the future names.
+fn edited_in(future: usize, size: usize) -> Option<Edited> {
+    let opened = lock(&EDITED).clone();
+    let named = ids_held(future, size, &opened.iter().map(|edited| edited.message).collect::<Vec<_>>());
+    trace(|| format!("it names {} of the messages whose editors were opened", named.len()));
+    let [message] = named[..] else { return None };
+    opened.into_iter().find(|edited| edited.message == message)
+}
+
+/// Keeps what was sealed for its send, and waits until its files are there.
+fn keep(sealed: Sealed) {
+    let transfer = sealed.sending.transfer.clone();
+    {
+        let mut made = lock(&SEALED);
+        made.retain(Sealed::fresh);
+        made.push(sealed);
+    }
+    if let Some(transfer) = transfer {
+        // How it ended is looked at when the message leaves.
+        let _ = transfer.wait();
+    }
 }
 
 /// Which of `ids` the future at `future`, `size` bytes of it, holds as a
@@ -560,10 +674,25 @@ fn ids_held(future: usize, size: usize, ids: &[u64]) -> Vec<u64> {
 
 /// What was sealed ahead for `text` in `channel`. Each is taken once.
 pub(crate) fn sealed(account: u64, channel: u64, text: &str) -> Option<send::Sending> {
+    take(account, channel, None, text).map(|sealed| sealed.sending)
+}
+
+/// The edit of `message` sealed ahead with the new text `text`, and whether
+/// the message's files become those it was sealed with.
+pub(crate) fn sealed_edit(account: u64, channel: u64, message: u64, text: &str) -> Option<(send::Sending, bool)> {
+    let sealed = take(account, channel, Some(message), text)?;
+    let (_, refiles) = sealed.edit?;
+    Some((sealed.sending, refiles))
+}
+
+fn take(account: u64, channel: u64, message: Option<u64>, text: &str) -> Option<Sealed> {
     let mut made = lock(&SEALED);
-    made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
-    let index = made.iter().position(|sealed| sealed.account == account && sealed.channel == channel && sealed.text == text)?;
-    Some(made.swap_remove(index).sending)
+    made.retain(Sealed::fresh);
+    let index = made.iter().position(|sealed| {
+        (sealed.account, sealed.channel, sealed.edit.map(|(message, _)| message)) == (account, channel, message)
+            && sealed.text == text
+    })?;
+    Some(made.swap_remove(index))
 }
 
 /// Which of `texts` the future at `future`, `size` bytes of it, holds: as
@@ -725,6 +854,35 @@ mod tests {
         both.sort_unstable();
         assert_eq!(both, [protected, open]);
         assert!(ids_held(future.as_ptr() as usize, size, &[other]).is_empty());
+    }
+
+    #[test]
+    fn an_edit_is_told_by_the_message_whose_editor_was_opened() {
+        let edited = |message| Edited { account: 7, channel: 8, message };
+        for message in 0..MOST_EDITED as u64 + 2 {
+            editor_opened(edited(1_250_000_000_000_000_000 + message));
+        }
+        editor_opened(edited(1_250_000_000_000_000_005));
+        assert_eq!(lock(&EDITED).len(), MOST_EDITED);
+        assert_eq!(lock(&EDITED).back(), Some(&edited(1_250_000_000_000_000_005)));
+        let mut future = vec![0usize; 64];
+        let size = future.len() * 8;
+        let named = |future: &[usize]| edited_in(future.as_ptr() as usize, size);
+        assert_eq!(named(&future), None);
+        // The first two made room for the last.
+        future[4] = 1_250_000_000_000_000_001;
+        assert_eq!(named(&future), None);
+        future[9] = 1_250_000_000_000_000_005;
+        assert_eq!(named(&future), Some(edited(1_250_000_000_000_000_005)));
+        future[12] = 1_250_000_000_000_000_006;
+        assert_eq!(named(&future), None, "two are no telling");
+        // Only the text checked last can be an edit's.
+        for text in ["one", "two"] {
+            note_typed(text.into(), true);
+        }
+        note_typed("two".into(), false);
+        let kept: Vec<(String, bool)> = lock(&TYPED).drain(..).map(|typed| (typed.text, typed.edit)).collect();
+        assert_eq!(kept, [("two".to_owned(), true), ("two".to_owned(), false)]);
     }
 
     #[test]

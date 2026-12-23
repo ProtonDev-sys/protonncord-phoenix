@@ -38,7 +38,7 @@ pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use expand_roles::TWEAK as EXPAND_ROLES_TWEAK;
 pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
-pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
+pub(crate) use long_messages::{LIMIT_TEST as LENGTH_LIMIT_TEST, TWEAK as LONG_MESSAGES_TWEAK, length_check};
 pub(crate) use multi_voice::{JOIN as MULTI_VOICE_JOIN, LOCKS as MULTI_VOICE_LOCKS, TWEAK as MULTI_VOICE_TWEAK};
 pub(crate) use experiments::TWEAK as EXPERIMENTS_TWEAK;
 pub(crate) use no_f1::{

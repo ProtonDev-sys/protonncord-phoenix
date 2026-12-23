@@ -31,6 +31,7 @@ mod media;
 mod member_lists;
 mod member_rows;
 mod members;
+mod message_limit;
 mod menus;
 mod metrics;
 mod navigation;

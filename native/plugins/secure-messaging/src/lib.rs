@@ -498,12 +498,19 @@ impl Account {
         if counter <= previous {
             return Err("This message was sent with a newer counter, so it cannot be edited here");
         }
-        let envelope = pcem::encrypt(&self.state.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter)
-            .map_err(|error| if error == pcem::Error::TooLong {
-                TOO_LONG
-            } else {
-                "Secure Messaging could not encrypt this message"
-            })?;
+        // A text in a file leaves nothing to shorten but whom the envelope
+        // mentions: one for a full group has no room for everyone. A group
+        // is told of each message either way.
+        let (detached, mut mentioned) = (body.starts_with(pcem::attachment::DETACHED_BODY), mentioned);
+        let envelope = loop {
+            let sealed =
+                pcem::encrypt(&self.state.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter);
+            match (sealed, mentioned.split_last()) {
+                (Err(pcem::Error::TooLong), Some((_, fewer))) if detached => mentioned = fewer,
+                (Err(pcem::Error::TooLong), _) => return Err(TOO_LONG),
+                (sealed, _) => break sealed.map_err(|_| "Secure Messaging could not encrypt this message")?,
+            }
+        };
         self.spend(counter)?;
         Ok(envelope)
     }
@@ -521,8 +528,8 @@ impl Account {
         self.seal_edit_as(channel, original, text, None, group_membership)
     }
 
-    /// As `seal_edit`, for a message that is nothing but its text: `body`
-    /// becomes all of it, whichever of the two holds the text in a file.
+    /// As `seal_edit`, with `body` in place of all the message holds: its
+    /// files, sealed again, are in there, and its text or the file with it.
     fn reseal_edit(
         &mut self,
         channel: &str,
@@ -561,9 +568,18 @@ impl Account {
         let content = pcem::attachment::parse(&plain).map_err(|_| UNREADABLE)?;
         let only_text = content.stickers.is_empty()
             && content.bundle.as_ref().is_none_or(|bundle| content.detached.is_some() && bundle.count() == 1);
+        let own_files = |content: &pcem::attachment::Content| {
+            content.bundle.as_ref().map_or(0, |bundle| bundle.count()) - usize::from(content.detached.is_some())
+        };
         match whole {
             None if content.detached.is_some() => return Err(LONG_TEXT),
-            Some(_) if !only_text => return Err("Text this long cannot be edited in a message with files"),
+            Some(_) if !content.stickers.is_empty() => {
+                return Err("Text this long cannot be edited in a message with stickers");
+            }
+            // An edit gives up none of the message's files.
+            Some(body) if pcem::attachment::parse(body).map_or(true, |new| own_files(&new) != own_files(&content)) => {
+                return Err(UNREADABLE);
+            }
             _ => {}
         }
         if content.bundle.as_ref().map_or(0, |bundle| bundle.count()) != original.attachments.len() {
@@ -1451,7 +1467,15 @@ impl Shared {
             .filter(|files| files.len() == bundle.count());
         if let Some(mut local_files) = local {
             let text = match content.detached {
-                Some(index) => shown_text(forward::detached_text(&local_files.remove(index))?),
+                Some(index) => {
+                    let mut file = local_files.remove(index);
+                    let (shown, all) = shown_text(forward::detached_text(&file)?);
+                    if !all {
+                        file.mime = WHOLE_TEXT_MIME.to_owned();
+                        local_files.push(file);
+                    }
+                    shown
+                }
                 None => content.text,
             };
             let text = files::with_stickers(text, &content.stickers);
@@ -1548,19 +1572,33 @@ impl Shared {
     /// a message without files, which `encrypt` leaves to this. Both clients
     /// show it as the message's text.
     fn seal_files(&self, destination: &Destination, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
+        self.seal_with_files(destination, text, files, |bundle| self.seal_bundle(destination, text, bundle))
+    }
+
+    /// `text` and `files` as one bundle, whose envelope `seal` makes.
+    fn seal_with_files(
+        &self,
+        destination: &Destination,
+        text: &str,
+        files: &[FileToSeal],
+        seal: impl Fn(&prepared::Bundle) -> Result<String>,
+    ) -> Result<SealedFiles> {
         let (user, channel) = (destination.user, destination.channel);
+        let sealed = |(bundle, files)| {
+            let envelope = seal(&bundle)?;
+            self.keep_sent(channel, bundle);
+            Ok(SealedFiles { envelope, files })
+        };
         if !files.is_empty() && text.encode_utf16().count() <= pcem::MAX_TEXT {
-            let (bundle, files) = prepared::Bundle::seal(user, channel, text, files)?;
-            match self.seal_bundle(destination, text, bundle) {
+            match sealed(prepared::Bundle::seal(user, channel, text, files)?) {
                 Err(TOO_LONG) => {}
-                sealed => return sealed.map(|envelope| SealedFiles { envelope, files }),
+                result => return result,
             }
         }
         if files.len() >= pcem::attachment::MAX_FILES {
             return Err("This text needs a file of its own, and a message holds 10. Shorten it or remove a file");
         }
-        let (bundle, files) = prepared::Bundle::seal_detached(user, channel, text, files)?;
-        Ok(SealedFiles { envelope: self.seal_bundle(destination, text, bundle)?, files })
+        sealed(prepared::Bundle::seal_detached(user, channel, text, files)?)
     }
 
     fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
@@ -1676,9 +1714,10 @@ impl Shared {
         sealed
     }
 
-    /// The edit of a message that is nothing but its text, which was too
-    /// long for its envelope or is now: the message is sealed anew, with the
-    /// text in the envelope if it fits there and in a file otherwise.
+    /// The edit of a message whose text was too long for its envelope or is
+    /// now: the message is sealed anew, with the text in the envelope if it
+    /// fits there and in a file otherwise. Each file of a bundle is bound to
+    /// how many there are, so the message's own are sealed again too.
     fn reseal_edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Result<SealedFiles> {
         let destination = self.check_destination(user, channel)?;
         let original = self.original(user, channel, message)?;
@@ -1687,14 +1726,15 @@ impl Shared {
                 account.reseal_edit(&channel.to_string(), &original, text, body, || members.ok_or(NO_MEMBERS))
             })
         };
-        match seal(&zeroize::Zeroizing::new(pcem::attachment::escape_text(text))) {
-            Err(TOO_LONG) => {}
-            sealed => return sealed.map(|envelope| SealedFiles { envelope, files: Vec::new() }),
+        let files = self.files_of(user, channel, &original)?;
+        if files.is_empty() {
+            match seal(&zeroize::Zeroizing::new(pcem::attachment::escape_text(text))) {
+                Err(TOO_LONG) => {}
+                sealed => return sealed.map(|envelope| SealedFiles { envelope, files: Vec::new() }),
+            }
         }
-        let (bundle, files) = prepared::Bundle::seal_detached(user, channel, text, &[])?;
-        let envelope = seal(&bundle.body)?;
-        self.keep_sent(channel, bundle);
-        Ok(SealedFiles { envelope, files })
+        let files: Vec<FileToSeal> = files.iter().map(forward::Copied::to_seal).collect();
+        self.seal_with_files(&destination, text, &files, |bundle| seal(&bundle.body))
     }
 
     /// Follows the account that is signed in, and the open lock menu's
@@ -1924,8 +1964,8 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
         .map(|content| content.text)
 }
 
-/// As `editable_text`, of a message whose text may be in a file: the one
-/// file of its bundle, as an edit replaces it whole.
+/// As `editable_text`, of a message whose text may be in a file, which an
+/// edit replaces with the rest of its bundle.
 fn editable_content(
     state: &State,
     local: &str,
@@ -1951,25 +1991,21 @@ fn editable_content(
     }
     let plain = state.open_message(local, &input, &envelope).ok()?;
     let content = pcem::attachment::parse(&plain).ok()?;
-    let alone = content.stickers.is_empty() && content.bundle.as_ref().is_some_and(|bundle| bundle.count() == 1);
-    (content.detached.is_none() || alone).then_some(content)
+    (content.detached.is_none() || content.stickers.is_empty()).then_some(content)
 }
 
-/// The most of a detached message text drawn in chat. A row is laid out on
-/// the UI thread and the host takes no text longer than 64 KiB; the reader
-/// saves the whole file.
+/// The most of a detached message text drawn in chat: a row is laid out
+/// whole on the UI thread. A longer text is on its message as a file too.
 const MAX_SHOWN_TEXT: usize = 48 * 1024;
+/// What that file is drawn as: Phoenix previews plain text.
+const WHOLE_TEXT_MIME: &str = "text/plain";
 
-/// `full`, or its start and a note when it is longer than a row draws.
-fn shown_text(full: &str) -> String {
+/// What a row draws of the text `full`, and whether that is all of it.
+fn shown_text(full: &str) -> (String, bool) {
     if full.len() <= MAX_SHOWN_TEXT {
-        return full.to_owned();
+        return (full.to_owned(), true);
     }
-    let mut end = MAX_SHOWN_TEXT;
-    while !full.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[First 48 KiB shown]", &full[..end])
+    (format!("{}…", &full[..full.floor_char_boundary(MAX_SHOWN_TEXT)]), false)
 }
 
 /// A markdown preview has no reliable author, channel or message ID. It may
@@ -2503,12 +2539,13 @@ mod inline_tests {
 
     #[test]
     fn a_long_detached_text_is_cut_at_a_character() {
-        assert_eq!(shown_text("short"), "short");
-        let long = "é".repeat(MAX_SHOWN_TEXT);
-        let shown = shown_text(&long);
-        assert!(shown.len() <= MAX_SHOWN_TEXT + 32);
-        assert!(shown.ends_with("\n[First 48 KiB shown]"));
-        assert!(shown.starts_with("éé"));
+        assert_eq!(shown_text("short"), ("short".to_owned(), true));
+        let fits = "x".repeat(MAX_SHOWN_TEXT);
+        assert_eq!(shown_text(&fits), (fits.clone(), true));
+        let long = format!("a{}", "é".repeat(MAX_SHOWN_TEXT));
+        let (shown, all) = shown_text(&long);
+        assert!(!all);
+        assert_eq!(shown, format!("a{}…", "é".repeat(MAX_SHOWN_TEXT / 2 - 1)));
     }
 
     #[test]

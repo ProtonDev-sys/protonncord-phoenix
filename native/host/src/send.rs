@@ -798,6 +798,11 @@ pub(crate) fn prepare(account: u64, channel: u64, text: &str) -> Option<(u64, St
 // ---------------------------------------------------------------------------
 // The body gate.
 
+/// The largest text of Phoenix's read, and the largest message body: far
+/// more than anyone writes in a message box, where a protected conversation
+/// sets no limit (see `message_limit.rs`).
+pub(crate) const LONGEST_TEXT: usize = 64 << 20;
+
 /// A Rust `String`'s fields at `address`: capacity, pointer, length.
 pub(crate) fn string_at(address: usize) -> Option<(usize, usize, usize)> {
     let bytes = memory::read(address, 24)?;
@@ -806,7 +811,7 @@ pub(crate) fn string_at(address: usize) -> Option<(usize, usize, usize)> {
     // Bounded, since the bytes read may be another type entirely: a
     // garbage length must not become a huge allocation.
     (length <= capacity
-        && capacity <= 1 << 20
+        && capacity <= LONGEST_TEXT
         && (capacity == 0 || (pointer > 0x10000 && pointer >> 47 == 0)))
         .then_some((capacity, pointer, length))
 }
@@ -2238,7 +2243,7 @@ pub(crate) fn serialized_body(out: usize) -> Option<(usize, usize, usize)> {
         let (pointer, length) = (word(i), word(i + 1));
         (pointer >= 0x10000
             && pointer >> 47 == 0
-            && (2..=MAX_SEND_BODY).contains(&length)
+            && (2..=LONGEST_TEXT).contains(&length)
             && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
             && memory::read(pointer, length).is_some_and(|body| is_message_json(&body)))
         .then_some((out + i * 8, pointer, length))
@@ -2255,7 +2260,9 @@ fn run_send_hooks(out: usize, request: usize) {
     let Some(Route::Message(channel, message)) = request_paths(request).iter().find_map(|path| route(path)) else {
         return;
     };
-    let Some((at, pointer, length)) = serialized_body(out) else { return };
+    let Some((at, pointer, length)) = serialized_body(out).filter(|&(_, _, length)| length <= MAX_SEND_BODY) else {
+        return;
+    };
     let account = sender(channel).unwrap_or(0);
     if policy::is_protected(account, channel) || policy::channel_protected(channel) {
         return;
@@ -2394,7 +2401,7 @@ fn edit(account: u64, channel: u64, message: u64, text: &str) -> Option<(u64, St
 /// The new text of message `message`, sealed, and whether the message's
 /// files become those it was sealed with. An edit the editor refuses is
 /// given to the edit sealer: a text too long for an envelope goes as a file.
-fn seal_edit(account: u64, channel: u64, message: u64, text: &str) -> Result<(Sending, bool), String> {
+pub(crate) fn seal_edit(account: u64, channel: u64, message: u64, text: &str) -> Result<(Sending, bool), String> {
     if let Some((generation, envelope)) = edit(account, channel, message, text) {
         return Ok((Sending { generation, envelope, files: Vec::new(), transfer: None }, false));
     }
@@ -2448,9 +2455,16 @@ fn guard_edit(value: usize, request: usize) {
     if text.is_empty() || looks_encrypted(&text) {
         return;
     }
+    // What was made while the request waited, if the plugin that made it
+    // still encrypts; it is made now otherwise.
+    let current = EDITOR.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(generation, _)| *generation);
     let sealed = sender(channel)
         .ok_or_else(|| SESSION_UNAVAILABLE.to_owned())
-        .and_then(|account| seal_edit(account, channel, message, &text))
+        .and_then(|account| {
+            crate::send_wait::sealed_edit(account, channel, message, &text)
+                .filter(|(sending, _)| current == Some(sending.generation))
+                .map_or_else(|| seal_edit(account, channel, message, &text), Ok)
+        })
         .and_then(|(sending, refiles)| {
             let written = looks_encrypted(&sending.envelope) && replace(content, &sending.envelope);
             if written { Ok((sending, refiles)) } else { Err("its envelope cannot be written".into()) }

@@ -222,6 +222,37 @@ fn a_group_send_goes_to_who_is_still_there_and_never_to_a_newcomer() {
     assert!(stored.send_counter >= counter);
 }
 
+/// Discord's largest group, each of the others mentioned in a long text.
+#[test]
+fn a_full_group_is_mentioned_as_far_as_the_envelope_has_room() {
+    let (user, channel) = ("1250000000000000001", "1250000000000000009");
+    let temp = tempfile::tempdir().unwrap();
+    let (vault, _) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let now = pcem::now();
+    let mut state = State::new(pcem::Identity::generate(now).unwrap());
+    let others: Vec<String> = (0..9).map(|index| format!("12500000000000001{index:02}")).collect();
+    for id in &others {
+        let key = pcem::Identity::generate(now).unwrap().public(id).unwrap();
+        state.observe_announcement(key.clone(), now, now, now);
+        state.verify(id, &key.fingerprint).unwrap();
+    }
+    let group = Snapshot { kind: Kind::GroupDm, participant_user_ids: others.clone() };
+    state.configure(channel, group, &others).unwrap();
+    let mut account = Account::new(user.parse().unwrap(), vault, state, Default::default(), LegacyVaultStatus::NotFound);
+    let long: String = others.iter().map(|id| format!("<@{id}> ")).chain(["x".repeat(5000)]).collect();
+    assert_eq!(account.seal_text(channel, &long), Err(crate::TOO_LONG), "it is for a file");
+    let counter = account.state.send_counter;
+    let (body, _) = attachment::seal_detached(channel, user, &long, &[]).unwrap();
+    let wire = account.seal_body(channel, &body, &others).unwrap();
+    assert!(wire.encode_utf16().count() <= pcem::MAX_TEXT);
+    let envelope = pcem::Envelope::parse(&wire, channel, user).unwrap();
+    let mentioned = envelope.mentions();
+    eprintln!("{} of 9 mentioned in {} characters", mentioned.len(), wire.len());
+    assert!((7..=9).contains(&mentioned.len()) && mentioned.iter().all(|id| others.contains(id)));
+    assert_eq!(envelope.recipient_ids().count(), 9);
+    assert_eq!(account.state.send_counter, counter + 1);
+}
+
 #[test]
 fn share_is_offered_until_everyone_is_seen_to_have_the_key_in_use() {
     let (user, bob, channel) = ("1250000000000000001", "1250000000000000002", "1250000000000000009");
@@ -401,6 +432,19 @@ fn edits_reseal_own_messages_like_the_electron_client() {
         assert!(account.reseal_edit(channel, before, text, &again, dm).is_err(), "{text}");
     }
     assert_eq!(account.state.send_counter, counter);
+    // Sealed again with its files, it takes a longer text and a shorter one.
+    assert!(crate::editable_content(&account.state, user, channel, 1250000000000000019, &beside.content).is_some());
+    assert_eq!(account.seal_edit(channel, &beside, "short", dm).err(), Some(crate::LONG_TEXT));
+    let (longer, longer_blobs) = attachment::seal_detached(channel, user, &long, &[file]).unwrap();
+    let (shorter, shorter_blobs) = attachment::seal(channel, user, "short", &[file]).unwrap();
+    for before in [&original_file, &beside] {
+        for (body, blobs, text) in [(&longer, &longer_blobs, ""), (&shorter, &shorter_blobs, "short")] {
+            let wire = account.reseal_edit(channel, before, "new text", body, dm).unwrap();
+            let content = attachment::parse(&read(&wire).1).unwrap();
+            assert_eq!(content.text, text);
+            assert_eq!(content.bundle.unwrap().open(channel, user, blobs).unwrap()[0].name, "a.txt");
+        }
+    }
 
     // Refused edits spend no counter.
     let counter = account.state.send_counter;

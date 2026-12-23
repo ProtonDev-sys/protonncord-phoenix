@@ -15,6 +15,9 @@ pub const DETACHED_MIME: &str = "application/vnd.protonn-cord.secure-message";
 /// The name of the file that holds the text of a message too long for its
 /// envelope.
 pub const DETACHED_NAME: &str = "message.txt";
+
+/// What the body of a message starts with whose text is one of its files.
+pub const DETACHED_BODY: &str = "PCET1:";
 const META_LIMIT: usize = 8192;
 const ROOT: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-root\0";
 const KDF: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-kdf\0";
@@ -816,7 +819,7 @@ pub fn seal_detached(
     let text = File { name: DETACHED_NAME, mime: DETACHED_MIME, data: text.as_bytes(), spoiler: false };
     let files: Vec<File> = files.iter().copied().chain([text]).collect();
     let (descriptor, blobs) = seal_bundle(channel, author, &files)?;
-    Ok((Zeroizing::new(format!("PCET1:{}", super::json(&(descriptor.fields(), index)))), blobs))
+    Ok((Zeroizing::new(format!("{DETACHED_BODY}{}", super::json(&(descriptor.fields(), index)))), blobs))
 }
 
 /// What opens a bundle, as its message's body names it.

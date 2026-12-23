@@ -19,7 +19,7 @@ pub(crate) struct Bundle {
     root: [u8; 32],
     /// Copies for the sender's own row, unless they are too large to keep.
     sent: Option<Vec<SentFile>>,
-    /// The message's text, if it is the bundle's only file.
+    /// The message's text, if it is one of the bundle's files.
     text: Option<Zeroizing<String>>,
 }
 
@@ -73,7 +73,7 @@ impl Bundle {
             files.iter().zip(mimes).map(|(file, mime)| SentFile::of(file, mime)).chain(own).collect()
         });
         let sealed = blobs.into_iter().enumerate().map(|(index, blob)| (bundle.filename(index), blob)).collect();
-        let text = detached.filter(|_| files.is_empty()).map(|text| Zeroizing::new(text.to_owned()));
+        let text = detached.map(|text| Zeroizing::new(text.to_owned()));
         Ok((Self { body, id: bundle.id(), root: bundle.root_hash(), sent, text }, sealed))
     }
 
@@ -160,17 +160,17 @@ impl Shared {
     /// cannot be sent: the host then has it sealed whole.
     pub(crate) fn finish_files(&self, user: u64, channel: u64, number: u64, text: &str) -> Option<String> {
         let bundle = self.shelf().take(user, channel, number)?.with_text(text)?;
-        let envelope = self.check_destination(user, channel).and_then(|target| self.seal_bundle(&target, text, bundle)).ok()?;
+        let envelope = self.check_destination(user, channel).and_then(|target| self.seal_bundle(&target, text, &bundle)).ok()?;
+        self.keep_sent(channel, bundle);
         // Why it could not be sent is said by the sealer asked next.
         self.sent(user, channel, Ok(envelope))
     }
 
     /// Seals the body of a message whose text is `text` and whose files are
-    /// `bundle`, and keeps the copies for its row.
-    pub(crate) fn seal_bundle(&self, destination: &Destination, text: &str, bundle: Bundle) -> Result<String> {
-        let channel = destination.channel;
-        let (local, id) = (destination.user.to_string(), channel.to_string());
-        let envelope = self.finish_send(destination, |account, members| {
+    /// `bundle`.
+    pub(crate) fn seal_bundle(&self, destination: &Destination, text: &str, bundle: &Bundle) -> Result<String> {
+        let (local, id) = (destination.user.to_string(), destination.channel.to_string());
+        self.finish_send(destination, |account, members| {
             account.check_membership(&id, || members.ok_or(NO_MEMBERS))?;
             let mentioned = account
                 .state
@@ -178,9 +178,7 @@ impl Shared {
                 .map(|recipients| mentions(text, &local, &recipients))
                 .unwrap_or_default();
             account.seal_body(&id, &bundle.body, &mentioned)
-        })?;
-        self.keep_sent(channel, bundle);
-        Ok(envelope)
+        })
     }
 
     /// Keeps what the sender's own row and its editor show of a message just
@@ -198,8 +196,10 @@ impl Shared {
     }
 }
 
-/// The most texts sent as files that are kept.
+/// The most texts sent as files that are kept, and the most of them in
+/// bytes: past either the oldest go, but never the newest.
 const MOST_TEXTS: usize = 64;
+const MOST_TEXT_BYTES: usize = 16 << 20;
 
 /// The texts of the account's own messages that were sent as files, by their
 /// bundle's commitment. A message's editor opens at once, with what its
@@ -208,15 +208,12 @@ const MOST_TEXTS: usize = 64;
 pub(crate) struct LongTexts(VecDeque<([u8; 32], Zeroizing<String>)>);
 
 impl LongTexts {
-    /// Keeps `text`, unless a row would not show all of it: its editor would
-    /// not either.
     pub(crate) fn put(&mut self, root: [u8; 32], text: Zeroizing<String>) {
         self.0.retain(|(kept, _)| *kept != root);
-        if text.len() > MAX_SHOWN_TEXT {
-            return;
-        }
-        while self.0.len() >= MOST_TEXTS {
-            self.0.pop_front();
+        let mut bytes = text.len() + self.0.iter().map(|(_, text)| text.len()).sum::<usize>();
+        while self.0.len() >= MOST_TEXTS || bytes > MOST_TEXT_BYTES {
+            let Some((_, oldest)) = self.0.pop_front() else { break };
+            bytes -= oldest.len();
         }
         self.0.push_back((root, text));
     }
@@ -273,7 +270,7 @@ mod tests {
         let (alone, files) = Bundle::seal_detached(USER, CHANNEL, "a long text", &[]).unwrap();
         assert_eq!((files.len(), alone.text.as_ref().unwrap().as_str()), (1, "a long text"));
         let (beside, files) = Bundle::seal_detached(USER, CHANNEL, "a long text", &[file]).unwrap();
-        assert!(beside.text.is_none(), "it cannot be edited");
+        assert_eq!(beside.text.as_ref().unwrap().as_str(), "a long text");
         let content = pcem::attachment::parse(&beside.body).unwrap();
         assert_eq!((content.detached, files[1].0.clone()), (Some(1), content.bundle.unwrap().filename(1)));
         let sent = beside.sent.unwrap();
@@ -287,9 +284,14 @@ mod tests {
         texts.put(alone.root, alone.text.unwrap());
         assert_eq!(texts.get(alone.root).as_deref(), Some("a long text"));
         assert_eq!(texts.get(beside.root), None);
-        // One a row cuts would lose its end in an edit.
-        texts.put([1; 32], Zeroizing::new("x".repeat(MAX_SHOWN_TEXT + 1)));
-        assert_eq!(texts.get([1; 32]), None);
+        // As long as it is, the newest is kept; those before it make room.
+        texts.put([1; 32], Zeroizing::new("x".repeat(MOST_TEXT_BYTES + 1)));
+        assert_eq!((texts.0.len(), texts.get([1; 32]).map(|text| text.len())), (1, Some(MOST_TEXT_BYTES + 1)));
+        texts.put([1; 32], Zeroizing::new("x".repeat(MOST_TEXT_BYTES - 1)));
+        texts.put(alone.root, Zeroizing::new("a".into()));
+        assert_eq!(texts.0.len(), 2);
+        texts.put(beside.root, Zeroizing::new("b".into()));
+        assert_eq!((texts.0.len(), texts.get([1; 32])), (2, None));
         for index in 0..MOST_TEXTS {
             texts.put([index as u8 + 2; 32], Zeroizing::new(String::new()));
         }

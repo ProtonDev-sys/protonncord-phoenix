@@ -150,6 +150,7 @@ fn open(out: usize, message: usize) {
     if !send::replace(out, &text) {
         return log("editing", "WARN", "an encrypted message's text cannot be written to its editor");
     }
+    crate::send_wait::editor_opened(crate::send_wait::Edited { account, channel, message: id });
     log("editing", "INFO", "opened an encrypted message for editing");
 }
 

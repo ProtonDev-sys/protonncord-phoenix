@@ -22,6 +22,8 @@ const SNIFF: usize = 4 + 8192 + 64;
 /// metadata and as much text as a row shows, and a little more so a cut
 /// shows as one.
 const DETACHED: usize = 4 + 8192 + MAX_SHOWN_TEXT + 8;
+/// The same of a message of the account's own, whose editor needs it all.
+const OWN_DETACHED: usize = protoncord_phoenix_api::MAX_OPENED_PREFIX;
 /// The most finished rows kept until their row is projected again.
 const MOST_DONE: usize = 256;
 
@@ -421,7 +423,11 @@ impl Shared {
             let (id, row) = job.rows.get().and_then(|rows| rows.get(index)).ok_or(INVALID_STATE)?;
             // A bundle that cannot seal this file does not describe it.
             let sealed = job.bundle.sealed(&job.channel.to_string(), &job.author, index).map_err(|_| CONFLICT)?;
-            let prefix = if job.detached == Some(index) { DETACHED } else { SNIFF };
+            let prefix = match job.detached == Some(index) {
+                true if self.is_own(&job) => OWN_DETACHED,
+                true => DETACHED,
+                false => SNIFF,
+            };
             self.messaging
                 .open_sealed(job.channel, *id, &row.url, row.size, &sealed.key, &sealed.nonce, sealed.aad.as_bytes(), prefix)
         })();
@@ -431,6 +437,11 @@ impl Shared {
         if job.left.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.complete(&job);
         }
+    }
+
+    /// Whether the row's message is the account's own.
+    fn is_own(&self, job: &Job) -> bool {
+        self.user().is_ok_and(|user| user.to_string() == job.author)
     }
 
     /// Every file of the row is back from the host: check them against the
@@ -493,39 +504,41 @@ impl Shared {
             for (index, (file, (info, start))) in files.iter().zip(framed).enumerate() {
                 handles.pop_front();
                 let body = file.prefix.get(start..)?;
-                if job.detached == Some(index) {
-                    let _ = self.messaging.discard_opened(file.handle);
-                    if info.name != pcem::attachment::DETACHED_NAME || info.mime != pcem::attachment::DETACHED_MIME {
-                        altered = true;
-                        return None;
-                    }
+                let mime = if job.detached == Some(index) {
                     let whole = start + body.len() == file.length;
                     let readable = match std::str::from_utf8(body) {
-                        Ok(all) => all,
+                        _ if info.name != pcem::attachment::DETACHED_NAME || info.mime != pcem::attachment::DETACHED_MIME => None,
+                        Ok(all) => Some(all),
                         // A cut text ends where its last whole character does.
                         Err(error) if !whole && error.error_len().is_none() => {
-                            std::str::from_utf8(&body[..error.valid_up_to()]).ok()?
+                            std::str::from_utf8(&body[..error.valid_up_to()]).ok()
                         }
-                        Err(_) => {
-                            altered = true;
-                            return None;
-                        }
+                        Err(_) => None,
                     };
-                    if whole && files.len() == 1 && self.user().is_ok_and(|user| user.to_string() == job.author) {
+                    let Some(readable) = readable else {
+                        let _ = self.messaging.discard_opened(file.handle);
+                        altered = true;
+                        return None;
+                    };
+                    if whole && self.is_own(job) {
                         // For its editor, which cannot wait for the file.
                         self.long_texts
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .put(job.bundle.root_hash(), zeroize::Zeroizing::new(readable.to_owned()));
                     }
-                    let mut shown = shown_text(readable);
-                    if !whole && !shown.ends_with("[First 48 KiB shown]") {
-                        shown.push_str("\n[First 48 KiB shown]");
-                    }
+                    let (shown, all) = shown_text(readable);
                     text = Some(shown);
-                    continue;
-                }
-                let mime = effective_mime(&info.mime, &info.name, body);
+                    // The start of a text is longer than a row draws, so one
+                    // that was not read whole is cut too.
+                    if all {
+                        let _ = self.messaging.discard_opened(file.handle);
+                        continue;
+                    }
+                    WHOLE_TEXT_MIME.to_owned()
+                } else {
+                    effective_mime(&info.mime, &info.name, body)
+                };
                 let served = self.messaging.serve_opened(file.handle, job.message, index, start, &info.name, &mime).ok()?;
                 let served: Value = serde_json::from_str(&served).ok()?;
                 let url = served.get("url")?.as_str()?.to_owned();
