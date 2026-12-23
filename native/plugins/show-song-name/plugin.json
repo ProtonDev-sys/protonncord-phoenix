@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["member_list", "settings"],
   "permissions": { "account": ["conversations"], "discord": ["interface"] },
-  "description": "Shows the song someone listens to in the member list, not just Spotify.",
+  "description": "Names the song people are listening to in the member list.",
   "authors": ["ProtonnCord"],
   "tags": ["Activity"],
   "settings": {
     "title": "ShowSongName",
-    "description": "Shows the song someone listens to in the member list, not just Spotify.",
+    "description": "Names the song people are listening to in the member list.",
     "items": []
   }
 }

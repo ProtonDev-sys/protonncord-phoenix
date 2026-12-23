@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["commands", "settings", "storage"],
+  "capabilities": ["commands", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Adds slash commands that change or add to the text you send.",
   "authors": ["ProtonnCord"],

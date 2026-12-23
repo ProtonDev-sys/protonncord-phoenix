@@ -66,7 +66,7 @@ fn clicked(host: Host, profiles: Profiles, click: &MenuClick<'_>) {
     let Ok(desktop) = host.desktop() else { return };
     let found = match profiles.get(user) {
         Ok(profile) => colours(&profile),
-        Err(NOT_FOUND) => Found::None("Open their profile first, so Phoenix has it.".into()),
+        Err(NOT_FOUND) => Found::None("Open their profile first.".into()),
         Err(status) => {
             host.log(LogLevel::WARN, &format!("could not read the profile: {status}"));
             return;

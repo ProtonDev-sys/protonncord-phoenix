@@ -15,7 +15,7 @@
     "title": "TalkInReverse",
     "description": "Sends your messages backwards.",
     "items": [
-      {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": false}
+      {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]
   }
 }

@@ -67,7 +67,7 @@ use protoncord_phoenix_api::{
     CHAT_INTERFACE_VERSION, ChatApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
     THEME_INTERFACE_VERSION, ThemeApiV1,
-    MENUS_INTERFACE_VERSION, MenusApiV1,
+    MENUS_INTERFACE_VERSION, MenusApiV1, CELL_END, ROW_END,
     EVENTS_INTERFACE_VERSION, EventsApiV1,
     COMMANDS_INTERFACE_VERSION, CommandsApiV1,
     HEADER_INTERFACE_VERSION, HeaderApiV1,
@@ -593,6 +593,12 @@ impl PluginContext {
                 discard_opened: messaging::discard_opened,
                 reproject: messaging::reproject,
                 set_notification_preview: messaging::set_notification_preview,
+                recipients_as: messaging::recipients_as,
+                channel_info_as: messaging::channel_info_as,
+                post_as: messaging::post_as,
+                attachments: messaging::attachments,
+                set_file_preparer: messaging::set_file_preparer,
+                set_edit_sealer: messaging::set_edit_sealer,
             },
             translation: TranslationApiV1 {
                 struct_size: size_of::<TranslationApiV1>() as u32,
@@ -1426,6 +1432,25 @@ fn refused_by(status: Status, refusal: Option<generation::Refusal>) -> String {
         Some(refusal) if refusal.status == status => format!(" (refused by {refusal})"),
         _ => String::new(),
     }
+}
+
+/// What went wrong when the plugin `id` answered `step` with `status`: in
+/// words where it will not run without what this Discord build lacks.
+fn failed(id: &str, step: &str, status: Status, refusal: Option<generation::Refusal>) -> String {
+    let missing = features::missing(id);
+    if status == UNSUPPORTED && !missing.is_empty() {
+        return format!("{NOT_HERE}{}", missing.join(", "));
+    }
+    format!("{step} failed with status {status}{}", refused_by(status, refusal))
+}
+
+/// How the error of a plugin starts that cannot run on this Discord build:
+/// what it needs follows. It is not the plugin's fault, nor the user's.
+const NOT_HERE: &str = "Not available on this Discord build: ";
+
+/// What the error of a plugin says it needs and this Discord build lacks.
+pub(crate) fn not_here(error: &str) -> Option<&str> {
+    error.strip_prefix(NOT_HERE)
 }
 
 /// `error`, with why the plugin's process ended if that is what happened.
@@ -2656,7 +2681,7 @@ impl Manager {
                 api,
                 lifecycle,
                 None,
-                why(module, format!("init failed with status {status}{}", refused_by(status, refusal))),
+                why(module, failed(&manifest.id, "init", status, refusal)),
             );
         }
 
@@ -2699,7 +2724,7 @@ impl Manager {
                 api,
                 lifecycle,
                 Some((descriptor, instance)),
-                why(module, format!("start failed with status {status}{}", refused_by(status, refusal))),
+                why(module, failed(&manifest.id, "start", status, refusal)),
             );
         }
         let ctx = context.as_ref();
@@ -3553,8 +3578,10 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
             settings::PageItem::Section { title, subtitle } => (None, title, subtitle, None),
             settings::PageItem::Button { id, title, subtitle, label, .. } => (Some(id), title, subtitle, Some(label)),
             settings::PageItem::Switch { id, title, subtitle, .. } => (Some(id), title, subtitle, None),
-            settings::PageItem::Input { id, title, subtitle, value, secret, .. } => {
-                text(value, "an input's text", MAX_INPUT)?;
+            settings::PageItem::Input { id, title, subtitle, value, secret, look } => {
+                let table = matches!(look.shape, settings::shaped::Shape::Table(_));
+                let value = if table { &value.replace([ROW_END, CELL_END], " ") } else { value };
+                text(value, "an input's text", longest(&look.shape))?;
                 if *secret && !value.is_empty() {
                     return Err(format!("secret input {id:?} cannot declare its text"));
                 }
@@ -3572,6 +3599,10 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
         if let Some(look) = item.look() {
             text(&look.tag, "a row's tag", MAX_TAG)?;
             text(&look.hint, "an input's hint", MAX_HINT)?;
+            text(&look.menu, "a list's menu item", crate::menus::MAX_LABEL)?;
+            if !shape_fits(look, matches!(item, settings::PageItem::Input { secret: false, .. })) {
+                return Err(format!("{title:?} cannot be the shape it declares"));
+            }
         }
         if matches!(item, settings::PageItem::Section { .. }) && title.trim().is_empty() {
             return Err("a section needs a title".into());
@@ -3997,6 +4028,23 @@ fn ui_text(value: PcStr, what: &str, limit: usize) -> Result<String, Status> {
     Ok(text.to_owned())
 }
 
+/// What a row says, as the page can show it: a control character is a space
+/// and what is longer than `limit` bytes is cut. It is often somebody else's
+/// words, such as a game's name, and one row must not cost the page.
+fn ui_words(value: PcStr, what: &str, limit: usize) -> Result<String, Status> {
+    let mut text = pc_str(value, what).map_err(|_| INVALID_ARGUMENT)?.replace(|letter: char| letter.is_control() && letter != '\n', " ");
+    if text.len() > limit {
+        const MORE: char = '\u{2026}';
+        let mut end = limit - MORE.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push(MORE);
+    }
+    Ok(text)
+}
+
 /// An item ID: 1 to 64 printable ASCII bytes.
 fn ui_id(value: PcStr) -> Result<String, Status> {
     let id = ui_text(value, "settings item id", 64)?;
@@ -4009,6 +4057,12 @@ fn ui_id(value: PcStr) -> Result<String, Status> {
 /// The longest text an input row holds.
 const MAX_INPUT: usize = 4000;
 
+/// The same for one of this shape.
+fn longest(shape: &settings::shaped::Shape) -> usize {
+    use settings::shaped::{MAX_TABLE, Shape};
+    if matches!(shape, Shape::Table(_)) { MAX_TABLE } else { MAX_INPUT }
+}
+
 /// Whether a choice row's options can be shown: two to [`MAX_CHOICES`],
 /// each 1 to 60 characters.
 fn choices_fit(options: &[String]) -> bool {
@@ -4016,12 +4070,22 @@ fn choices_fit(options: &[String]) -> bool {
         && options.iter().all(|option| !option.trim().is_empty() && option.chars().count() <= 60)
 }
 
+/// Whether a row can have the shape and the menu item `look` gives it:
+/// `typed` is an input that is not a secret.
+fn shape_fits(look: &settings::Look, typed: bool) -> bool {
+    use settings::shaped::Shape;
+    let shaped = !look.shape.is_line();
+    let menu = !look.menu.is_empty();
+    (!shaped || typed && !look.search)
+        && (!menu || matches!(look.shape, Shape::Who(_)) && !look.menu.trim().is_empty() && look.menu.chars().count() <= crate::menus::MAX_LABEL)
+}
+
 fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
     if (item.struct_size as usize) < size_of::<SettingsItemV1>() {
         return Err(INVALID_ARGUMENT);
     }
-    let title = ui_text(item.title, "settings item title", 200)?;
-    let subtitle = ui_text(item.subtitle, "settings item subtitle", 4096)?;
+    let title = ui_words(item.title, "settings item title", 200)?;
+    let subtitle = ui_words(item.subtitle, "settings item subtitle", 4096)?;
     let kind = item.kind & !(SETTINGS_ITEM_UNDER | SETTINGS_ITEM_SEARCH);
     let mut look = settings::Look {
         under: item.kind & SETTINGS_ITEM_UNDER != 0,
@@ -4058,13 +4122,28 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
         }
         SETTINGS_ITEM_INPUT => {
             let secret = item.checked != 0;
-            // Its text, and what it says while it has none on a line after.
-            let text = ui_text(item.label, "settings input text", MAX_INPUT + 1 + MAX_HINT)?;
-            let (value, hint) = text.split_once('\n').unwrap_or((&text, ""));
-            if value.len() > MAX_INPUT || hint.len() > MAX_HINT || hint.contains('\n') {
+            // Its text, and on lines after it what it says while it has
+            // none, how it is set and the menu item it has.
+            // A table's rows and cells are parted by controls of their own.
+            let text = pc_str(item.label, "settings input text").map_err(|_| INVALID_ARGUMENT)?;
+            let mut lines = text.split('\n');
+            let mut line = || lines.next().unwrap_or_default();
+            let (value, hint, shape, menu) = (line(), line(), line(), line());
+            if lines.next().is_some() || [shape, menu].concat().contains(char::is_control) {
                 return Err(INVALID_ARGUMENT);
             }
-            look.hint = hint.to_owned();
+            look.hint = ui_words(PcStr::from_borrowed(hint), "settings input hint", MAX_HINT)?;
+            // A shape this host does not know is refused, not typed in.
+            look.shape = settings::shaped::Shape::parse(shape).ok_or(UNSUPPORTED)?;
+            let table = matches!(look.shape, settings::shaped::Shape::Table(_));
+            let stray = |letter: char| letter.is_control() && !(table && matches!(letter, ROW_END | CELL_END));
+            if value.len() > longest(&look.shape) || value.contains(stray) {
+                return Err(INVALID_ARGUMENT);
+            }
+            look.menu = menu.to_owned();
+            if !shape_fits(&look, !secret) {
+                return Err(INVALID_ARGUMENT);
+            }
             let value = value.to_owned();
             settings::PageItem::Input {
                 id: ui_id(item.id)?,

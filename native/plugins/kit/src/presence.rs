@@ -47,6 +47,55 @@ pub fn name(activity: &Value) -> &str {
     activity.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 
+/// An activity's application ID, empty when it has none. Discord gives it
+/// as text, and is read as well where it is a number.
+pub fn application(activity: &Value) -> String {
+    match activity.get("application_id") {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Number(id)) => id.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A web link as typed, with the `https://` people leave out; `None` for
+/// what is not one.
+pub fn link(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    let whole = if typed.starts_with("https://") || typed.starts_with("http://") { typed.to_owned() } else { format!("https://{typed}") };
+    let site = whole.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    let is_site = site.contains('.') && !site.starts_with('.') && !site.ends_with('.');
+    (is_site && !whole.contains(char::is_whitespace)).then_some(whole)
+}
+
+/// A stream's link as Discord takes one: Twitch's or YouTube's.
+pub fn stream_link(typed: &str) -> Option<String> {
+    let link = link(typed)?;
+    let rest = link.split_once("://")?.1;
+    let rest = rest.strip_prefix("www.").or_else(|| rest.strip_prefix("m.")).unwrap_or(rest);
+    let (site, path) = rest.split_once('/')?;
+    if path.is_empty() {
+        return None;
+    }
+    match site {
+        "twitch.tv" | "youtube.com" => Some(format!("https://www.{site}/{path}")),
+        // A video's short link, which Discord does not take for a stream.
+        "youtu.be" => Some(format!("https://www.youtube.com/watch?v={}", path.replacen('?', "&", 1))),
+        _ => None,
+    }
+}
+
+/// A picture as an activity names it: one on Discord, given by its link,
+/// by its place there; anything else, such as the ID of an application's
+/// own, as it was typed.
+pub fn picture(typed: &str) -> String {
+    let typed = typed.trim();
+    let sites = ["https://cdn.discordapp.com/", "https://media.discordapp.net/"];
+    match sites.iter().find_map(|site| typed.strip_prefix(site)) {
+        Some(place) => format!("mp:{place}"),
+        None => typed.to_owned(),
+    }
+}
+
 /// Whether the activity is Spotify's: Discord names it Spotify and gives
 /// its party an ID starting `spotify:`.
 pub fn is_spotify(activity: &Value) -> bool {
@@ -197,6 +246,34 @@ mod tests {
         assert_eq!(answer, r#"{"activities":[{"name":"Chess","type":0}]}"#);
         assert_eq!(edit(presence, |_| false), None);
         assert!(activities("not json").is_empty());
+    }
+
+    #[test]
+    fn streams_are_twitchs_and_youtubes() {
+        assert_eq!(stream_link("twitch.tv/someone").as_deref(), Some("https://www.twitch.tv/someone"));
+        assert_eq!(stream_link("https://www.youtube.com/watch?v=a").as_deref(), Some("https://www.youtube.com/watch?v=a"));
+        assert_eq!(stream_link("https://youtu.be/a?t=5").as_deref(), Some("https://www.youtube.com/watch?v=a&t=5"));
+        for not in ["", "twitch.tv", "twitch.tv/", "https://evil.example/twitch.tv/x", "nottwitch.tv/x"] {
+            assert_eq!(stream_link(not), None, "{not}");
+        }
+        assert_eq!(link(" example.org/a ").as_deref(), Some("https://example.org/a"));
+        assert_eq!(link("no link"), None);
+        assert_eq!(link("localhost"), None);
+    }
+
+    #[test]
+    fn a_picture_on_discord_is_its_place_there() {
+        assert_eq!(picture(" https://cdn.discordapp.com/attachments/1/2/a.png?ex=1 "), "mp:attachments/1/2/a.png?ex=1");
+        assert_eq!(picture("https://media.discordapp.net/a.png"), "mp:a.png");
+        assert_eq!(picture("1234567890"), "1234567890");
+        assert_eq!(picture("mp:external/x"), "mp:external/x");
+    }
+
+    #[test]
+    fn an_application_id_is_text_or_a_number() {
+        assert_eq!(application(&json!({"application_id": "12"})), "12");
+        assert_eq!(application(&json!({"application_id": 12})), "12");
+        assert_eq!(application(&json!({"application_id": null})), "");
     }
 
     #[test]

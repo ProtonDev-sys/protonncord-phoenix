@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["commands", "settings", "storage", "desktop", "tasks"],
-  "permissions": { "discord": ["interface"], "messages": ["send"], "desktop": ["edit"] },
+  "capabilities": ["commands", "settings", "storage", "tasks"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Your own slash commands that send saved text.",
   "authors": ["ProtonnCord"],
   "tags": ["Commands", "Customisation", "Utility"],
@@ -15,7 +15,7 @@
     "title": "CustomCommands",
     "description": "Your own slash commands that send saved text.",
     "items": [
-      {"kind": "button", "id": "edit", "title": "commands.json", "label": "Edit commands"}
+      {"kind": "input", "id": "commands", "title": "", "value": "", "shape": "table /command|Text, like Hi {name}|Description"}
     ]
   }
 }

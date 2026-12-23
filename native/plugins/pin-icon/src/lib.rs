@@ -7,6 +7,13 @@ use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 /// What a pinned message's author line shows.
 const PIN: &str = "📌";
 
+/// The answer for an author line as the host describes it. Few messages are
+/// pinned, and the others are not read further.
+fn answer(json: &str) -> Option<String> {
+    let says_pinned = [r#""pinned":true"#, r#""pinned": true"#].iter().any(|pinned| json.contains(pinned));
+    if says_pinned { decorate(&headed(json)?) } else { None }
+}
+
 fn decorate(line: &Headed) -> Option<String> {
     line.pinned.then(|| Decoration::tag(PIN)).and_then(|decoration| decoration.answer())
 }
@@ -23,7 +30,7 @@ impl Plugin for PinIcon {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("PinIcon", "Puts a pin on the author line of pinned messages.")?;
-        self.host.header()?.set(|line| decorate(&headed(line.json)?))
+        self.host.header()?.set(|line| answer(line.json))
     }
 }
 
@@ -45,5 +52,7 @@ mod tests {
         assert_eq!(decorate(&line), None);
         line.pinned = true;
         assert_eq!(decorate(&line).as_deref(), Some(r#"{"tags":["📌"]}"#));
+        assert_eq!(answer(r#"{"id":"1","content":"","pinned":true}"#).as_deref(), Some(r#"{"tags":["📌"]}"#));
+        assert_eq!(answer(r#"{"id":"1","content":"\"pinned\":true","pinned":false}"#), None);
     }
 }

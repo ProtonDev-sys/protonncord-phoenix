@@ -304,8 +304,13 @@ pub(crate) fn draft_sink() -> Result<(String, String), &'static str> {
 }
 
 /// Removes a draft's upload, returning the file if Phoenix uploaded it.
-pub(crate) fn take_draft(sink: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn take_draft(sink: &str) -> Option<crate::drafts::File> {
     DRAFTS.lock().unwrap_or_else(PoisonError::into_inner).remove(sink).flatten()
+}
+
+/// A draft's file, which stays where it is, if Phoenix uploaded it.
+pub(crate) fn draft(sink: &str) -> Option<crate::drafts::File> {
+    DRAFTS.lock().unwrap_or_else(PoisonError::into_inner).get(sink).cloned().flatten()
 }
 
 /// Receives a draft's upload: the body of a `PUT` to its sink.
@@ -343,12 +348,11 @@ fn receive_draft(
         return "400 Bad Request";
     }
     match DRAFTS.lock().unwrap_or_else(PoisonError::into_inner).get_mut(sink) {
-        Some(slot @ None) => {
-            *slot = Some(body);
-            "200 OK"
-        }
-        _ => "404 Not Found",
+        Some(slot @ None) => *slot = Some(Arc::new(body)),
+        _ => return "404 Not Found",
     }
+    crate::drafts::arrived(sink);
+    "200 OK"
 }
 
 /// Reads one line of at most `MAX_LINE` bytes into `line`, returning its

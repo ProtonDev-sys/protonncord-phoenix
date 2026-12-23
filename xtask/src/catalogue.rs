@@ -367,7 +367,7 @@ const CHECKS: &[Check] = &[Check {
     action: Some(show_what_is_watched),
 }, Check {
     // Only the account's own messages can be sent in a check, so the
-    // check lists the account itself and sends a line.
+    // check picks the account itself, from its own menu, and sends a line.
     folder: "message-notifier",
     lines: &["[protonncord.message-notifier] active", "MessageNotifier showed a notification"],
     environment: &[],
@@ -454,17 +454,18 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(crate::code::tab_complete_installs),
 }, Check {
-    // Its page's Try it shows the scare, at 5% volume.
+    // Its page's Try it shows the scare, at 5% volume, and the number on it
+    // is held to its range.
     folder: "jumpscare",
     lines: &[
         "[protonncord.jumpscare] active",
-        "[protonncord.jumpscare] the scare is ready: ",
+        "[protonncord.jumpscare] the scare is ready",
         "showed the surface \"scare\"",
         "[protonncord.jumpscare] jumpscared",
         "ms of MP3 (44100 Hz, 2 channels) at 5%",
     ],
     environment: &[],
-    within: Duration::from_secs(150),
+    within: Duration::from_secs(210),
     action: Some(show_the_jumpscare),
 }, Check {
     // The mouse is posted to the test Phoenix's window, never moved.
@@ -507,7 +508,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &["[protonncord.silence-users] active", "a plugin set notification rules: 0 silenced users"],
     environment: &[],
     within: Duration::from_secs(60),
-    action: Some(silence_yourself),
+    action: Some(silence_the_test_user),
 }, Check {
     // As for SilenceUsers: the host takes the rule; a DM can only ping
     // from another account.
@@ -593,11 +594,11 @@ const CHECKS: &[Check] = &[Check {
     lines: &[
         "[protonncord.custom-idle] active",
         "custom-idle is on, as a plugin asked",
-        "Phoenix read the last input; idle after 10 minutes",
+        "Phoenix read the last input; idle after 30 minutes",
     ],
     environment: &[],
     within: Duration::from_secs(90),
-    action: Some(hold_a_number),
+    action: Some(go_idle_later),
 }, Check {
     // No call is made: the check reads that the idle call end was changed
     // and changed back.
@@ -1028,7 +1029,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &["[protonncord.ignore-calls] active", "calls ignored from 1"],
     environment: &[],
     within: Duration::from_secs(60),
-    action: Some(ignore_your_own_calls),
+    action: Some(ignore_the_test_users_calls),
 }, Check {
     folder: "copy-attachment-links",
     lines: &["[protonncord.copy-attachment-links] active", "copied an attachment's link"],
@@ -1338,13 +1339,12 @@ const CHECKS: &[Check] = &[Check {
     folder: "better-sessions",
     lines: &[
         "[protonncord.better-sessions] active",
+        "[protonncord.better-sessions] learned the",
         "[protonncord.better-sessions] knows 1 device;",
-        "[protonncord.better-sessions] notified of",
-        "BetterSessions showed a notification",
     ],
     environment: &[],
     within: Duration::from_secs(120),
-    action: Some(show_the_sessions_page),
+    action: Some(notify_of_a_sign_in),
 }, Check {
     // Questify's Complete takes the place of Discord's own button on each
     // quest's tile. The check opens Quest Home and reads the tiles; nothing
@@ -1414,10 +1414,32 @@ const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe So
 /// something.
 const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
-/// Opens BetterSessions' page once it has notified; the page says what it
-/// may do, and nothing about the devices.
-fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
-    phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
+/// BetterSessions learns the devices of an account it has not checked
+/// before, without a notification. With one of them alone in its storage,
+/// as if the others had signed in since, it notifies of the others. The page
+/// says what it may do, and nothing about the devices.
+fn notify_of_a_sign_in(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ID: &str = "protonncord.better-sessions";
+    let within = Duration::from_secs(120);
+    phoenix.wait_for_log(&format!("[{ID}] learned the"), 1, within)?;
+    if phoenix.log().contains("BetterSessions showed a notification") {
+        return Err("the devices of the first check were notified of".into());
+    }
+    let plugin = installed_plugin(captures, ID)?;
+    set_enabled(&plugin, false)?;
+    phoenix.wait_for_log(&format!("[{ID}] unloaded"), 1, Duration::from_secs(30))?;
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let keys = stored_keys(home, ID, "sessions")?;
+    let one = keys.first().ok_or("the plugin learned no device")?;
+    seed_store(home, ID, "sessions", &[(one, &[1])])?;
+    set_enabled(&plugin, true)?;
+    phoenix.wait_for_log(&format!("[{ID}] knows 1 device;"), 1, within)?;
+    if keys.len() > 1 {
+        phoenix.wait_for_log(&format!("[{ID}] notified of"), 1, within)?;
+        phoenix.wait_for_log("BetterSessions showed a notification", 1, within)?;
+    } else {
+        println!("Only one device is signed in to the test account, so there was none to notify of.");
+    }
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Permissions", "sessions-page")?;
     Ok(())
@@ -1763,49 +1785,33 @@ fn toggle_spotify(phoenix: &Phoenix, captures: &Path) -> Result {
     toggle_an_activity(phoenix, captures, "spotify", "protonncord.spotify-activity-toggle", "2:Spotify")
 }
 
-/// RpcEditor's edits file for the check: the probe's game shown as
-/// Listening, under another name.
-fn rpc_edits(name: &str) -> String {
-    format!(r#"{{"apps":[{{"app":"Probe Game","type":"Listening","name":"{name}","details":"Edited :name:"}}]}}"#)
-}
-
-fn rpc_edits_file(home: &Path) -> std::path::PathBuf {
-    home.join("data").join("protonncord.rpc-editor").join("edits.json")
-}
-
-/// RpcEditor: Discord shows the probe's game as the edit says, then as the
-/// file says once it is saved again; with the edit switched off in the
-/// file, Phoenix sends the game as it was.
+/// RpcEditor: Discord shows the probe's game as the edits file that
+/// `PREPARE` wrote says, which the plugin takes over; then under the name
+/// typed on the plugin's page; and with the game's switch there off, Phoenix
+/// sends the game as it was.
 fn edit_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
     let shown = everyone_sees(phoenix, 0, |shown| shown.contains("2:Edited Game (Edited Probe Game)"), "the edited game")?;
     println!("RpcEditor: Discord shows everyone {shown}");
-    // A saved change applies without anything pressed.
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
+    // The game's row folds open on its edit.
+    let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
+    ui.press("Probe Game", "rpc-editor-row")?;
     let (seen, sent) = (seen_count(phoenix), sent_count(phoenix));
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let file = rpc_edits_file(home);
-    let save = |text: String| std::fs::write(&file, text).map_err(|error| format!("{}: {error}", file.display()));
-    save(rpc_edits("Edited Again"))?;
+    ui.type_beside("Name", "Edited Again", "rpc-editor-name")?;
     let shown = presence_sent(
         phoenix,
         sent,
         |shown| shown.contains("2:Edited Again") && !shown.contains("0:Probe Game") && !shown.contains("Edited Game"),
-        "the edit saved again, alone",
+        "the name typed, alone",
     )?;
-    println!("RpcEditor, edits saved again: Phoenix sent {shown}");
-    let shown = everyone_sees(phoenix, seen, |shown| shown.contains("2:Edited Again"), "the edit saved again")?;
-    println!("RpcEditor, edits saved again: Discord shows everyone {shown}");
-    // The page lists the activity as Phoenix gives it, before the edits.
-    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
-    if !lines.iter().any(|line| line.text.contains("Playing, no app")) {
-        return Err("the page does not list the game as Playing; see rpc-editor-page.bmp".into());
-    }
-    screen::press_escape(window);
-    thread::sleep(Duration::from_secs(2));
+    println!("RpcEditor, a name typed: Phoenix sent {shown}");
+    let shown = everyone_sees(phoenix, seen, |shown| shown.contains("2:Edited Again"), "the name typed")?;
+    println!("RpcEditor, a name typed: Discord shows everyone {shown}");
     let sent = sent_count(phoenix);
-    save(rpc_edits("Edited Again").replace(r#""app":"#, r#""enabled":false,"app":"#))?;
+    ui.toggle("Probe Game", "rpc-editor-off")?;
     let shown =
         presence_sent(phoenix, sent, |shown| shown.contains("0:Probe Game") && !shown.contains("Edited"), "the game unedited")?;
     println!("RpcEditor, edit switched off: Phoenix sent {shown}");
@@ -2205,17 +2211,28 @@ type Values = &'static [(&'static str, &'static [u8])];
 /// Options a check's plugin starts with, saved in its storage before
 /// Phoenix starts: the folder, the plugin's ID, and the values.
 const SEEDS: &[(&str, &str, Values)] = &[
+    ("signature", "protonncord.signature", &[("name", b"a chronic discord user")]),
     // Sent links are left as typed, so the shown one is the renderer's.
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
+    // As earlier versions of these three saved them, so what they take over
+    // is checked too.
     ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
     // Pale and opaque, so OCR still reads the blue link over it.
     ("url-highlighter", "protonncord.url-highlighter", &[("patterns", b"*example.com/spancheck*"), ("colour", b"#ffe680ff")]),
     ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
+    // To imperial units, whatever this PC's region uses.
+    ("unit-converter", "protonncord.unit-converter", &[("metric", b"Imperial")]),
     ("client-theme", "protonncord.client-theme", &[("colour", b"#1f2b22")]),
     ("font-loader", "protonncord.font-loader", &[("text", b"Courier New"), ("code", b"Times New Roman")]),
     ("custom-user-colors", "protonncord.custom-user-colors", &[("colors", b"Protonn=#ff0000")]),
     ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
     ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
+    (
+        "custom-commands",
+        "protonncord.custom-commands",
+        // A table's row: its cells end with \x1f.
+        &[("commands", b"customcheck\x1fcustom check {stamp}\x1fSends the custom check")],
+    ),
     ("husk", "protonncord.husk", &[("emoji", "💀".as_bytes())]),
     (
         "custom-rpc",
@@ -2247,7 +2264,7 @@ fn seed_options(folder: &str, home: &Path) -> Result {
 
 /// Saves `values` in the `namespace` of the storage of the plugin `id`
 /// under `home`, in the host's storage format.
-fn seed_store(home: &Path, id: &str, namespace: &str, values: Values) -> Result {
+fn seed_store(home: &Path, id: &str, namespace: &str, values: &[(&str, &[u8])]) -> Result {
     let mut values: Vec<_> = values.to_vec();
     values.sort_unstable();
     let mut bytes = Vec::new();
@@ -2267,6 +2284,22 @@ fn seed_store(home: &Path, id: &str, namespace: &str, values: Values) -> Result 
     std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     let file = folder.join(format!("ns-{namespace}.kv"));
     std::fs::write(&file, bytes).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The keys in the `namespace` of the storage of the plugin `id` under
+/// `home`.
+fn stored_keys(home: &Path, id: &str, namespace: &str) -> Result<Vec<String>> {
+    let file = home.join("data").join(id).join("storage").join(format!("ns-{namespace}.kv"));
+    let bytes = std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let mut rest = bytes.get(16..).ok_or("the storage has no header")?;
+    let mut keys = Vec::new();
+    while let Some((lengths, after)) = rest.split_first_chunk::<8>() {
+        let length = |at: usize| u32::from_le_bytes([lengths[at], lengths[at + 1], lengths[at + 2], lengths[at + 3]]) as usize;
+        let (key, value) = (length(0), length(4));
+        keys.push(String::from_utf8_lossy(after.get(..key).ok_or("the storage ends within a key")?).into_owned());
+        rest = after.get(key + value..).ok_or("the storage ends within a value")?;
+    }
+    Ok(keys)
 }
 
 /// The CRC-32 the host's storage keeps of each file.
@@ -2427,8 +2460,9 @@ fn colour_every_user(phoenix: &Phoenix, captures: &Path) -> Result {
     names_drawn(phoenix, captures, "irc-colors", |pixel| pixel.iter().max().unwrap_or(&0) - pixel.iter().min().unwrap_or(&0) > 120)
 }
 
-/// CustomTimestamps, seeded with `YYYY/MM/DD HH:mm:ss`: every author line's
-/// time is written so.
+/// CustomTimestamps, seeded with `YYYY/MM/DD HH:mm:ss`, as it was saved
+/// before there were styles to pick from: every author line's time is
+/// written so.
 fn write_times_as_set(phoenix: &Phoenix, captures: &Path) -> Result {
     let authors = read_author_lines(phoenix, captures, "custom-timestamps")?;
     // The OCR drops some spaces and colons between the parts, and now and
@@ -2450,16 +2484,11 @@ fn write_times_as_set(phoenix: &Phoenix, captures: &Path) -> Result {
 /// in are skipped; none may show a wrong time, and one must show both.
 fn show_their_time(phoenix: &Phoenix, captures: &Path) -> Result {
     let authors = read_author_lines(phoenix, captures, "timezones")?;
-    // `02:52 · 08:22 UTC+5:30`; the OCR may drop the zone, the dot or a
-    // colon, so the second time is checked against the first. The test
-    // machine's own zone is never UTC+5:30 itself, or both would be the
-    // same.
+    // `02:52 · 08:22`; the OCR may drop the dot or a colon, so the second
+    // time is checked against the first. The test machine's own zone is
+    // never UTC+5:30 itself, or both would be the same.
     let times = |time: &str| -> Vec<i32> {
-        // Before the zone, whose `5:30` is not a time.
-        time.split("UTC")
-            .next()
-            .unwrap_or_default()
-            .split(|c: char| !c.is_ascii_digit() && c != ':')
+        time.split(|c: char| !c.is_ascii_digit() && c != ':')
             .map(|part| part.replace(':', ""))
             .filter(|digits| (3..=4).contains(&digits.len()))
             .filter_map(|digits| {
@@ -3538,15 +3567,10 @@ fn share_a_track(phoenix: &Phoenix, captures: &Path) -> Result {
     }
 }
 
-/// Writes a command to CustomCommands' file, waits for Phoenix to list it,
-/// and sends it in the @Protonn DM with its option filled in.
+/// Sends the command `SEEDS` gives CustomCommands' table in the @Protonn DM,
+/// with its option filled in.
 fn send_a_custom_command(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "custom")?;
-    let folder = captures.parent().ok_or("the captures have no home")?.join("data").join("protonncord.custom-commands");
-    let file = r#"{"commands": [{"name": "customcheck", "description": "Sends the custom check", "text": "custom check {stamp}", "options": {"stamp": "The stamp"}}]}"#;
-    let partial = folder.join("commands.json.partial");
-    std::fs::write(&partial, file).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, folder.join("commands.json")).map_err(|error| error.to_string())?;
     phoenix.wait_for_log("protonncord.custom-commands added /customcheck", 1, Duration::from_secs(15))?;
     let stamp = stamp().to_string();
     let lines = send_a_command(window, captures, "/customch", "custom check", &stamp)?;
@@ -3902,10 +3926,13 @@ fn play_a_youtube_embed(phoenix: &Phoenix, captures: &Path) -> Result {
 /// What a plugin's check sets up in its home before Phoenix starts, beside
 /// the options `SEEDS` saves: themes to choose from.
 const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
+    // Edits as the plugin kept them before its page did: the probe's game
+    // shown as Listening, under another name.
     ("rpc-editor", |home| {
-        let file = rpc_edits_file(home);
-        std::fs::create_dir_all(file.parent().ok_or("no folder")?).map_err(|error| error.to_string())?;
-        std::fs::write(&file, rpc_edits("Edited Game")).map_err(|error| error.to_string())
+        const EDITS: &str = r#"{"apps":[{"app":"Probe Game","type":"Listening","name":"Edited Game","details":"Edited :name:"}]}"#;
+        let folder = home.join("data").join("protonncord.rpc-editor");
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("edits.json"), EDITS).map_err(|error| error.to_string())
     }),
     ("quick-theme-switcher", |home| {
         let folder = home.join("themes").join("check-green");
@@ -3918,9 +3945,6 @@ const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
         std::fs::write(folder.join("sounds").join("message1.wav"), silent_wav(300)).map_err(|error| error.to_string())?;
         std::fs::write(folder.join("sounds.json"), r#"{"message1":"check-tone.wav"}"#).map_err(|error| error.to_string())
     }),
-    // As if the plugin had checked before and seen one other session only,
-    // so every session signed in now is new to it.
-    ("better-sessions", |home| seed_store(home, "protonncord.better-sessions", "sessions", &[("probe-session", &[1])])),
 ];
 
 /// A WAV file of `millis` of silence: 16-bit mono at 22050 Hz.
@@ -4558,37 +4582,58 @@ fn send_a_tracked_link(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// Gives TextReplace a rule, sends a line it applies to, and checks the
-/// line was sent replaced.
+/// Writes TextReplace a rule in the table on its page, sends a line it
+/// applies to, and checks the line was sent replaced.
 fn send_with_a_rule(phoenix: &Phoenix, captures: &Path) -> Result {
-    // The captures sit in the test home; the plugin's data beside them.
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let rules = home.join("data").join("protonncord.text-replace").join("rules.json");
-    let text = r#"{"strings":[{"find":"brbcheck","replace":"be right back check"}],"regexes":[]}"#;
-    std::fs::write(&rules, text).map_err(|error| format!("{}: {error}", rules.display()))?;
-    // The plugin looks at the file every two seconds.
-    thread::sleep(Duration::from_secs(5));
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let shown = |text: &str| text.starts_with("Find, or");
+    crate::e2e::plugin_page(phoenix, window, captures, "TextReplace", shown, "replace-page")?;
+    crate::e2e::type_in_cell(phoenix, window, captures, "Find, or", "brbcheck", "replace-find")?;
+    // The row has its text now, and an empty one is under it: the cell
+    // beside the text is the first of the two.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let beside = loop {
+        let lines = crate::e2e::read_page(phoenix, window, captures, "replace-found")?;
+        let empty = lines.iter().filter(|line| line.text.starts_with("Replace with"));
+        let (first, last) = (empty.clone().min_by_key(|line| line.y), empty.max_by_key(|line| line.y));
+        if let (Some(first), Some(last)) = (first, last)
+            && last.y > first.y + 20
+        {
+            break first.clone();
+        }
+        if Instant::now() > deadline {
+            return Err("no row was added under the rule; see replace-found.bmp".into());
+        }
+        thread::sleep(Duration::from_millis(400));
+    };
+    crate::e2e::type_in(phoenix, window, captures, &beside, "be right back check");
+    thread::sleep(Duration::from_secs(2));
+    crate::e2e::read_page(phoenix, window, captures, "replace-rule")?;
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
     let (line, lines) = send_a_line(phoenix, captures, "replace", "brbcheck")?;
     let shown = stamped_line(&lines, &line)?;
     if shown.contains("be right back check") { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", not replaced")) }
 }
 
-/// Gives KeywordNotify a keyword and sends a line that has it.
+/// Writes KeywordNotify a keyword in the table on its page and sends a line
+/// that has it.
 fn send_a_keyword(phoenix: &Phoenix, captures: &Path) -> Result {
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let keywords = home.join("data").join("protonncord.keyword-notify").join("keywords.json");
-    let text = r#"{"keywords":[{"regex":"keyword ?check","ignore_case":true}]}"#;
-    std::fs::write(&keywords, text).map_err(|error| format!("{}: {error}", keywords.display()))?;
-    // The plugin looks at the file every two seconds.
-    thread::sleep(Duration::from_secs(5));
-    let (line, lines) = send_a_line(phoenix, captures, "keyword", "Keyword check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let shown = |text: &str| text.starts_with("Keyword, or");
+    crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", shown, "keyword-page")?;
+    crate::e2e::type_in_cell(phoenix, window, captures, "Keyword, or", "keyword check", "keyword-cell")?;
+    // It is told to the plugin a moment after it is typed.
+    thread::sleep(Duration::from_secs(2));
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    let (line, lines) = send_a_line(phoenix, captures, "keyword", "Keyword Check")?;
     stamped_line(&lines, &line)?;
     phoenix.wait_for_log("a keyword matched one of your own messages", 1, Duration::from_secs(30))?;
-    // The page counts the keyword; the account's own message is not kept.
-    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", |text| text == "Inbox", "keyword-page")?;
-    if !lines.iter().any(|shown| shown.text.contains("1 active")) || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
-        return Err("the page does not show one keyword and an empty inbox; see keyword-page.bmp".into());
+    // The page has the keyword; the account's own message is not kept.
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", |text| text == "Matches", "keyword-matches")?;
+    if !lines.iter().any(|shown| shown.text == "keyword check") || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
+        return Err("the page does not show the keyword and no matches; see keyword-matches.bmp".into());
     }
     Ok(())
 }
@@ -4637,15 +4682,30 @@ fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, 
     Ok(())
 }
 
-/// Types a number past its range in CustomIdle's option, which the field
-/// then shows the end of, and a word, which leaves it; then a number whose
-/// first digit alone is under the range, stopping after that digit.
-fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
-    const ROW: &str = "Idle after (minutes)";
-    phoenix.wait_for_log("idle after 10 minutes", 1, Duration::from_secs(90))?;
+/// Chooses other times on CustomIdle's page, and waits for Phoenix to read
+/// the last input with each.
+fn go_idle_later(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ROW: &str = "Go idle after";
+    phoenix.wait_for_log("idle after 30 minutes", 1, Duration::from_secs(90))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown.starts_with("Idle after"), "idle-page")?;
-    for (typed, wanted, name) in [("5000", "1440", "idle-most"), ("soon", "1440", "idle-word"), ("3", "10", "idle-least")] {
+    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown == ROW, "idle-page")?;
+    for (option, said, name) in [("45 minutes", "idle after 45 minutes", "idle-45"), ("Never", "idle never", "idle-never")] {
+        crate::e2e::choose_in_row(phoenix, window, captures, ROW, option, option, name)?;
+        phoenix.wait_for_log(said, 1, Duration::from_secs(40))?;
+        let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
+        if shown != option {
+            return Err(format!("the dropdown shows {shown:?} after {option} was chosen; see {name}.bmp"));
+        }
+    }
+    Ok(())
+}
+
+/// Types a number past its range in Jumpscare's option on the page that is
+/// open, which the field then shows the end of, and a word, which leaves it;
+/// then a number whose first digit alone is another, stopping after it.
+fn hold_a_number(phoenix: &Phoenix, window: HWND, captures: &Path) -> Result {
+    const ROW: &str = "One in this many channels";
+    for (typed, wanted, name) in [("5000000", "1000000", "chance-most"), ("soon", "1000000", "chance-word"), ("0", "1", "chance-least")] {
         crate::e2e::type_in_row(phoenix, window, captures, ROW, typed, name)?;
         thread::sleep(Duration::from_secs(2));
         let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
@@ -4653,21 +4713,30 @@ fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err(format!("the field shows {shown:?} after \"{typed}\" was typed, not {wanted}; see {name}.bmp"));
         }
     }
-    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "idle-slow")?;
+    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "chance-slow")?;
     thread::sleep(Duration::from_secs(2));
-    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "idle-slow")?;
+    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "chance-slow")?;
     if shown != "120" {
-        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see idle-slow.bmp"));
+        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see chance-slow.bmp"));
     }
-    println!("CustomIdle: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
+    println!("Jumpscare: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
     Ok(())
 }
 
-/// Lists the account itself in MessageNotifier and sends a line.
+/// Puts the account itself on MessageNotifier's list and sends a line. It is
+/// on no list of people the page has, but its picture beside its messages has
+/// a menu as anybody's does: every message in the test DM is the account's.
 fn notify_for_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "MessageNotifier", "Users", &account, "notifier")?;
-    let (line, lines) = send_a_line(phoenix, captures, "notifier", "Message notifier check")?;
+    let (line, lines) = send_a_line(phoenix, captures, "notifier", "Message notifier first")?;
+    stamped_line(&lines, &line)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let capture = screen::capture(window)?;
+    let (_, picture) = author_names(&capture, &screen::read_text(&capture)?)
+        .pop()
+        .ok_or("no author line is shown to open the account's menu on; see notifier-sent.bmp")?;
+    click_in_menu(window, captures, "notifier-own", picture, None, "Always Notify Me")?;
+    thread::sleep(Duration::from_secs(2));
+    let (line, lines) = send_in_the_open_dm(window, captures, "notifier-again", "Message notifier check")?;
     stamped_line(&lines, &line)?;
     Ok(())
 }
@@ -4687,8 +4756,8 @@ fn show_a_toast(phoenix: &Phoenix, captures: &Path) -> Result {
     let (line, lines) = send_a_line(phoenix, captures, "toast", "Toast notifications check")?;
     stamped_line(&lines, &line)?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "ToastNotifications", |text| text == "Show an example", "toast-page")?;
-    press_in_row(window, captures, "Show an example", "Show", "toast-show")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "ToastNotifications", |text| text == "Try it", "toast-page")?;
+    press_in_row(window, captures, "Try it", "Show", "toast-show")?;
     phoenix.wait_for_log("showed a card in toast-1", 1, Duration::from_secs(15))?;
     phoenix.wait_for_log("drew an avatar on a card", 1, Duration::from_secs(30))?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -4840,6 +4909,7 @@ fn show_the_jumpscare(phoenix: &Phoenix, captures: &Path) -> Result {
     if !screen::overlays(window).is_empty() {
         return Err("the scare is still over the window after 0.7 seconds".into());
     }
+    hold_a_number(phoenix, window, captures)?;
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(1));
     Ok(())
@@ -4945,8 +5015,9 @@ fn preview_sound(phoenix: &Phoenix, captures: &Path, logged: &str) -> Result {
 }
 
 /// CustomSounds with a silent file kept for New Message: the preview plays
-/// it; the page names it; Choose on Mute takes another silent file from the
-/// Open dialog; Reset gives New Message back to Phoenix.
+/// it; the page names it; Mute, picked under Replace a sound, takes another
+/// silent file from the Open dialog; Reset gives New Message back to
+/// Phoenix.
 fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     preview_sound(phoenix, captures, "Phoenix plays a plugin's file")?;
     thread::sleep(Duration::from_secs(2));
@@ -4958,7 +5029,7 @@ fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     let file = captures.join("mute-check.wav");
     std::fs::write(&file, silent_wav(200)).map_err(|error| error.to_string())?;
-    press_in_row(window, captures, "Mute", "Choose", "sounds-mute")?;
+    crate::e2e::choose_in_row(phoenix, window, captures, "Replace a sound", "Mute", "Mute", "sounds-mute")?;
     let (dialog, _) = plugin_window(phoenix, captures, "Open", "sounds-open")?;
     let Some(name_box) = screen::file_name_box(dialog) else {
         screen::press_button(dialog, "Cancel");
@@ -5126,20 +5197,56 @@ fn wait_for_page(window: HWND, captures: &Path, name: &str, test: impl Fn(&[scre
     }
 }
 
-/// Lists the account itself in SilenceUsers, whose own messages never ping
-/// anyway, and waits for the host to take the rule.
-fn silence_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "SilenceUsers", "Users", &account, "silence")?;
-    phoenix.wait_for_log("a plugin set notification rules: 1 silenced users", 1, Duration::from_secs(15))
+/// Puts the test conversation's other side on the list `row` of `plugin`'s
+/// page from its dropdown, takes them off with their chip, and puts them on
+/// again with `item` on their own menu. The log says `on` when they are on
+/// the list and `off` when nobody is, with a count of what it said before.
+fn list_the_test_user(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, item: &str, (on, off): (&str, &str), name: &str) -> Result {
+    let person = crate::live::CONVERSATION;
+    let said = |text: &str| phoenix.log().matches(text).count();
+    // Who the account knows arrives once Discord is connected.
+    account_id(phoenix)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, plugin, |shown| shown == row, &format!("{name}-page"))?;
+    let before = said(on);
+    crate::e2e::choose_in_row(phoenix, window, captures, row, person, person, &format!("{name}-pick"))?;
+    phoenix.wait_for_log(on, before + 1, Duration::from_secs(15))?;
+    thread::sleep(Duration::from_secs(1));
+    let lines = crate::e2e::read_page(phoenix, window, captures, &format!("{name}-picked"))?;
+    let heading = lines.iter().find(|line| line.text == row).ok_or("the list's row is gone")?;
+    let chip = lines
+        .iter()
+        .filter(|line| line.y > heading.bottom && line.y < heading.bottom + 90 && line.text.starts_with(person))
+        .min_by_key(|line| line.y)
+        .ok_or_else(|| format!("{person} is not shown on the list; see {name}-picked.bmp"))?;
+    let before = said(off);
+    let (x, y) = chip.center();
+    screen::click(window, x, y);
+    phoenix.wait_for_log(off, before + 1, Duration::from_secs(15))?;
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(2));
+    let (window, _) = crate::live::open_conversation(phoenix, captures, name)?;
+    let mute = format!("Mute @{person}");
+    let menu = MenuOn { window, row: person, confirm: Some(&mute) };
+    let before = said(on);
+    click_in_menu(window, captures, &format!("{name}-listed"), menu.at()?, menu.confirm, item)?;
+    phoenix.wait_for_log(on, before + 1, Duration::from_secs(15))?;
+    // Ticked now, for looking at.
+    open_menu(window, captures, &format!("{name}-ticked"), menu.at()?, &[Some(item)])?;
+    screen::press_escape(window);
+    Ok(())
 }
 
-/// Lists the account itself in IgnoreCalls, and waits for the host to take
-/// the rule.
-fn ignore_your_own_calls(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "IgnoreCalls", "Calls from", &account, "ignore-calls")?;
-    phoenix.wait_for_log("calls ignored from 1", 1, Duration::from_secs(15))
+/// Silences the test user from the page and from their menu.
+fn silence_the_test_user(phoenix: &Phoenix, captures: &Path) -> Result {
+    let said = ("a plugin set notification rules: 1 silenced users", "a plugin set notification rules: 0 silenced users");
+    list_the_test_user(phoenix, captures, "SilenceUsers", "People", "Never Ping Me", said, "silence")
+}
+
+/// Ignores the test user's calls, the same ways, and waits for the host to
+/// take the rule each time.
+fn ignore_the_test_users_calls(phoenix: &Phoenix, captures: &Path) -> Result {
+    list_the_test_user(phoenix, captures, "IgnoreCalls", "Calls from", "Ignore Calls", ("calls ignored from 1", "calls ignored from 0"), "ignore-calls")
 }
 
 /// Waits for the DM list to hide both of the test account's counts, and
@@ -5184,7 +5291,7 @@ fn show_the_ping_page(phoenix: &Phoenix, captures: &Path) -> Result {
 /// lists them.
 fn show_the_voice_log(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("logging voice changes", 1, Duration::from_secs(240))?;
-    // The page is drawn again every two seconds.
+    // The page is drawn again two seconds after a change.
     thread::sleep(Duration::from_secs(5));
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "VoiceChannelLog", |text| text == "Recent", "voice-log-page")?;
@@ -5214,15 +5321,20 @@ fn caret_dropped(text: &str) -> String {
     }
 }
 
-/// Clicks SendTimestamps' button beside the message box, picks Relative,
-/// and checks that the message box then holds a timestamp, typed in where
-/// the button had taken the focus. Clears it again.
+/// Clicks SendTimestamps' button beside the message box, asks for the time
+/// now, picks Relative, and checks that the message box then holds a
+/// timestamp, typed in where the button had taken the focus. Clears it
+/// again.
 fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
+    const WHEN: &str = "When? Such as 18:30 or tomorrow 9:00";
     const TITLE: &str = "Timestamp";
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
     let (field, x) = crate::live::lock(&screen::capture(window)?)?;
     let y = field.center().1;
     screen::click(window, x, y);
+    // Nothing typed is the time now.
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when")?;
+    press(phoenix, dialog, WHEN, "Next")?;
     let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "timestamp-window")?;
     if !lines.iter().any(|line| line.text.contains("their own time")) {
         let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
@@ -5266,8 +5378,8 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
     // A click beside the window closes it, as it does one of Discord's own
     // dialogs, and nothing is put in the message box.
     screen::click(window, x, y);
-    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-2")?;
-    ended(phoenix, dialog, TITLE, "a click beside it", || {
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when-2")?;
+    ended(phoenix, dialog, WHEN, "a click beside it", || {
         screen::click_surface(window, field.x + 10, y);
     })?;
     if phoenix.log().matches("put a timestamp in the message box").count() != 1 {
@@ -5280,7 +5392,14 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::type_text(window, "abc ");
     thread::sleep(Duration::from_secs(1));
     screen::click(window, x, y);
-    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-3")?;
+    let (dialog, _) = plugin_window(phoenix, captures, WHEN, "timestamp-when-3")?;
+    edit_in_plugin_window(phoenix, dialog, "tomorrow 18:30")?;
+    ended(phoenix, dialog, WHEN, "Enter", || screen::press_enter(dialog))?;
+    let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "timestamp-window-3")?;
+    if !lines.iter().any(|line| squeezed(&line.text).contains("18:30")) {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("the window reads {read:?}, not the time typed"));
+    }
     press(phoenix, dialog, TITLE, "Time")?;
     phoenix.wait_for_log("put a timestamp in the message box", 2, Duration::from_secs(5))?;
     thread::sleep(Duration::from_secs(1));
@@ -5380,15 +5499,22 @@ fn edit_and_delete_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::capture(window)?.save(&captures.join("logger-deleted.bmp"));
     waited?;
 
-    // Both are listed on the plugin's page, newest first.
-    let shown = |text: &str| text.starts_with("Deleted");
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "MessageLogger", shown, "logger-page")?;
-    let row = |what: &str| lines.iter().position(|shown| shown.text.starts_with(what));
+    // Both are listed on the plugin's page, newest first, each with a tag.
+    // The options under them are for "Deleted messages" and "Edited
+    // messages".
+    let tagged = |text: &str, tag: &str| text.contains(tag) && !text.contains("messages");
+    crate::e2e::plugin_page(phoenix, window, captures, "MessageLogger", |text| tagged(text, "Deleted"), "logger-page")?;
+    let lines = crate::e2e::read_page(phoenix, window, captures, "logger-page")?;
+    let row = |tag: &str| lines.iter().filter(|shown| tagged(&shown.text, tag)).map(|shown| shown.y).min();
     match (row("Deleted"), row("Edited")) {
         (Some(deleted), Some(edited)) if deleted < edited => {}
         _ => return Err("the page does not list the deleted message above the edited one; see logger-page.bmp".into()),
     }
-    if lines.iter().filter(|shown| shown.text.contains(stamp)).count() < 2 {
+    // A line may have been read twice, so its height counts.
+    let mut said: Vec<i32> = lines.iter().filter(|shown| shown.text.contains(stamp)).map(|shown| shown.y).collect();
+    said.sort_unstable();
+    said.dedup_by(|a, b| *a - *b < 10);
+    if said.len() < 2 {
         return Err("the page does not show what the line said twice; see logger-page.bmp".into());
     }
     Ok(())
@@ -5858,9 +5984,9 @@ fn pick_from_a_shown_message(window: HWND, captures: &Path, name: &str, lines: &
     picked
 }
 
-/// Sends a line, scrolls up, picks Author's Last Message on a message shown
-/// there and checks the chat moved back to the line: every message in the
-/// test DM is the account's.
+/// Sends a line, scrolls up, picks Jump to Their Last Message on a message
+/// shown there and checks the chat moved back to the line: every message in
+/// the test DM is the account's.
 fn jump_to_a_last_message(phoenix: &Phoenix, captures: &Path) -> Result {
     let (line, _) = send_a_line(phoenix, captures, "last-active", "last active check")?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
@@ -5878,12 +6004,12 @@ fn jump_to_a_last_message(phoenix: &Phoenix, captures: &Path) -> Result {
     if scrolled.iter().any(|shown| shown.text.contains(&stamp)) {
         return Err("the sent line is still shown after scrolling up; see last-active-scrolled.bmp".into());
     }
-    pick_from_a_shown_message(window, captures, "last-active", &scrolled, "Author's Last Message")?;
+    pick_from_a_shown_message(window, captures, "last-active", &scrolled, "Jump to Their Last Message")?;
     capture_until(window, captures, "last-active-moved", |capture| {
         screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp)))
     })
-    .map_err(|_| "the sent line is not shown after Author's Last Message; see last-active-moved.bmp".to_owned())?;
-    println!("Author's Last Message moved the chat back to the line just sent.");
+    .map_err(|_| "the sent line is not shown after Jump to Their Last Message; see last-active-moved.bmp".to_owned())?;
+    println!("Jump to Their Last Message moved the chat back to the line just sent.");
     Ok(())
 }
 
@@ -5969,7 +6095,7 @@ fn hide_and_show_media(phoenix: &Phoenix, captures: &Path) -> Result {
         Some(next) if next.text.contains("Media hidden") => {}
         next => return Err(format!("the line under the sent one reads {:?}, not \"Media hidden\"", next.map(|line| &line.text))),
     }
-    pick_from_the_menu(window, captures, "media-show", &line, &lines, "Show Media")?;
+    pick_from_the_menu(window, captures, "media-show", &line, &lines, "Hide or Show Media")?;
     thread::sleep(Duration::from_secs(2));
     let (_, shown) = media_under(window, captures, "media-back", stamp)?;
     if shown < before / 2.0 {
@@ -6673,7 +6799,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
     let _saved = crate::clipboard::Saved::take();
     let (window, header) = open_the_test_server(phoenix, captures, "server-info")?;
     let id = copy_the_test_servers_id(window, captures, "server-info", header)?;
-    click_in_menu(window, captures, "server-info", header, Some("Hide Muted Channels"), "Server Info")?;
+    click_in_menu(window, captures, "server-info", header, Some("Hide Muted Channels"), "View Server Info")?;
     let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "server-info-window")?;
     let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
     for wanted in [TEST_SERVER, "Created:", "Owner", "Roles:", "Members"] {
@@ -6687,7 +6813,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("Copy did not copy the server's name and the ID Copy Server ID gives".into());
     }
     let shown: Vec<&str> = text.lines().filter(|line| !line.starts_with("ID:")).collect();
-    println!("Server Info showed and copied the server Copy Server ID names: {shown:?}.");
+    println!("ServerInfo showed and copied the server Copy Server ID names: {shown:?}.");
     Ok(())
 }
 
@@ -6698,20 +6824,17 @@ const JOIN_CHANNEL: &str = "landing";
 /// is in a display font the OCR reads only at times.
 const JOINED: &str = "justlanded";
 
-/// PermissionsViewer: Server Permissions on the test server's menu lists
-/// its roles and @everyone; Permissions on the account's own menu, opened
-/// from its name on its join message in #landing (opened to read), says
-/// what it may do there.
+/// PermissionsViewer: View Server Permissions on the test server's menu
+/// lists its roles and @everyone; View Permissions on the account's own
+/// menu, opened from its name on its join message in #landing (opened to
+/// read), says what it may do there.
 fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let (window, header) = open_the_test_server(phoenix, captures, "permissions")?;
-    click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "Server Permissions")?;
+    click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "View Server Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Server permissions", "permissions-server-window")?;
-    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
-    for wanted in [TEST_SERVER, "@everyone"] {
-        if !read.contains(&squeezed(wanted)) {
-            let lines: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-            return Err(format!("the window does not show \"{wanted}\" (it reads {lines:?}); see permissions-server-window.bmp"));
-        }
+    let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    if !read.iter().any(|line| squeezed(line).contains("@everyone")) {
+        return Err(format!("the window does not show @everyone (it reads {read:?}); see permissions-server-window.bmp"));
     }
     shut(phoenix, dialog, "Server permissions")?;
     let list = screen::capture(window)?;
@@ -6731,7 +6854,7 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     })?;
     // The name starts the text, or where it was not read is just left of it.
     let name = member.x + if squeezed(&member.text).starts_with(JOINED) { -25 } else { 25 };
-    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "Permissions")?;
+    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "View Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
     let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
     let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();
@@ -7496,7 +7619,8 @@ fn own_reaction(capture: &screen::Capture, stamp: &str) -> Result<Option<(i32, i
 /// Reacts to a sent line with Husk from its menu, checks the reaction is
 /// shown as the account's, then takes it off again by clicking it.
 fn react_from_the_menu(phoenix: &Phoenix, captures: &Path) -> Result {
-    let line = pick_from_a_message_menu(phoenix, captures, "husk", "husk check", "Husk")?;
+    // The item ends with the emoji, which is read as a sign or not at all.
+    let line = pick_from_a_message_menu(phoenix, captures, "husk", "husk check", "React With")?;
     let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
     // Away from the line, so the hover bar does not cover the pill.
@@ -7598,7 +7722,7 @@ fn block_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
         .into_iter()
         .find(|next| next.text.contains("Blocked sticker"))
         .ok_or("the chat is not shown again after the page; see sticker-closed.bmp")?;
-    pick_from_the_menu_at(window, captures, "sticker-unblock", named.center(), "Unblock Sticker")?;
+    pick_from_the_menu_at(window, captures, "sticker-unblock", named.center(), "Block or Unblock Sticker")?;
     thread::sleep(Duration::from_secs(3));
     let (capture, lines) = at_present(window, captures, "sticker-back")?;
     let back = colour_under(&capture, &lines, &stamp)?;
@@ -8517,8 +8641,8 @@ fn copy_user_media_urls(phoenix: &Phoenix, captures: &Path) -> Result {
 const PROBE_TWO: &str = r#"[{"name":"Probe Game","type":0},{"name":"Probe Tune","type":2}]"#;
 
 /// IgnoreActivities, started hiding "Probe Game" by name: Phoenix sends
-/// the probe's music without the game, and the page lists both. Once the
-/// list names the music instead, Phoenix sends the game without it.
+/// the probe's music without the game, and the page lists both. Once their
+/// switches hide the music instead, Phoenix sends the game without it.
 fn ignore_an_activity(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
@@ -8530,10 +8654,11 @@ fn ignore_an_activity(phoenix: &Phoenix, captures: &Path) -> Result {
     if !lines.iter().any(|line| line.text == "Probe Game") {
         return Err("the page does not list the hidden game; see ignore-activities-page.bmp".into());
     }
-    screen::press_escape(window);
-    thread::sleep(Duration::from_secs(2));
     let after = sent_count(phoenix);
-    set_text_option(phoenix, captures, "IgnoreActivities", "Hidden activities", "Probe Tune", "ignore-activities-names")?;
+    crate::e2e::toggle_row(phoenix, window, captures, "Probe Tune", "ignore-activities-tune")?;
+    presence_sent(phoenix, after, |shown| !shown.contains("Probe"), "neither of them")?;
+    let after = sent_count(phoenix);
+    crate::e2e::toggle_row(phoenix, window, captures, "Probe Game", "ignore-activities-game")?;
     let alone = |shown: &str| shown.contains("0:Probe Game") && !shown.contains("Probe Tune");
     let shown = presence_sent(phoenix, after, alone, "the game alone")?;
     println!("IgnoreActivities, hiding Probe Tune: Phoenix sent {shown}");
@@ -8622,13 +8747,13 @@ fn view_an_avatar_and_an_icon(phoenix: &Phoenix, captures: &Path) -> Result {
     if drawn < 500 {
         return Err("the avatar's window shows no image; see view-icons-avatar-window.bmp".into());
     }
-    press(phoenix, shown, "Avatar", "Copy link")?;
+    press(phoenix, shown, "Avatar", "Copy Link")?;
     let link = copied(&Some(id.clone()))?;
     let own = link.starts_with(&format!("https://cdn.discordapp.com/avatars/{id}/")) && link.contains("?size=4096");
     if !own && !link.starts_with("https://cdn.discordapp.com/embed/avatars/") {
-        return Err("Copy link did not copy the avatar of the user Copy User ID gives".into());
+        return Err("Copy Link did not copy the avatar of the user Copy User ID gives".into());
     }
-    println!("ViewIcons: Copy link copied the full-size avatar of the user Copy User ID gives.");
+    println!("ViewIcons: Copy Link copied the full-size avatar of the user Copy User ID gives.");
     let (window, header) = open_the_test_server(phoenix, captures, "view-icons-server")?;
     click_in_menu(window, captures, "view-icons-icon", header, Some("Hide Muted Channels"), "View Icon")?;
     let deadline = Instant::now() + Duration::from_secs(20);

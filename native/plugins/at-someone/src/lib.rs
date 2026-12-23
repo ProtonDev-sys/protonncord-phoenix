@@ -7,13 +7,12 @@
 //! The original also lists `@someone` among the mentions Discord suggests
 //! as you type; Phoenix's suggestions are not open to plugins.
 
-use protoncord_phoenix_api::{Actions, Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::Options};
+use protoncord_phoenix_api::{Actions, Host, LogLevel, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::{edit_content, outside_code, serde_json::{self, Value}};
 use std::{
     collections::hash_map::RandomState,
-    ffi::c_void,
     hash::{BuildHasher, Hasher},
-    sync::{Arc, mpsc},
+    sync::mpsc,
     time::Duration,
 };
 
@@ -41,8 +40,9 @@ fn people(members: &str) -> Vec<u64> {
 }
 
 /// `text` with each `@someone` outside code made a mention of one of
-/// `people`, picked by `pick`.
+/// `people`, picked by `pick`: nobody twice before everybody once.
 fn mention(text: &str, people: &[u64], mut pick: impl FnMut(usize) -> usize) -> String {
+    let mut left = Vec::new();
     outside_code(text, |part| {
         let mut out = String::with_capacity(part.len());
         let mut rest = part;
@@ -53,7 +53,11 @@ fn mention(text: &str, people: &[u64], mut pick: impl FnMut(usize) -> usize) -> 
             if after.chars().next().is_some_and(char::is_alphanumeric) {
                 out.push_str(WORD);
             } else {
-                out.push_str(&format!("<@{}>", people[pick(people.len())]));
+                if left.is_empty() {
+                    left = people.to_vec();
+                }
+                let picked = left.swap_remove(pick(left.len()));
+                out.push_str(&format!("<@{picked}>"));
             }
             rest = after;
         }
@@ -84,19 +88,15 @@ fn members(host: Host, actions: Actions, channel: u64) -> Option<Vec<u64>> {
 
 struct AtSomeone {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for AtSomeone {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, &[])?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish(TITLE, DESCRIPTION)?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
+        self.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
         let (host, actions) = (self.host, self.host.actions()?);
         self.host.send_hooks()?.set(move |outgoing| {
             if outgoing.message != 0 || !outgoing.body.contains(WORD) {
@@ -125,22 +125,12 @@ impl Plugin for AtSomeone {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<AtSomeone>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: AtSomeone,
     id: "protonncord.at-someone",
     name: "AtSomeone",
     version: "0.1.0",
-    capabilities: ["send", "actions", "tasks", "settings", "storage"]
+    capabilities: ["send", "actions", "tasks", "settings"]
 }
 
 #[cfg(test)]
@@ -149,9 +139,10 @@ mod tests {
 
     #[test]
     fn each_someone_becomes_a_mention() {
-        let mut picks = [1, 0].into_iter();
-        let text = mention("hi @someone and @someone, not `@someone` or @someones", &[10, 20], |_| picks.next().unwrap());
+        let text = mention("hi @someone and @someone, not `@someone` or @someones", &[10, 20], |count| count - 1);
         assert_eq!(text, "hi <@20> and <@10>, not `@someone` or @someones");
+        // Everybody once before anybody twice.
+        assert_eq!(mention("@someone @someone @someone", &[10, 20], |_| 0), "<@10> <@20> <@10>");
     }
 
     #[test]

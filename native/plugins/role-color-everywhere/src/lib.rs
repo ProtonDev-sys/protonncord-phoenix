@@ -33,7 +33,7 @@ impl Plugin for RoleColorEverywhere {
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        const DESCRIPTION: &str = "Draws author names in their top role's colour wherever Phoenix draws them plain.";
+        const DESCRIPTION: &str = "Shows names in their top role's colour wherever Discord leaves them plain.";
         let settings = self.host.settings()?;
         settings.publish_page("RoleColorEverywhere", DESCRIPTION)?;
         let host = self.host;

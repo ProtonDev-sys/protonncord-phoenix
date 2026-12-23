@@ -1,6 +1,6 @@
 //! ExportMessages: Equicord's plugin of the same name for Phoenix. Export
-//! Message on a message's menu saves it as a text file, or as JSON, where
-//! the user chooses.
+//! Message on a message's menu saves it as a text file, with the links of
+//! what is attached to it, or as JSON, where the user chooses.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status,
@@ -13,7 +13,8 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "export";
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("json", "As JSON", "", false),
+    // It was a switch, "As JSON", whose saved value still picks the format.
+    Opt::choice("json", "Format", "", &["Text", "JSON"], "Text"),
 ];
 
 /// `2026-12-05T02:52:13.123Z` as `2026-12-05 02:52:13 UTC`.
@@ -45,7 +46,16 @@ fn export(message: &Value, json: bool) -> Option<(String, String)> {
         return Some((format!("message-{id}-{date}.json"), text));
     }
     let content = message["content"].as_str()?;
-    let text = format!("[{}] {}: {content}\n", shown_time(timestamp), author_name(message));
+    let mut text = format!("[{}] {}: {content}\n", shown_time(timestamp), author_name(message));
+    let listed = |key: &str| message[key].as_array().into_iter().flatten();
+    for attachment in listed("attachments") {
+        if let (Some(name), Some(url)) = (attachment["filename"].as_str(), attachment["url"].as_str()) {
+            text.push_str(&format!("Attachment: {name} {url}\n"));
+        }
+    }
+    for name in listed("stickers").filter_map(|sticker| sticker["name"].as_str()) {
+        text.push_str(&format!("Sticker: {name}\n"));
+    }
     Some((format!("message-{id}-{date}.txt"), text))
 }
 
@@ -60,7 +70,7 @@ impl Shared {
             return;
         }
         let Some(message) = clicked_message(click.target) else { return };
-        let Some((name, text)) = export(&Value::Object(message), self.options.on("json")) else {
+        let Some((name, text)) = export(&Value::Object(message), self.options.text("json") == "JSON") else {
             self.host.log(LogLevel::WARN, "the message has no text to export");
             return;
         };
@@ -143,6 +153,16 @@ mod tests {
         assert_eq!(text, "[2026-12-05 02:52:13 UTC] Ann (ann): hello **there**\n");
         let (_, text) = export(&message(None), false).unwrap();
         assert!(text.contains("] ann: hello"));
+    }
+
+    #[test]
+    fn what_is_attached_is_listed_after_the_text() {
+        let mut message = message(None);
+        message["attachments"] = json!([{"id": "5", "filename": "a b.png", "url": "https://cdn.discordapp.com/a_b.png?ex=1"}, {"id": "6"}]);
+        message["stickers"] = json!([{"id": "7", "name": "Wave"}]);
+        let (_, text) = export(&message, false).unwrap();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines, ["Attachment: a b.png https://cdn.discordapp.com/a_b.png?ex=1", "Sticker: Wave"]);
     }
 
     #[test]

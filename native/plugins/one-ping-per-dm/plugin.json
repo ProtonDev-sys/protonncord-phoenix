@@ -15,7 +15,6 @@
     "title": "OnePingPerDM",
     "description": "A DM pings once until you read it.",
     "items": [
-      {"kind": "section", "title": "Ping once in"},
       {"kind": "switch", "id": "dms", "title": "DMs", "checked": true},
       {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": true}
     ]

@@ -15,8 +15,7 @@
     "title": "SilenceUsers",
     "description": "Messages from these users never ping you.",
     "items": [
-      {"kind": "section", "title": "Silence"},
-      {"kind": "input", "id": "users", "title": "Users", "hint": "User IDs"}
+      {"kind": "input", "id": "users", "title": "People", "shape": "people", "menu": "Never Ping Me"}
     ]
   }
 }

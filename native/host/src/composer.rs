@@ -283,6 +283,11 @@ thread_local! {
     static CURRENT_CHANNEL: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+/// The conversation whose message box is being drawn on this thread.
+pub(crate) fn drawing() -> Option<u64> {
+    CURRENT_CHANNEL.with(Cell::get)
+}
+
 pub(crate) struct FoundSites {
     pub(crate) render: Site,
     pub(crate) when_apps: Site,

@@ -655,10 +655,43 @@ unsafe extern "C" fn messaging_recipients(
     capacity: usize,
     required: *mut usize,
 ) -> Status {
+    // SAFETY: the plugin's own pointers, as the call takes them.
+    unsafe { members(None, channel, group, ids, capacity, required) }
+}
+
+unsafe extern "C" fn messaging_recipients_as(
+    _: *mut c_void,
+    account: u64,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    // SAFETY: the plugin's own pointers, as the call takes them.
+    unsafe { members(Some(account), channel, group, ids, capacity, required) }
+}
+
+/// Asks for a conversation's members, as `account` if one is named.
+///
+/// # Safety
+/// Each pointer that is not null is valid for what the call writes there.
+unsafe fn members(
+    account: Option<u64>,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
     if group.is_null() || required.is_null() || (ids.is_null() && capacity != 0) {
         return INVALID_ARGUMENT;
     }
-    let Ok(reply) = ask(host::MESSAGING_RECIPIENTS, |request| {
+    let method = if account.is_some() { host::MESSAGING_RECIPIENTS_AS } else { host::MESSAGING_RECIPIENTS };
+    let Ok(reply) = ask(method, |request| {
+        if let Some(account) = account {
+            request.u64(account);
+        }
         request.u64(channel).u64(capacity as u64);
     }) else {
         return ERROR;
@@ -737,6 +770,24 @@ unsafe extern "C" fn messaging_set_file_sealer(_: *mut c_void, seal: Option<Seal
     register(host::MESSAGING_SET_FILE_SEALER, seal.map(|call| call as usize), user)
 }
 
+unsafe extern "C" fn messaging_set_file_preparer(
+    _: *mut c_void,
+    prepare: Option<SealFilesFn>,
+    finish: Option<EditFn>,
+    user: *mut c_void,
+) -> Status {
+    status(host::MESSAGING_SET_FILE_PREPARER, |request| {
+        request
+            .u64(prepare.map_or(0, |call| call as usize as u64))
+            .u64(finish.map_or(0, |call| call as usize as u64))
+            .u64(user as u64);
+    })
+}
+
+unsafe extern "C" fn messaging_set_edit_sealer(_: *mut c_void, seal: Option<SealEditFn>, user: *mut c_void) -> Status {
+    register(host::MESSAGING_SET_EDIT_SEALER, seal.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn messaging_set_forwarder(_: *mut c_void, forward: Option<ForwardFn>, user: *mut c_void) -> Status {
     register(host::MESSAGING_SET_FORWARDER, forward.map(|call| call as usize), user)
 }
@@ -760,6 +811,14 @@ unsafe extern "C" fn messaging_post(_: *mut c_void, channel: u64, message: PcStr
     let message = check!(unsafe { text(message) });
     status(host::MESSAGING_POST, |request| {
         request.u64(channel).str(message);
+    })
+}
+
+unsafe extern "C" fn messaging_post_as(_: *mut c_void, account: u64, channel: u64, message: PcStr) -> Status {
+    // SAFETY: the plugin lends the message for this call.
+    let message = check!(unsafe { text(message) });
+    status(host::MESSAGING_POST_AS, |request| {
+        request.u64(account).u64(channel).str(message);
     })
 }
 
@@ -838,6 +897,46 @@ unsafe extern "C" fn messaging_channel_info(_: *mut c_void, channel: u64, sink: 
         written(
             ask(host::MESSAGING_CHANNEL_INFO, |request| {
                 request.u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn messaging_channel_info_as(
+    _: *mut c_void,
+    account: u64,
+    channel: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::MESSAGING_CHANNEL_INFO_AS, |request| {
+                request.u64(account).u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn messaging_attachments(
+    _: *mut c_void,
+    channel: u64,
+    message: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::MESSAGING_ATTACHMENTS, |request| {
+                request.u64(channel).u64(message);
             }),
             sink,
         )
@@ -2602,6 +2701,12 @@ static TABLES: Tables = Tables {
         discard_opened: messaging_discard_opened,
         reproject: messaging_reproject,
         set_notification_preview: messaging_set_notification_preview,
+        recipients_as: messaging_recipients_as,
+        channel_info_as: messaging_channel_info_as,
+        post_as: messaging_post_as,
+        attachments: messaging_attachments,
+        set_file_preparer: messaging_set_file_preparer,
+        set_edit_sealer: messaging_set_edit_sealer,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,
@@ -3332,6 +3437,27 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                     account,
                     destination,
                     PcStr::from_borrowed(source),
+                    &name_sink,
+                    &blob_sink,
+                )
+            };
+            reply.u8(done);
+            names.reply(reply);
+            blobs.reply(reply);
+        }
+        plugin::SEAL_EDIT => {
+            let (seal, user) = (call.u64()?, call.u64()?);
+            let (account, channel, message, text) = (call.u64()?, call.u64()?, call.u64()?, call.str()?);
+            let (mut names, mut blobs) = (Written::default(), Written::default());
+            let (name_sink, blob_sink) = (names.text_sink(), blobs.bytes_sink());
+            // SAFETY: as for a task; everything lent lives for the call.
+            let done = unsafe {
+                transmute::<usize, SealEditFn>(seal as usize)(
+                    user as *mut c_void,
+                    account,
+                    channel,
+                    message,
+                    PcStr::from_borrowed(text),
                     &name_sink,
                     &blob_sink,
                 )

@@ -24,7 +24,7 @@ use std::sync::{
 };
 
 /// `cmp r64, 0x7d1; setb cl`: is the limit Nitro's or less.
-const LIMIT_TEST: Pattern = Pattern::new("48 81 ?? D1 07 00 00 0F 92 C1");
+pub(crate) const LIMIT_TEST: Pattern = Pattern::new("48 81 ?? D1 07 00 00 0F 92 C1");
 /// `mov cl, 2`: the tag of a text that fits.
 const FITS: [u8; 2] = [0xb1, 0x02];
 /// `mov byte ptr [rsi + 0x10], cl`: the tag written.
@@ -66,7 +66,8 @@ fn is_check(image: &Image, start: usize) -> bool {
         })
 }
 
-fn find(image: &Image) -> Vec<Site> {
+/// The one length check.
+pub(crate) fn length_check(image: &Image) -> Site {
     let mut found: Vec<usize> = image
         .scan(LIMIT_TEST)
         .into_iter()
@@ -75,10 +76,14 @@ fn find(image: &Image) -> Vec<Site> {
         .collect();
     found.sort_unstable();
     found.dedup();
-    vec![match found[..] {
+    match found[..] {
         [one] => Ok(one),
         _ => Err(format!("found {} message length checks, not 1", found.len())),
-    }]
+    }
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    vec![length_check(image)]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
@@ -92,14 +97,15 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature.
     unsafe {
-        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(length_check, 4))?;
+        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(checked_length, 4))?;
         let _ = ORIGINAL.set(std::mem::transmute::<usize, Check>(original));
     }
     Ok(())
 }
 
-unsafe extern "C" fn length_check(out: usize, state: usize, text: usize, len: usize) -> usize {
+unsafe extern "C" fn checked_length(out: usize, state: usize, text: usize, len: usize) -> usize {
     let original = ORIGINAL.get().expect("installed before use");
+    let _ = std::panic::catch_unwind(|| crate::send_wait::checked(text, len));
     // SAFETY: forwards Phoenix's own arguments.
     let result = unsafe { original(out, state, text, len) };
     if ON.load(Ordering::Acquire) {

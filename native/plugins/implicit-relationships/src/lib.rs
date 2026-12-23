@@ -11,19 +11,33 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::Named;
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 const TITLE: &str = "ImplicitRelationships";
 const DESCRIPTION: &str = "Lists the people you have a DM with who are not your friends.";
-/// The most people the page lists; the rest are counted.
-const MOST: usize = 50;
+const HEADING: &str = "Not your friends";
+/// The most people the page lists; the rest are counted. A page has at most
+/// 256 rows.
+const MOST: usize = 240;
+/// How often the lists are looked at again for a DM that started: that
+/// comes with no event of its own.
+const AGAIN: Duration = Duration::from_secs(300);
 
 /// Someone listed: their name and username.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Person {
     name: String,
     username: String,
+}
+
+impl Person {
+    /// `Ann · @ann1`, or the name alone where the username is the same.
+    fn line(&self) -> String {
+        if self.username.is_empty() || self.username == self.name { self.name.clone() } else { format!("{} · @{}", self.name, self.username) }
+    }
 }
 
 /// The other people of the account's DMs who are not friends, have no
@@ -52,38 +66,42 @@ fn implicit(users: &[Named], channels: &[Named], lookup: impl Fn(u64) -> Option<
 
 struct Shared {
     host: Host,
-    /// What the page shows now, so it is published only when it changes.
-    shown: Mutex<Option<Vec<Person>>>,
+    /// The lists the page was last made of, hashed: while they are the same
+    /// so is the page.
+    read: Mutex<Option<u64>>,
 }
 
 impl Shared {
     fn update(&self) -> Result<(), Status> {
         let events = self.host.events()?;
-        let users = Named::parse_list(&events.list(NAMED_USER)?);
-        let channels = Named::parse_list(&events.list(NAMED_CHANNEL)?);
-        let people = implicit(&users, &channels, |user| events.lookup(NAMED_USER, user).ok().and_then(|found| Named::parse(&found)));
-        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        if shown.as_ref() == Some(&people) {
+        let (users, channels) = (events.list(NAMED_USER)?, events.list(NAMED_CHANNEL)?);
+        let mut hasher = DefaultHasher::new();
+        (&users, &channels).hash(&mut hasher);
+        let read = Some(hasher.finish());
+        if *self.read.lock().unwrap_or_else(PoisonError::into_inner) == read {
             return Ok(());
         }
-        let count = people.len();
-        let lines: Vec<(String, String)> =
-            people.iter().take(MOST).map(|person| (person.name.clone(), person.username.clone())).collect();
-        let heading = match count {
-            0 => "No one: everyone you have a DM with is a friend".to_owned(),
+        let (users, channels) = (Named::parse_list(&users), Named::parse_list(&channels));
+        let people = implicit(&users, &channels, |user| events.lookup(NAMED_USER, user).ok().and_then(|found| Named::parse(&found)));
+        let mut lines = vec![match people.len() {
+            0 => "Everyone you have a DM with is a friend".to_owned(),
             1 => "1 person".to_owned(),
             count => format!("{count} people"),
-        };
-        let more = (count > MOST).then(|| format!("and {} more", count - MOST));
-        let mut items = vec![SettingsItem::Section { title: "Not your friends", subtitle: &heading }];
-        items.extend(lines.iter().map(|(name, username)| SettingsItem::Text { title: name, subtitle: username }));
-        if let Some(more) = &more {
-            items.push(SettingsItem::Text { title: more, subtitle: "" });
+        }];
+        lines.extend(people.iter().take(MOST).map(Person::line));
+        if people.len() > MOST {
+            lines.push(format!("And {} more", people.len() - MOST));
         }
-        self.host.settings()?.set_items(&items)?;
-        self.host.log(LogLevel::INFO, &format!("listed {count} people who are not friends"));
-        *shown = Some(people);
+        self.publish(&lines)?;
+        self.host.log(LogLevel::INFO, &format!("listed {} people who are not friends", people.len()));
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = read;
         Ok(())
+    }
+
+    fn publish(&self, lines: &[String]) -> Result<(), Status> {
+        let mut items = vec![SettingsItem::Section { title: HEADING, subtitle: "" }];
+        items.extend(lines.iter().map(|line| SettingsItem::Text { title: line, subtitle: "" }));
+        self.host.settings()?.set_items(&items)
     }
 }
 
@@ -94,14 +112,14 @@ struct ImplicitRelationships {
 
 impl Plugin for ImplicitRelationships {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { shared: Arc::new(Shared { host, shown: Mutex::new(None) }), timer: None })
+        Ok(Self { shared: Arc::new(Shared { host, read: Mutex::new(None) }), timer: None })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let host = self.shared.host;
         let settings = host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: "Waiting for Discord to connect", subtitle: "" }])?;
+        self.shared.publish(&["Waiting for Discord to connect".to_owned()])?;
         let shared = Arc::clone(&self.shared);
         let kinds = event_bit(EVENT_READY)
             | event_bit(EVENT_RELATIONSHIP_ADD)
@@ -112,11 +130,8 @@ impl Plugin for ImplicitRelationships {
                 shared.host.log(LogLevel::WARN, &format!("could not list who is not a friend: {status}"));
             }
         })?;
-        // A DM that starts while Discord runs comes with no event of its
-        // own, so the list is read again every minute.
         let shared = Arc::clone(&self.shared);
-        let minute = std::time::Duration::from_secs(60);
-        self.timer = Some(host.tasks()?.every(minute, minute, move || {
+        self.timer = Some(host.tasks()?.every(AGAIN, AGAIN, move || {
             let _ = shared.update();
             TimerAction::Continue
         })?);
@@ -175,6 +190,14 @@ mod tests {
                 Person { name: "Ed".into(), username: "ed".into() }
             ]
         );
+    }
+
+    #[test]
+    fn a_username_is_said_where_it_is_not_the_name() {
+        let line = |name: &str, username: &str| Person { name: name.into(), username: username.into() }.line();
+        assert_eq!(line("Ed", "ed1"), "Ed · @ed1");
+        assert_eq!(line("ed", "ed"), "ed");
+        assert_eq!(line("User 9", ""), "User 9");
     }
 
     #[test]

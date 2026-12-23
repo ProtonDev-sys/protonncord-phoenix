@@ -25,6 +25,7 @@ use std::{
 
 mod editor;
 mod lit;
+mod shaped;
 
 /// `gpui::SharedString`: a tagged `&'static str` or `Arc<str>`.
 #[repr(C)]
@@ -1079,6 +1080,31 @@ enum Action {
     Slide {
         key: &'static str,
     },
+    /// Opens the picker of a plugin's colour field, or closes it.
+    PickField {
+        key: &'static str,
+    },
+    /// Puts `id` on the list a plugin's field holds, or takes it off.
+    List {
+        key: &'static str,
+        id: u64,
+        on: bool,
+    },
+    /// Has a plugin's field name another font, or none.
+    TakeFont {
+        key: &'static str,
+        name: String,
+    },
+    /// Takes a row out of the table a plugin's field holds.
+    DropRow {
+        key: &'static str,
+        row: usize,
+    },
+    /// Shows another page of a long table.
+    TurnTable {
+        key: &'static str,
+        page: usize,
+    },
     /// A colour's swatch: its sliders open under it, or close.
     PickColour {
         path: &'static str,
@@ -1438,6 +1464,31 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 super::slider::clicked(key, x);
             }
         }
+        Some(Action::PickField { key }) => {
+            super::field::blur();
+            close_select();
+            super::shaped::pick(key);
+            super::native::redraw_once_made();
+        }
+        Some(Action::List { key, id, on }) => {
+            super::field::blur();
+            close_select();
+            super::shaped::list(key, id, on);
+        }
+        Some(Action::TakeFont { key, name }) => {
+            super::field::blur();
+            close_select();
+            super::shaped::take_font(key, &name);
+        }
+        Some(Action::DropRow { key, row }) => {
+            super::field::blur();
+            close_select();
+            super::shaped::drop_row(key, row);
+        }
+        Some(Action::TurnTable { key, page }) => {
+            super::field::blur();
+            super::shaped::turn(key, page);
+        }
         Some(Action::PickColour { path }) => {
             super::field::blur();
             close_select();
@@ -1662,6 +1713,10 @@ mod tests {
         assert_eq!(plugin_line(&plugin), "It stopped.");
         assert_eq!(plugin_problem(&plugin).map(|(title, line, _)| (title, line)), Some(("Stopped", "It stopped.".to_owned())));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Stopped"));
+        plugin.error = Some("Not available on this Discord build: Expand roles".into());
+        assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Needs an update"));
+        assert_eq!(plugin_line(&plugin), plugin.description);
+        assert!(plugin_problem(&plugin).is_some_and(|(_, line, _)| line.contains(": Expand roles.")));
     }
 
     #[test]
@@ -3025,15 +3080,21 @@ fn asks(plugin: &PluginReport) -> bool {
 /// wrong, or else what it is.
 fn plugin_line(plugin: &PluginReport) -> String {
     match (&plugin.error, plugin.state) {
-        (Some(error), "failed" | "faulted") => sentence(error),
+        (Some(error), "failed" | "faulted") if crate::plugins::not_here(error).is_none() => sentence(error),
         _ => plugin.description.clone(),
     }
+}
+
+/// What a plugin that is not running needs and this Discord build lacks.
+fn lacks(plugin: &PluginReport) -> Option<&str> {
+    plugin.error.as_deref().and_then(crate::plugins::not_here)
 }
 
 /// What a plugin's row says of one that is not simply on or off, and the
 /// colour it says it in.
 fn plugin_flag(plugin: &PluginReport) -> Option<(&'static str, [u32; 4])> {
     match plugin.state {
+        "failed" if lacks(plugin).is_some() => Some(("Needs an update", tone::waiting())),
         "faulted" | "failed" => Some(("Stopped", tone::problem())),
         "restart required" => Some(("Restart Discord", tone::waiting())),
         "needs approval" if !plugin.permissions.is_empty() => Some(("Needs approval", tone::waiting())),
@@ -3047,6 +3108,12 @@ fn plugin_flag(plugin: &PluginReport) -> Option<(&'static str, [u32; 4])> {
 /// did, and the colour it is said in. Nothing of one that is simply on or
 /// off: its switch, on the Plugins page, says that.
 fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 4])> {
+    if plugin.state == "failed"
+        && let Some(what) = lacks(plugin)
+    {
+        let line = format!("Discord changed what it works with: {what}. An update of ProtonnCord brings it back.");
+        return Some(("Needs an update", line, tone::waiting()));
+    }
     match plugin.state {
         "faulted" | "failed" => Some(("Stopped", plugin.error.clone().unwrap_or_default(), tone::problem())),
         "restart required" => Some(("Restart Discord to turn it on", String::new(), tone::waiting())),
@@ -3204,7 +3271,7 @@ fn fold_head(ui: &Builders, id: &str, title: &str, subtitle: &str, action: Actio
 
 /// A plugin: its name and switch over what it does. All of it opens its
 /// page, but for the switch; one that is on and has something to set says
-/// so with a button.
+/// so with a gear.
 fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize, lit: bool) -> Div {
     const PADDING: f32 = 10.0;
     /// A tile's height with a line about the plugin, and with two. Side by
@@ -3238,13 +3305,17 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize, lit: bool) 
     let id = intern(&plugin.id);
     let page = Action::Show(if waits(plugin) { Page::Review(id) } else { Page::Extension(id) });
     let (tile, pressed) = ui.pressable(tile, tile_width, &format!("protonncord-plugin-open-{}", plugin.id), name, page.clone());
-    // Where a tile cannot be pressed, the button is the way to the page.
-    let settings = (!pressed || plugin.enabled && has_settings(plugin))
-        .then(|| ui.chip(&format!("protonncord-plugin-settings-{}", plugin.id), "Settings", false, page));
-    // Three columns leave a name no room beside the Settings button, so
-    // there the button goes under the description.
+    // Where a tile cannot be pressed, the gear is the way to the page. It
+    // does what the tile does, which lights as a whole, so it does not
+    // light by itself.
+    let settings = (!pressed || plugin.enabled && has_settings(plugin)).then(|| {
+        let gear = intern(&format!("protonncord-plugin-settings-{}", plugin.id));
+        ui.icon_in(gear, "Settings", "Settings", tone::muted(), page, |_| {})
+    });
+    // Three columns leave a name no room beside the gear, so there it goes
+    // under the description.
     let below = columns == 3;
-    let title = fitted(name, tile_width - 22.0 - 62.0 - if below || settings.is_none() { 0.0 } else { 80.0 });
+    let title = fitted(name, tile_width - 22.0 - 62.0 - if below || settings.is_none() { 0.0 } else { 38.0 });
     // One line: a name that would still wrap is cut off, not drawn over
     // the description.
     let heading = ui.words(&title, "");
@@ -3283,7 +3354,7 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize, lit: bool) 
     let tag = flag.map(|(label, colour)| ui.tag(label, soft(colour)));
     match (tag, settings) {
         (Some(tag), None) => tile = ui.child(tile, ui.child(ui.row(0.0), tag)),
-        // The tag at the start, the button under the switch.
+        // The tag at the start, the gear under the switch.
         (tag, Some(button)) => {
             let start = tag.unwrap_or_else(|| ui.div());
             tile = ui.child(tile, ui.foot(ui.child(ui.child(ui.row(8.0), start), button)));
@@ -3308,11 +3379,11 @@ fn soft(colour: [u32; 4]) -> [u32; 4] {
     [colour[0], colour[1], colour[2], 0.22f32.to_bits()]
 }
 
-/// A row of a plugin's page or menu. Where the plugin is not `running`, a
-/// row's button is left out: there is nothing to press it for. Its
-/// switches and choices stay, and are kept for the plugin.
-fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem, running: bool) -> Div {
+/// A row of a plugin's page or menu.
+fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem) -> Div {
     use super::PageItem;
+    let named = item.with_names();
+    let item: &PageItem = &named;
     let action = |id: &str| Action::PluginItem {
         plugin,
         channel,
@@ -3326,7 +3397,6 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
     match item {
         PageItem::Section { title, subtitle } => ui.words(title, subtitle),
         PageItem::Text { title, subtitle, look } => ui.tagged(title, subtitle, &look.tag),
-        PageItem::Button { title, subtitle, .. } if !running => ui.words(title, subtitle),
         PageItem::Button { id, title, subtitle, label, .. } => {
             ui.action_row(&format!("{prefix}-{id}"), title, subtitle, label, action(id))
         }
@@ -3335,15 +3405,13 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
             ui.fill(&words);
             ui.child(ui.child(ui.row(16.0), words), ui.toggle(&format!("{prefix}-{id}"), *checked, action(id)))
         }
-        // With nobody to send it to, an input says what it holds.
-        PageItem::Input { title, subtitle, value, secret, look, .. } if !running => match value.as_str() {
-            _ if look.search => ui.small(&look.hint),
-            value => ui.words(title, if value.is_empty() || *secret { subtitle } else { value }),
-        },
         // A field and a dropdown stand beside their words, as a switch does;
         // a field with none is as wide as the page.
         PageItem::Input { id, title, subtitle, secret, look, .. } => {
             let key = intern(&super::input_key(plugin, channel, id));
+            if let Some(row) = shaped::row(ui, key, channel, title, subtitle, look) {
+                return row;
+            }
             let hint = match look.hint.as_str() {
                 "" if look.search => "Search",
                 "" if *secret => "Paste it here",
@@ -3449,11 +3517,11 @@ fn folds(items: &[super::PageItem]) -> Vec<(&super::PageItem, &[super::PageItem]
 
 /// The rows of a card of a plugin's page or menu: each of `items`, those
 /// folded under another only while it is open.
-fn page_rows(ui: &Builders, plugin: &'static str, channel: u64, items: &[super::PageItem], running: bool) -> Vec<Div> {
+fn page_rows(ui: &Builders, plugin: &'static str, channel: u64, items: &[super::PageItem]) -> Vec<Div> {
     folds(items)
         .into_iter()
         .map(|(item, under)| {
-            if under.is_empty() { page_item(ui, plugin, channel, item, running) } else { folding_row(ui, plugin, channel, item, under, running) }
+            if under.is_empty() { page_item(ui, plugin, channel, item) } else { folding_row(ui, plugin, channel, item, under) }
         })
         .collect()
 }
@@ -3461,9 +3529,11 @@ fn page_rows(ui: &Builders, plugin: &'static str, channel: u64, items: &[super::
 /// A row that `under` folds away beneath: its title is a button that opens
 /// and closes them, beside its own control. Open, they stand in a panel of
 /// their own under it.
-fn folding_row(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem, under: &[super::PageItem], running: bool) -> Div {
+fn folding_row(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem, under: &[super::PageItem]) -> Div {
     use super::PageItem;
     let row = open_row(plugin, channel, item);
+    let named = item.with_names();
+    let item: &PageItem = &named;
     let open = is_unfolded(&row);
     let id = format!("protonncord-fold-{plugin}-{channel}-{}", row.2);
     let (title, subtitle, tag) = match item {
@@ -3482,7 +3552,7 @@ fn folding_row(ui: &Builders, plugin: &'static str, channel: u64, item: &super::
     let send = |id: &str| Action::PluginItem { plugin, channel, item: id.to_owned() };
     let line = match item {
         PageItem::Switch { id: own, checked, .. } => ui.child(line, ui.toggle(&format!("{id}-switch"), *checked, send(own))),
-        PageItem::Button { id: own, label, .. } if running => {
+        PageItem::Button { id: own, label, .. } => {
             let button = ui.button(&format!("{id}-button"), label, send(own));
             ui.child(line, ui.child_button(ui.map(ui.flex, ui.div()), button))
         }
@@ -3495,7 +3565,7 @@ fn folding_row(ui: &Builders, plugin: &'static str, channel: u64, item: &super::
     ui.set_edges(&panel, ui.found.corner_radii, 8.0);
     ui.set_edges(&panel, ui.found.padding, 12.0);
     ui.paint(&panel, hsla(0.0, 0.0, 0.5, 0.075));
-    let rows = under.iter().map(|item| page_item(ui, plugin, channel, item, running)).collect();
+    let rows = under.iter().map(|item| page_item(ui, plugin, channel, item)).collect();
     ui.child(ui.child(ui.column(10.0), line), lined(ui, panel, rows))
 }
 
@@ -4000,10 +4070,12 @@ fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) 
 /// what it is allowed. One that has still to be allowed anything shows that
 /// alone, with the button that turns it on where its switch will be.
 fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog, selected: Page) -> Rows {
-    let (page, running) = match super::shown_page(id) {
-        Some((page, running)) => (Some(page), running),
-        None => (None, false),
-    };
+    let page = super::shown_page(id).map(|(page, running)| {
+        if !running {
+            super::fill_inputs(id, &page.items);
+        }
+        page
+    });
     let plugin = catalog.plugins.iter().find(|plugin| plugin.id == id && plugin.name.is_some());
     let title = page.as_ref().map(|page| page.title.clone()).or_else(|| plugin.map(plugin_name)).unwrap_or_else(|| id.to_owned());
     let top = page_top(ui, "protonncord-plugin-settings-back", Page::Plugins, &title);
@@ -4040,7 +4112,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
     let shortcuts = if review { Vec::new() } else { crate::shortcuts::listed(id) };
     let alone = settings.is_none() && shortcuts.is_empty();
     for (heading, rows) in settings.iter().flat_map(|page| groups(&page.items, true)) {
-        root = root.with(plugin_section(ui, heading, page_rows(ui, id, 0, rows, running)));
+        root = root.with(plugin_section(ui, heading, page_rows(ui, id, 0, rows)));
     }
     // The keys it has, while it runs: what each does beside its chord.
     if !shortcuts.is_empty() {
@@ -4551,7 +4623,7 @@ fn composer_dialog(
     );
     let panel = ui.child(panel, ui.header(title, subtitle, close));
     for (heading, group) in groups(items, false) {
-        let group = page_rows(ui, plugin_id, channel, group, true);
+        let group = page_rows(ui, plugin_id, channel, group);
         rows = ui.child(rows, section(ui, heading, group));
     }
     let panel = ui.child(panel, rows);

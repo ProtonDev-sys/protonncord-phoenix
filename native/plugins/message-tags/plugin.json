@@ -15,7 +15,7 @@
     "title": "MessageTags",
     "description": "Saves messages as tags, each sent with a slash command of its own.",
     "items": [
-      {"kind": "text", "title": "No tags yet", "subtitle": "Create one with /tags-create"}
+      {"kind": "input", "id": "tags", "title": "", "value": "", "shape": "table Name|Message"}
     ]
   }
 }

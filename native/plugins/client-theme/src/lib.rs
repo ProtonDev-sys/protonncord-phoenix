@@ -6,24 +6,14 @@
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, Row},
+    options::{Opt, Options},
 };
 use protonncord_plugin_kit::serde_json::{Map, Value, json};
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Colour", ""),
-    Opt::text("colour", "Colour", "", "#313338"),
-];
-
-/// Ready-made colours, as buttons after the option.
-const PRESETS: &[(&str, &str)] = &[
-    ("Discord", "#313338"),
-    ("Midnight blue", "#1a2238"),
-    ("Forest", "#1f2b22"),
-    ("Plum", "#2b1f33"),
-    ("Paper", "#f4f1ea"),
-];
+/// A midnight blue at first, which shows that the plugin is on: Discord's
+/// own grey would change nothing.
+const OPTIONS: &[Opt] = &[Opt::colour("colour", "Colour", "", "#1a2238")];
 
 /// Phoenix's surface tokens with their lightness in its dark and light
 /// themes, from Phoenix's built-in themes.
@@ -130,31 +120,13 @@ impl ClientTheme {
     fn apply(&self) {
         let colour = self.options.text("colour");
         let result = layer(&colour).and_then(|layer| {
-            let theme = self.host.theme().map_err(|_| "Phoenix's themes are not available".to_owned())?;
-            theme.set_layer(&layer).map_err(|_| "Phoenix did not take the colour".to_owned())
+            let theme = self.host.theme().map_err(|_| "Discord's themes are not available".to_owned())?;
+            theme.set_layer(&layer).map_err(|_| "Discord did not take the colour".to_owned())
         });
         self.options.set_notice(result.err().as_deref().unwrap_or(""));
     }
 
-    fn presets(&self) {
-        let rows = std::iter::once(Row::Section { title: "Ready-made".into(), subtitle: String::new() })
-            .chain(PRESETS.iter().map(|&(name, colour)| Row::Button {
-                id: format!("preset.{colour}"),
-                title: name.into(),
-                subtitle: colour.into(),
-                label: "Use".into(),
-            }))
-            .collect();
-        let _ = self.options.set_extra(rows);
-    }
-
     fn event(&self, id: &str, value: u8) {
-        if let Some(colour) = id.strip_prefix("preset.") {
-            if self.options.set_text("colour", colour).unwrap_or(false) {
-                self.apply();
-            }
-            return;
-        }
         if self.options.handle(id, value).unwrap_or(false) {
             self.apply();
         }
@@ -168,7 +140,6 @@ impl Plugin for ClientTheme {
 
     fn start(&mut self) -> Result<(), Status> {
         self.options.publish("ClientTheme", "One colour tints the whole client.")?;
-        self.presets();
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

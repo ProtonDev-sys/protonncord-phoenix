@@ -11,10 +11,10 @@ use protoncord_phoenix_api::{
 use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "SecretRingTone";
-const DESCRIPTION: &str = "Incoming calls always ring with Discord's secret ringtone.";
-const OPTIONS: &[Opt] = &[
-    Opt::switch("snow", "Snow Halation", "", false),
-];
+const DESCRIPTION: &str = "Incoming calls always ring with one of Discord's secret ringtones.";
+const SNOW: &str = "Snow Halation";
+// The ID is from when it was a switch.
+const OPTIONS: &[Opt] = &[Opt::choice("snow", "Ringtone", "", &["Beat", SNOW], "Beat")];
 const RINGING: &str = "call_ringing";
 
 /// Phoenix's sound played for an incoming call.
@@ -29,7 +29,7 @@ struct SecretRingTone {
 
 impl SecretRingTone {
     fn ring(&self) -> Result<(), Status> {
-        self.host.audio()?.use_sound(RINGING, ringtone(self.options.on("snow")))
+        self.host.audio()?.use_sound(RINGING, ringtone(self.options.text("snow") == SNOW))
     }
 }
 
@@ -53,8 +53,9 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         let plugin = unsafe { &*user.cast::<SecretRingTone>() };
         if let Ok(id) = unsafe { id.as_str() }
             && plugin.options.handle(id, value) == Ok(true)
+            && plugin.ring().is_err()
         {
-            let _ = plugin.ring();
+            plugin.options.set_notice("Could not change the ringtone.");
         }
     });
 }

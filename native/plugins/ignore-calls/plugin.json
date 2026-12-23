@@ -15,8 +15,7 @@
     "title": "IgnoreCalls",
     "description": "Calls from these people or conversations never ring.",
     "items": [
-      {"kind": "section", "title": "Ignore"},
-      {"kind": "input", "id": "ids", "title": "Calls from", "hint": "User or DM IDs"}
+      {"kind": "input", "id": "ids", "title": "Calls from", "shape": "people chats", "menu": "Ignore Calls"}
     ]
   }
 }

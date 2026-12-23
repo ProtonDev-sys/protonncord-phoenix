@@ -20,13 +20,8 @@
     "title": "Moyai",
     "description": "Plays a 🗿 boom for each 🗿 sent in the conversation you have open.",
     "items": [
-      {"kind": "section", "title": "Boom"},
-      {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "50"},
-      {"kind": "switch", "id": "hd", "title": "HD", "subtitle": "A bigger download", "checked": false},
-      {"kind": "switch", "id": "unfocused", "title": "While Phoenix is behind", "checked": true},
-      {"kind": "section", "title": "Leave out"},
-      {"kind": "switch", "id": "bots", "title": "Bots", "checked": true},
-      {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true}
+      {"kind": "input", "id": "volume", "title": "Volume", "value": "50", "shape": "slider 0 100 1 %"},
+      {"kind": "switch", "id": "unfocused", "title": "While Discord is in the background", "checked": true}
     ]
   }
 }

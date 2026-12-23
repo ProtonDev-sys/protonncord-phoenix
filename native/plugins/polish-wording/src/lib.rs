@@ -1,7 +1,8 @@
 //! PolishWording: Equicord's plugin of the same name for Phoenix. Each new
 //! message you send gets its contractions' apostrophes back, optionally its
-//! contractions spelled out, its sentences capitalized and full stops at the
-//! ends of its lines. Code, inline or fenced, is left as it is.
+//! contractions spelled out, its sentences capitalised and full stops at the
+//! ends of its lines. Code, inline or fenced, is left as it is, and so are
+//! links, mentions and emojis.
 //!
 //! The text processing follows the original step for step, quirks included:
 //! JavaScript's ASCII `\w` and `\b`, its whitespace set, and its sentence
@@ -11,7 +12,11 @@ use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::edit_content;
+use protonncord_plugin_kit::{
+    edit_content,
+    saved::{Saved, take_over},
+    text::{fixed_parts, still_fits},
+};
 use regex::{Captures, Regex};
 use std::{
     collections::hash_map::RandomState,
@@ -20,17 +25,31 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+/// How contractions are written: as typed, with their apostrophe, or in
+/// full.
+const TYPED: &str = "dont";
+const APOSTROPHE: &str = "don't";
+const IN_FULL: &str = "do not";
+
 const OPTIONS: &[Opt] = &[
-    Opt::section("Contractions", ""),
-    Opt::switch("fixApostrophes", "Add apostrophes", "dont → don't", true),
-    Opt::switch("expandContractions", "Expand contractions", "don't → do not", false),
-    Opt::section("Capitals", ""),
-    Opt::switch("fixCapitalization", "Capitalize sentences", "", false),
-    Opt::field("blockedWords", "Never capitalize", "iPhone, eBay", ""),
-    Opt::section("Full stops", ""),
-    Opt::switch("fixPunctuation", "Add full stops", "", false),
-    Opt::number("fixPunctuationFrequency", "Messages given full stops (%)", 0.0, 100.0, "100"),
+    Opt::choice("contractions", "Write \"dont\" as", "", &[TYPED, APOSTROPHE, IN_FULL], APOSTROPHE),
+    Opt::switch("fixCapitalization", "Capitalise sentences", "", false),
+    Opt::switch("fixPunctuation", "Full stops at line ends", "", false),
+    Opt::only("fixCapitalization", "on"),
+    Opt::field("blockedWords", "Never capitalise", "iPhone, eBay", ""),
+    Opt::only("fixPunctuation", "on"),
+    Opt::slider("fixPunctuationFrequency", "Messages given full stops", (0.0, 100.0, 5.0), "%", "100"),
 ];
+
+/// The choice in place of what were two switches.
+fn chosen_before(saved: &Saved) -> Vec<(&'static str, String)> {
+    let contractions = match (saved.on("fixApostrophes"), saved.on("expandContractions")) {
+        (_, Some(true)) => IN_FULL,
+        (Some(false), _) => TYPED,
+        _ => return Vec::new(),
+    };
+    vec![("contractions", contractions.to_owned())]
+}
 
 const DESCRIPTION: &str = "Fixes apostrophes, capitals and full stops in the messages you send.";
 
@@ -121,21 +140,21 @@ struct Fixes<'a> {
     blocked: &'a str,
 }
 
-/// `input` with `fixes` made, outside code.
+/// `input` with `fixes` made, outside code, links and markup.
 fn polish(input: &str, fixes: &Fixes) -> String {
-    // Code is swapped for numbered placeholders the fixes leave alone, as
-    // in the original: the sentences around code stay whole.
+    // Those are swapped for numbered placeholders the fixes leave alone, as
+    // the original does with code: the sentences around them stay whole.
     let mut prefix = String::from("__VC_POLISH_CODE_");
     while input.contains(&prefix) {
         prefix.insert(0, '_');
     }
-    let mut blocks: Vec<String> = Vec::new();
-    let mut text = CODE
-        .replace_all(input, |found: &Captures| {
-            blocks.push(found[0].to_owned());
-            format!("{prefix}{}__", blocks.len() - 1)
-        })
-        .into_owned();
+    let mut kept: Vec<String> = Vec::new();
+    let mut keep = |part: &str| {
+        kept.push(part.to_owned());
+        format!("{prefix}{}{END}", kept.len() - 1)
+    };
+    let mut text = CODE.replace_all(input, |found: &Captures| keep(&found[0])).into_owned();
+    text = fixed_parts(&text).into_iter().map(|(fixed, part)| if fixed { keep(part) } else { part.to_owned() }).collect();
 
     // Contractions are fixed first when they are to be expanded.
     if fixes.apostrophes || fixes.expand {
@@ -150,17 +169,39 @@ fn polish(input: &str, fixes: &Fixes) -> String {
     if fixes.expand {
         text = expand_contractions(&text);
     }
+    put_back(&text, &prefix, &kept)
+}
 
-    if blocks.is_empty() {
-        return text;
+/// Ends a placeholder: nothing a sentence, a link or a word ends with, so
+/// what comes before it stays whole.
+const END: char = '\u{a7}';
+
+/// `text` with each placeholder made of `prefix` and a number replaced by
+/// what it stands for.
+fn put_back(text: &str, prefix: &str, kept: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        let after = &rest[at + prefix.len()..];
+        out.push_str(&rest[..at]);
+        let part = after.split_once(END).and_then(|(number, next)| {
+            let number = number.parse::<usize>().ok()?;
+            Some((number, kept.get(number)?, next))
+        });
+        match part {
+            Some((number, part, next)) => {
+                // A link may have code in it, which was swapped before it.
+                out.push_str(&put_back(part, prefix, &kept[..number]));
+                rest = next;
+            }
+            None => {
+                out.push_str(prefix);
+                rest = after;
+            }
+        }
     }
-
-    let placeholder = Regex::new(&format!("{}([0-9]+)__", regex::escape(&prefix))).expect("placeholder regex");
-    placeholder
-        .replace_all(&text, |found: &Captures| {
-            found[1].parse::<usize>().ok().and_then(|at| blocks.get(at)).cloned().unwrap_or_else(|| found[0].to_owned())
-        })
-        .into_owned()
+    out.push_str(rest);
+    out
 }
 
 /// Whether each ASCII letter in `word` is upper case, in order.
@@ -408,6 +449,7 @@ struct PolishWording {
 
 impl Plugin for PolishWording {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "contractions", &["fixApostrophes", "expandContractions"], chosen_before);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -422,10 +464,10 @@ impl Plugin for PolishWording {
             if outgoing.message != 0 {
                 return None;
             }
-            let blocked = options.text("blockedWords");
+            let (contractions, blocked) = (options.text("contractions"), options.text("blockedWords"));
             let fixes = Fixes {
-                apostrophes: options.on("fixApostrophes"),
-                expand: options.on("expandContractions"),
+                apostrophes: contractions == APOSTROPHE,
+                expand: contractions == IN_FULL,
                 capitalize: options.on("fixCapitalization"),
                 full_stops: options.on("fixPunctuation") && roll() < frequency(&options.text("fixPunctuationFrequency")),
                 blocked: &blocked,
@@ -433,7 +475,7 @@ impl Plugin for PolishWording {
             if !(fixes.apostrophes || fixes.expand || fixes.capitalize || fixes.full_stops) {
                 return None;
             }
-            edit_content(outgoing.body, |content| Some(polish(content, &fixes)))
+            edit_content(outgoing.body, |content| Some(polish(content, &fixes)).filter(|new| still_fits(content, new)))
         })?;
         Ok(())
     }
@@ -542,8 +584,25 @@ mod tests {
         assert_eq!(polish("look:\n```\ndont i\n```\nim done", &all), "Look:\n```\ndont i\n```\nI am done.");
         // Code in the middle of a sentence keeps it whole.
         assert_eq!(polish("run `x` now", &CAPITALS), "Run `x` now");
+        // So are links, and what Discord reads as a mention or an emoji.
+        assert_eq!(
+            polish("dont https://x.com/im/dont. <:im:1> im <@2>", &all),
+            "Do not https://x.com/im/dont. <:im:1> I am <@2>"
+        );
+        assert_eq!(polish("i saw https://a.b/c? yes", &CAPITALS), "I saw https://a.b/c? Yes");
+        assert_eq!(polish("dont https://a.b/`im`/c", &APOSTROPHES), "don't https://a.b/`im`/c");
+        assert_eq!(polish("dont https://a.b/`im`", &all), "Do not https://a.b/`im`");
+        assert_eq!(polish("dont run `x`, `y`2", &APOSTROPHES), "don't run `x`, `y`2");
         // Text that looks like a placeholder is kept too.
         assert_eq!(polish("__VC_POLISH_CODE_0__ `a`", &APOSTROPHES), "__VC_POLISH_CODE_0__ `a`");
+    }
+
+    #[test]
+    fn what_was_set_before_is_chosen() {
+        let chosen = |values: &[(&str, &[u8])]| chosen_before(&Saved::of(values)).pop().map(|(_, value)| value);
+        assert_eq!(chosen(&[("fixApostrophes", &[1]), ("expandContractions", &[1])]).as_deref(), Some(IN_FULL));
+        assert_eq!(chosen(&[("fixApostrophes", &[0])]).as_deref(), Some(TYPED));
+        assert_eq!(chosen(&[("fixApostrophes", &[1]), ("expandContractions", &[0])]), None);
     }
 
     #[test]

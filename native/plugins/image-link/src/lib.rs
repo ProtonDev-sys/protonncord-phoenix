@@ -15,6 +15,15 @@ fn only_a_link(text: &str) -> bool {
     (text.starts_with("https://") || text.starts_with("http://")) && !text.contains(char::is_whitespace)
 }
 
+/// The answer for a message as the host describes it. Most have no link,
+/// and are not read further.
+fn answer(json: &str) -> Option<String> {
+    if !json.contains("http") {
+        return None;
+    }
+    keep_the_link(&message(json)?)?.answer()
+}
+
 fn keep_the_link(message: &Message) -> Option<Change> {
     (message.embeds > 0 && only_a_link(&message.content)).then(|| Change::content(format!("{}{KEEP}", message.content)))
 }
@@ -31,7 +40,7 @@ impl Plugin for ImageLink {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("ImageLink", "A message that is only a link to an image shows the link as well as the image.")?;
-        self.host.render()?.set(|shown| keep_the_link(&message(shown.json)?)?.answer())
+        self.host.render()?.set(|shown| answer(shown.json))
     }
 }
 
@@ -55,6 +64,14 @@ mod tests {
     fn a_lone_image_link_is_kept() {
         let change = keep_the_link(&shown("https://example.org/cat.png", 1)).expect("a change");
         assert_eq!(change.content.as_deref(), Some("https://example.org/cat.png\u{200b}"));
+    }
+
+    #[test]
+    fn what_the_host_says_is_read_only_with_a_link() {
+        let json = r#"{"id":"1","channel_id":"2","content":"https://example.org/cat.png","embeds":1}"#;
+        assert_eq!(answer(json).as_deref(), Some("{\"content\":\"https://example.org/cat.png\u{200b}\"}"));
+        assert_eq!(answer(r#"{"id":"1","channel_id":"2","content":"cat","embeds":1}"#), None);
+        assert_eq!(answer("http, but not JSON"), None);
     }
 
     #[test]

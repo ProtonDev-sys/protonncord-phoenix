@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["presence", "settings", "storage", "desktop", "tasks"],
-  "permissions": { "discord": ["requests"], "desktop": ["edit"] },
+  "capabilities": ["presence", "settings", "storage", "tasks"],
+  "permissions": { "discord": ["requests"] },
   "description": "Changes the type and text of the activities your profile shows.",
   "authors": ["ProtonnCord"],
   "tags": ["Customisation"],
@@ -15,8 +15,7 @@
     "title": "RpcEditor",
     "description": "Changes the type and text of the activities your profile shows.",
     "items": [
-      {"kind": "section", "title": "Edits"},
-      {"kind": "button", "id": "edit", "title": "edits.json", "label": "Edit"}
+      {"kind": "text", "title": "What you play or listen to shows here"}
     ]
   }
 }

@@ -15,7 +15,6 @@
     "title": "NoPendingCount",
     "description": "No count of pending requests in the DM list.",
     "items": [
-      {"kind": "section", "title": "Hide"},
       {"kind": "switch", "id": "friends", "title": "Friend requests", "checked": true},
       {"kind": "switch", "id": "requests", "title": "Message requests", "checked": true}
     ]

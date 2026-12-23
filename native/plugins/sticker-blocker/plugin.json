@@ -14,8 +14,6 @@
   "settings": {
     "title": "StickerBlocker",
     "description": "Right-click a message with a sticker to block the sticker.",
-    "items": [
-      {"kind": "section", "title": "Blocked stickers"}
-    ]
+    "items": []
   }
 }

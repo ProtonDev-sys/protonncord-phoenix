@@ -12,6 +12,7 @@ mod install;
 mod live;
 mod looks;
 mod mcp;
+mod pages;
 mod phoenix;
 mod release;
 mod screen;
@@ -45,6 +46,11 @@ Usage: cargo xtask <command>
   update-check         Offer a separate Phoenix a newer release of the test's own
                        and check that it is fetched and offered in settings
   shots                Capture the ProtonnCord settings pages of a separate Phoenix
+  pages [plugin...]    Capture the page of every bundled plugin, or of those, on
+                       a separate Phoenix, for looking at; sends nothing
+  without [feature...] Start every bundled plugin on a separate Phoenix that lacks
+                       those features of the host's, or all of them, and check
+                       that each still runs
   backdrop             Check theme background images and GIFs on a separate Phoenix
   looks                Check theme colours, bases and saturation on a separate Phoenix
   themes [theme...]    Capture every kind of surface under each bundled theme on a
@@ -78,7 +84,8 @@ Usage: cargo xtask <command>
                        if Discord answered any request 401
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
   memory [plugin...]   Compare Phoenix's memory with and without ProtonnCord and
-                       those bundled plugins
+                       those bundled plugins (`all` for every one), and list
+                       what each plugin's own process uses
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
                        separate Phoenix and check its log (<name>:<check> for
                        a further check of it)
@@ -99,7 +106,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-reply" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "memory" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "pages" | "without" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-reply" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "memory" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -141,6 +148,8 @@ fn main() -> ExitCode {
         ["e2e"] => e2e::run(),
         ["update-check"] => e2e::update(),
         ["shots"] => e2e::shots(),
+        ["pages", only @ ..] => pages::run(only),
+        ["without", features @ ..] => pages::without(features),
         ["backdrop"] => backdrop::run(),
         ["looks"] => looks::run(),
         ["themes", only @ ..] => themes::run(only),

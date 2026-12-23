@@ -915,10 +915,12 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
+            // Only the count of characters is left as it is on an old build.
+            let old_count = crate::message_limit::tests::counts_otherwise(path);
             for (feature, result) in crate::startup::plan_results(&image, &sites, ui, target) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
-                    if *required {
+                    if *required && !(old_count && feature == crate::message_limit::COUNT.title) {
                         failures.push(format!("{target}: {feature}: {why}"));
                     }
                 }
@@ -928,6 +930,7 @@ mod tests {
                 let names = NAMES.iter().copied().chain(crate::tweaks::names());
                 failures.extend(
                     names.zip(&found)
+                        .filter(|(name, _)| !(old_count && name.starts_with("encrypted_count")))
                         .filter_map(|(name, site)| Some(format!("{target}: {name}: {}", site.as_ref().err()?))),
                 );
             }

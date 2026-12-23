@@ -13,7 +13,7 @@
   "tags": ["Voice", "Utility"],
   "settings": {
     "title": "DisableCallIdle",
-    "description": "Discord no longer ends a DM call after you have been alone in it for a few minutes.",
+    "description": "Discord no longer ends a DM call you are left alone in.",
     "items": []
   }
 }

@@ -15,7 +15,10 @@
     "title": "VoiceChannelLog",
     "description": "Logs who joins and leaves voice channels.",
     "items": [
-      {"kind": "switch", "id": "own", "title": "Your own changes", "checked": true}
+      {"kind": "input", "id": "servers", "title": "Only in", "shape": "servers"},
+      {"kind": "switch", "id": "own", "title": "Your own changes", "checked": true},
+      {"kind": "section", "title": "Recent"},
+      {"kind": "text", "title": "No voice changes yet"}
     ]
   }
 }

@@ -15,7 +15,6 @@
     "title": "SilentTyping",
     "description": "Hides that you are typing.",
     "items": [
-      {"kind": "switch", "id": "hide", "title": "Hide that you are typing", "checked": true},
       {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]
   }

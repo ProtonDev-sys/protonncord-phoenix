@@ -1,29 +1,55 @@
 //! TalkInReverse: Equicord's plugin of the same name for Phoenix. The text
-//! of each message you send is sent backwards, character by character.
+//! of each message you send is sent backwards, character by character. Links,
+//! mentions and server emojis stay as they are, so they keep working. A
+//! button beside the message box turns it on and off.
 
 use protoncord_phoenix_api::{
-    Host, PcStr, Plugin, Status, export_plugin,
+    COMPOSER_ACTIVE, COMPOSER_EVENT_ID, COMPOSER_HIDDEN, COMPOSER_NEUTRAL, Host, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::edit_content;
+use protonncord_plugin_kit::{edit_content, text::reversed};
 use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "TalkInReverse";
 const DESCRIPTION: &str = "Sends your messages backwards.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("edits", "Edited messages too", "", false),
+    Opt::switch("button", "Button beside the message box", "", true),
+    // The button turns it on and off where there is one.
+    Opt::only("button", "off"),
+    Opt::switch("on", "Send messages backwards", "", true),
 ];
-
-/// `text` backwards. Characters stay whole, so accents and emoji made of
-/// one character survive.
-fn reversed(text: &str) -> String {
-    text.chars().rev().collect()
-}
 
 struct TalkInReverse {
     host: Host,
     options: Arc<Options>,
+}
+
+impl TalkInReverse {
+    fn show_button(&self) -> Result<(), Status> {
+        let settings = self.options.settings();
+        if !self.options.on("button") {
+            return settings.set_composer(0, COMPOSER_HIDDEN, "");
+        }
+        let _ = settings.set_composer_icon("ArrowsLeftRight");
+        let on = self.options.on("on");
+        settings.set_composer(
+            0,
+            if on { COMPOSER_ACTIVE } else { COMPOSER_NEUTRAL },
+            if on { "TalkInReverse is on" } else { "TalkInReverse is off" },
+        )
+    }
+
+    fn event(&self, id: &str, value: u8) {
+        let changed = if id == COMPOSER_EVENT_ID {
+            self.options.set_switch("on", !self.options.on("on"))
+        } else {
+            self.options.handle(id, value)
+        };
+        if changed.is_ok() {
+            let _ = self.show_button();
+        }
+    }
 }
 
 impl Plugin for TalkInReverse {
@@ -38,11 +64,14 @@ impl Plugin for TalkInReverse {
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         let options = Arc::clone(&self.options);
         self.host.send_hooks()?.set(move |outgoing| {
-            if outgoing.message != 0 && !options.on("edits") {
+            // An edited message is backwards already.
+            if outgoing.message != 0 || !options.on("on") {
                 return None;
             }
             edit_content(outgoing.body, |content| Some(reversed(content)))
         })?;
+        // Messages go backwards without the button too.
+        let _ = self.show_button();
         Ok(())
     }
 }
@@ -52,7 +81,7 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         // SAFETY: the user pointer is the plugin instance.
         let plugin = unsafe { &*user.cast::<TalkInReverse>() };
         if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
+            plugin.event(id, value);
         }
     });
 }
@@ -71,8 +100,6 @@ mod tests {
 
     #[test]
     fn messages_go_backwards() {
-        assert_eq!(reversed("hello there"), "ereht olleh");
-        assert_eq!(reversed("café ✨"), "✨ éfac");
         let body = r#"{"content":"abc","nonce":"1"}"#;
         let changed = edit_content(body, |content| Some(reversed(content))).unwrap();
         assert!(changed.contains(r#""content":"cba""#), "{changed}");

@@ -3,12 +3,13 @@
 //! troll face grows over the whole window and shrinks away in 0.7 seconds
 //! while its song plays, as in Geometry Dash Mega Hack.
 //!
-//! The face and the song are Equicord's own, fetched from its Equibored
-//! repository once the plugin starts. The face is a GIF; the frames shown
-//! in the 0.7 seconds are read and given to the host as pixels.
+//! The face and the song are Equicord's own, fetched once from its Equibored
+//! repository. The face is a GIF; the frames shown in the 0.7 seconds are
+//! read when a scare is due, given to the host as pixels and taken back
+//! after it: they are many megabytes, and may not be needed for weeks.
 
 use protoncord_phoenix_api::{
-    Drawing, Host, LogLevel, PcStr, Placement, Plugin, Request, Status, TaskHandle, TimerAction, export_plugin,
+    Drawing, Host, LogLevel, Overlay, PcStr, Placement, Plugin, Status, TaskHandle, TimerAction, export_plugin,
     options::{Opt, Options, Row},
 };
 use protonncord_plugin_kit::{
@@ -17,7 +18,8 @@ use protonncord_plugin_kit::{
 };
 use std::{
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+
     time::{Duration, Instant},
 };
 
@@ -25,10 +27,11 @@ const TITLE: &str = "Jumpscare";
 const DESCRIPTION: &str = "A small chance of a jumpscare whenever you open a channel.";
 const OPTIONS: &[Opt] = &[
     Opt::number("chance", "One in this many channels", 1.0, 1_000_000.0, "1000"),
-    Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
+    Opt::slider("volume", "Volume", (0.0, 100.0, 1.0), "%", "100"),
 ];
 
 const FACE: &str = "https://raw.githubusercontent.com/Equicord/Equibored/main/icons/jumpscare/troll.gif";
+const FACE_NAME: &str = "troll.gif";
 const SONG: &str = "jumpscare/trollolol.mp3";
 /// The largest face fetched.
 const MOST_FACE: usize = 8 << 20;
@@ -109,12 +112,20 @@ fn drawing(face: &Face, width: f32, height: f32, elapsed: f32) -> Drawing {
     drawing
 }
 
+/// A scare on the window.
+struct Scare {
+    face: Face,
+    started: Instant,
+    timer: TaskHandle,
+}
+
 struct State {
-    face: Option<Face>,
-    song: Option<Arc<Vec<u8>>>,
-    /// The scare on the window now, with when it started.
-    scaring: Option<(Instant, TaskHandle)>,
+    /// A scare is on the window or being made ready.
+    busy: bool,
+    scaring: Option<Scare>,
     random: Random,
+    /// The page says that the face could not be fetched.
+    told: bool,
 }
 
 struct Shared {
@@ -125,44 +136,31 @@ struct Shared {
 }
 
 impl Shared {
-    /// Fetches the face and the song once.
-    fn fetch(&self) {
-        let song = match self.clips.get(SONG) {
-            Ok(song) => Some(song),
-            Err(why) => {
-                self.host.log(LogLevel::WARN, &format!("the song could not be fetched: {why}"));
-                None
-            }
-        };
-        let face = self.fetch_face();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.song = song;
-        if let Some(face) = face {
-            self.host.log(LogLevel::INFO, &format!("the scare is ready: {} frames of the face", face.frames.len()));
-            state.face = Some(face);
-        }
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn fetch_face(&self) -> Option<Face> {
-        let request = Request { max_response: MOST_FACE, timeout: Duration::from_secs(30), ..Request::get(FACE) };
-        let bytes = match self.host.net().and_then(|net| net.request(&request)) {
-            Ok((200, bytes)) => bytes,
-            Ok((status, _)) => {
-                self.host.log(LogLevel::WARN, &format!("the face could not be fetched: HTTP {status}"));
-                return None;
-            }
-            Err(status) => {
-                self.host.log(LogLevel::WARN, &format!("the face could not be fetched: status {status}"));
-                return None;
-            }
-        };
+    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Arc<Self>) + Send + 'static) -> bool {
+        let shared = Arc::clone(self);
+        self.host.tasks().and_then(|tasks| tasks.spawn(move || work(&shared))).map(TaskHandle::detach).is_ok()
+    }
+
+    /// The face's GIF and the song, fetched the first time. A scare without
+    /// its song is still one.
+    fn fetch(&self) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+        let face = self.clips.file(FACE_NAME, FACE, MOST_FACE, |bytes| bytes.starts_with(b"GIF8"))?;
+        let song = self.clips.get(SONG).inspect_err(|why| self.host.log(LogLevel::WARN, &format!("no song: {why}"))).ok();
+        Ok((face, song))
+    }
+
+    /// Gives the host the face's frames.
+    fn frames(&self, overlay: Overlay, gif: &[u8]) -> Option<Face> {
         // Only the frames shown in the scare's 0.7 seconds, and a few
         // more in case the GIF is quicker.
-        let Some(read) = gif::decode(&bytes, 40) else {
+        let Some(read) = gif::decode(gif, 40) else {
             self.host.log(LogLevel::WARN, "the face is not a GIF that could be read");
             return None;
         };
-        let overlay = self.host.overlay().ok()?;
         let mut frames = Vec::new();
         let mut end = 0.0;
         for frame in read.frames {
@@ -178,7 +176,7 @@ impl Shared {
                 }
             }
         }
-        (!frames.is_empty()).then(|| Face { frames, width: read.width as f32, height: read.height as f32 })
+        (!frames.is_empty()).then_some(Face { frames, width: read.width as f32, height: read.height as f32 })
     }
 
     /// A channel was opened: maybe a scare.
@@ -187,7 +185,7 @@ impl Shared {
             return;
         }
         let chance = whole(&self.options.text("chance"), 1000);
-        let roll = self.state.lock().unwrap_or_else(PoisonError::into_inner).random.unit();
+        let roll = self.state().random.unit();
         if roll * chance as f64 >= 1.0 {
             return;
         }
@@ -195,54 +193,92 @@ impl Shared {
     }
 
     fn scare(self: &Arc<Self>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.scaring.is_some() {
+        if std::mem::replace(&mut self.state().busy, true) {
             return;
         }
-        let Some(face) = &state.face else {
-            drop(state);
-            self.host.log(LogLevel::INFO, "a scare was due, but the face is not here yet");
-            return;
+        let spawned = self.spawn(|shared| {
+            if !shared.show() {
+                shared.state().busy = false;
+            }
+        });
+        if !spawned {
+            self.state().busy = false;
+        }
+    }
+
+    /// Puts a scare on the window. `false` when none could be.
+    fn show(self: &Arc<Self>) -> bool {
+        let (gif, song) = match self.fetch() {
+            Ok(fetched) => fetched,
+            Err(why) => {
+                self.host.log(LogLevel::WARN, &format!("no scare: {why}"));
+                self.state().told = true;
+                self.options.set_notice("The face could not be downloaded. Try again later.");
+                return false;
+            }
         };
-        let Ok(overlay) = self.host.overlay() else { return };
-        let Ok(window) = overlay.window() else { return };
-        if overlay.show(SURFACE, &Placement::whole_window()).is_err() {
-            return;
+        let told = std::mem::take(&mut self.state().told);
+        if told {
+            self.options.set_notice("");
         }
-        let _ = overlay.draw(SURFACE, &drawing(face, window.width, window.height, 0.0));
-        if let Some(song) = &state.song
+        let Ok(overlay) = self.host.overlay() else { return false };
+        let Ok(window) = overlay.window() else { return false };
+        let Some(face) = self.frames(overlay, &gif) else { return false };
+        drop(gif);
+        if overlay.show(SURFACE, &Placement::whole_window()).is_err() {
+            clear(overlay, &face);
+            return false;
+        }
+        let _ = overlay.draw(SURFACE, &drawing(&face, window.width, window.height, 0.0));
+        if let Some(song) = song
             && let Ok(sound) = self.host.sound()
-            && let Err(status) = sound.play(song, percent(&self.options.text("volume"), 100), 0)
+            && let Err(status) = sound.play(&song, percent(&self.options.text("volume"), 100), 0)
         {
             self.host.log(LogLevel::WARN, &format!("the song did not play: status {status}"));
         }
+        // The state is held until the timer is in it: its first tick waits.
+        let mut state = self.state();
         let shared = Arc::clone(self);
         let Ok(timer) = self.host.tasks().and_then(|tasks| tasks.every(TICK, TICK, move || shared.tick())) else {
-            let _ = overlay.hide(SURFACE);
-            return;
+            drop(state);
+            clear(overlay, &face);
+            return false;
         };
-        state.scaring = Some((Instant::now(), timer));
+        state.scaring = Some(Scare { face, started: Instant::now(), timer });
         drop(state);
         self.host.log(LogLevel::INFO, "jumpscared");
+        true
     }
 
     fn tick(&self) -> TimerAction {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((started, _)) = &state.scaring else { return TimerAction::Stop };
-        let elapsed = started.elapsed().as_secs_f32();
+        let mut state = self.state();
+        let Some(scare) = &state.scaring else { return TimerAction::Stop };
         let Ok(overlay) = self.host.overlay() else { return TimerAction::Stop };
-        if elapsed >= LENGTH {
-            let _ = overlay.hide(SURFACE);
+        let elapsed = scare.started.elapsed().as_secs_f32();
+        if elapsed < LENGTH {
+            if let Ok(window) = overlay.window() {
+                let _ = overlay.draw(SURFACE, &drawing(&scare.face, window.width, window.height, elapsed));
+            }
+            return TimerAction::Continue;
+        }
+        let ended = state.scaring.take();
+        drop(state);
+        if let Some(scare) = ended {
+            clear(overlay, &scare.face);
             // The timer ends by its answer; its handle is let go, not
             // cancelled from inside it.
-            if let Some((_, timer)) = state.scaring.take() {
-                timer.detach();
-            }
-            return TimerAction::Stop;
+            scare.timer.detach();
         }
-        let (Some(face), Ok(window)) = (&state.face, overlay.window()) else { return TimerAction::Continue };
-        let _ = overlay.draw(SURFACE, &drawing(face, window.width, window.height, elapsed));
-        TimerAction::Continue
+        self.state().busy = false;
+        TimerAction::Stop
+    }
+}
+
+/// Takes a scare off the window, and its frames back from the host.
+fn clear(overlay: Overlay, face: &Face) {
+    let _ = overlay.hide(SURFACE);
+    for (id, _) in &face.frames {
+        let _ = overlay.remove_image(*id);
     }
 }
 
@@ -258,7 +294,8 @@ struct Jumpscare {
 impl Plugin for Jumpscare {
     fn new(host: Host) -> Result<Self, Status> {
         let options = Options::load(host, OPTIONS)?;
-        let state = Mutex::new(State { face: None, song: None, scaring: None, random: Random::new() });
+        let state = Mutex::new(State { busy: false, scaring: None, random: Random::new(), told: false });
+
         Ok(Self { shared: Arc::new(Shared { host, options, clips: Clips::new(host), state }) })
     }
 
@@ -275,19 +312,23 @@ impl Plugin for Jumpscare {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        let fetching = Arc::clone(shared);
-        shared.host.tasks()?.spawn(move || fetching.fetch())?.detach();
+        // The first scare is not kept waiting for the network.
+        shared.spawn(|shared| match shared.fetch() {
+            Ok(_) => shared.host.log(LogLevel::INFO, "the scare is ready"),
+            Err(why) => shared.host.log(LogLevel::WARN, &format!("no scare yet: {why}")),
+        });
         let opened = Arc::clone(shared);
         shared.host.navigation()?.watch(move |channel| opened.opened(channel))?;
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), Status> {
-        let scaring = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner).scaring.take();
-        if let Some((_, timer)) = scaring {
-            let _ = timer.cancel();
+        let scaring = self.shared.state().scaring.take();
+        if let Some(scare) = scaring {
+            // Dropped, the timer is cancelled.
+            drop(scare.timer);
             if let Ok(overlay) = self.shared.host.overlay() {
-                let _ = overlay.hide(SURFACE);
+                clear(overlay, &scare.face);
             }
         }
         Ok(())

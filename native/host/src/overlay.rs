@@ -60,12 +60,14 @@ mod ask;
 mod dialog;
 mod faces;
 mod measure;
+mod note;
 mod paint;
 mod plugin_window;
 mod text;
 
 pub(crate) use ask::{Answer, Question, ask};
 pub(crate) use measure::edges as text_edges;
+pub(crate) use note::copied;
 pub(crate) use plugin_window::{ask_for_text, show as show_text};
 pub(crate) use text::{Mark, runs as marked_runs};
 
@@ -1001,6 +1003,8 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
         }
     }
     if !ticking {
+        // With nothing to draw, neither Direct2D nor the fonts are kept.
+        *painter = None;
         if SHOWN.swap(0, Ordering::Relaxed) != 0 {
             log("overlay", "INFO", "no surfaces are shown");
         }

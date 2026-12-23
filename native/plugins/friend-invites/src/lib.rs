@@ -10,16 +10,14 @@
 //! answer comes.
 
 use protoncord_phoenix_api::{
-    Actions, Command, CommandOption, CommandReply, Desktop, Dialog, DialogOutcome, FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST,
-    FRIEND_INVITES_REVOKE, Host, Invocation, LogLevel, PcStr, Plugin, Status, export_plugin,
-    options::Options,
+    Actions, Command, CommandOption, CommandReply, Desktop, Dialog, DialogOutcome, ERROR, FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST,
+    FRIEND_INVITES_REVOKE, Host, Invocation, LogLevel, NOT_FOUND, Plugin, Status, export_plugin,
 };
-use protonncord_plugin_kit::serde_json::{self, Value};
-use std::{
-    ffi::c_void,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+use protonncord_plugin_kit::{
+    invites::{self, Invite},
+    serde_json,
 };
+use std::sync::Arc;
 
 const TITLE: &str = "FriendInvites";
 const DESCRIPTION: &str = "Makes, lists and revokes friend invite links with slash commands.";
@@ -35,66 +33,26 @@ const COMMANDS: &[Command<'static>] = &[
     },
 ];
 
-/// Seconds since 1970 of an ISO 8601 time such as
-/// `2026-12-12T10:00:00.000000+00:00`, read as UTC.
-fn seconds_of(time: &str) -> Option<i64> {
-    let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    // Howard Hinnant's days-from-civil.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+fn line(invite: &Invite) -> String {
+    format!("discord.gg/{} · {}", invite.code, invite.about)
 }
 
-/// How long until `time`, in words: `in 6 days`, `in 3 hours`, `expired`.
-fn expires(time: &Value, now: i64) -> String {
-    let Some(at) = time.as_str().and_then(seconds_of) else { return "never expires".into() };
-    let left = at - now;
-    let plural = |count: i64, unit: &str| format!("expires in {count} {unit}{}", if count == 1 { "" } else { "s" });
-    match left {
-        ..=0 => "expired".into(),
-        1..3600 => plural((left + 59) / 60, "minute"),
-        3600..86_400 => plural(left / 3600, "hour"),
-        _ => plural(left / 86_400, "day"),
-    }
+/// The window's text for the account's invites.
+fn listed(found: &[Invite]) -> String {
+    if found.is_empty() { "You have no friend invites.".into() } else { found.iter().map(line).collect::<Vec<_>>().join("\n") }
 }
 
-fn invite_line(invite: &Value, now: i64) -> Option<String> {
-    let code = invite["code"].as_str()?;
-    let uses = invite["uses"].as_u64().unwrap_or(0);
-    let most = match invite["max_uses"].as_u64() {
-        Some(0) | None => "no limit".to_owned(),
-        Some(most) => most.to_string(),
-    };
-    Some(format!("discord.gg/{code} · {} · used {uses} of {most}", expires(&invite["expires_at"], now)))
-}
-
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
-}
-
-/// The window's text for Discord's list of invites.
-fn listed(answer: &str, now: i64) -> (usize, String) {
-    let invites: Vec<String> = serde_json::from_str::<Value>(answer)
-        .ok()
-        .and_then(|value| value.as_array().map(|invites| invites.iter().filter_map(|invite| invite_line(invite, now)).collect()))
-        .unwrap_or_default();
-    match invites.len() {
-        0 => (0, "You have no friend invites.".into()),
-        count => (count, invites.join("\n")),
-    }
+/// The code in what was typed after `/revoke-friend-invites`, which may be
+/// the whole link; empty for nothing.
+fn code_in(typed: &str) -> &str {
+    let typed = typed.trim().trim_end_matches('/');
+    typed.rsplit('/').next().unwrap_or(typed)
 }
 
 struct Shared {
     host: Host,
     actions: Actions,
     desktop: Desktop,
-    options: Options,
 }
 
 impl Shared {
@@ -117,32 +75,34 @@ impl Shared {
         match name {
             "create-friend-invite" => match self.actions.friend_invites(FRIEND_INVITES_CREATE, "") {
                 Ok(answer) => {
-                    let invite = serde_json::from_str::<Value>(&answer).unwrap_or(Value::Null);
-                    let Some(line) = invite_line(&invite, now()) else {
-                        return self.failed("make a friend invite", protoncord_phoenix_api::ERROR);
-                    };
+                    let made = serde_json::from_str(&answer).ok().and_then(|answer| invites::invite(&answer, invites::now()));
+                    let Some(made) = made else { return self.failed("make a friend invite", ERROR) };
                     self.host.log(LogLevel::INFO, "created a friend invite");
-                    let link = format!("https://discord.gg/{}", invite["code"].as_str().unwrap_or_default());
-                    self.show(&line, Some(&link));
+                    self.show(&line(&made), Some(&made.link()));
                 }
                 Err(status) => self.failed("make a friend invite", status),
             },
             "view-friend-invites" => match self.actions.friend_invites(FRIEND_INVITES_LIST, "") {
                 Ok(answer) => {
-                    let (count, text) = listed(&answer, now());
-                    self.host.log(LogLevel::INFO, &format!("listed your friend invites: {count}"));
-                    self.show(&text, None);
+                    let Some(found) = invites::list(&answer, invites::now()) else { return self.failed("list your friend invites", ERROR) };
+                    self.host.log(LogLevel::INFO, &format!("listed your friend invites: {}", found.len()));
+                    self.show(&listed(&found), None);
                 }
                 Err(status) => self.failed("list your friend invites", status),
             },
             "revoke-friend-invites" => {
-                let code = code.trim().trim_start_matches("https://").trim_start_matches("discord.gg/");
+                let code = code_in(code);
+                let none = || self.show(&format!("You have no friend invite {code}."), None);
+                if !code.is_empty() && !invites::is_code(code) {
+                    return none();
+                }
                 match self.actions.friend_invites(FRIEND_INVITES_REVOKE, code) {
                     Ok(_) => {
                         self.host.log(LogLevel::INFO, "revoked friend invites");
                         let text = if code.is_empty() { "Revoked all your friend invites.".to_owned() } else { format!("Revoked discord.gg/{code}.") };
                         self.show(&text, None);
                     }
+                    Err(NOT_FOUND) if !code.is_empty() => none(),
                     Err(status) => self.failed("revoke friend invites", status),
                 }
             }
@@ -157,17 +117,13 @@ struct FriendInvites {
 
 impl Plugin for FriendInvites {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, actions: host.actions()?, desktop: host.desktop()?, options: Options::load(host, &[])? };
+        let shared = Shared { host, actions: host.actions()?, desktop: host.desktop()? };
         Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        shared.options.publish(TITLE, DESCRIPTION)?;
-        let user = (&raw const self.shared).cast_mut().cast();
-        // SAFETY: the plugin instance, and the Arc in it, outlive the
-        // registration; the host drains events before dropping it.
-        unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
+        shared.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
         let commands = Arc::clone(shared);
         shared.host.commands()?.set(COMMANDS, move |invocation: &Invocation| {
             let (shared, name, code) = (Arc::clone(&commands), invocation.name.clone(), invocation.text("code").unwrap_or_default().to_owned());
@@ -180,44 +136,30 @@ impl Plugin for FriendInvites {
     }
 }
 
-unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
-        let shared = unsafe { &*user.cast::<Arc<Shared>>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = shared.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: FriendInvites,
     id: "protonncord.friend-invites",
     name: "FriendInvites",
     version: "0.1.0",
-    capabilities: ["commands", "actions", "desktop", "tasks", "settings", "storage"]
+    capabilities: ["commands", "actions", "desktop", "tasks", "settings"]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protonncord_plugin_kit::serde_json::json;
-
-    #[test]
-    fn times_are_read_as_utc() {
-        assert_eq!(seconds_of("1970-01-01T00:00:00+00:00"), Some(0));
-        assert_eq!(seconds_of("2026-12-05T12:30:15.123456+00:00"), Some(1_796_473_815));
-        assert_eq!(seconds_of("soon"), None);
-    }
 
     #[test]
     fn invites_read_as_lines() {
-        let now = seconds_of("2026-12-05T12:00:00+00:00").unwrap();
-        let invite = json!({"code": "AbC", "uses": 1, "max_uses": 5, "expires_at": "2026-12-12T12:00:00+00:00"});
-        assert_eq!(invite_line(&invite, now).as_deref(), Some("discord.gg/AbC · expires in 7 days · used 1 of 5"));
-        let open = json!({"code": "x", "uses": 0, "max_uses": 0, "expires_at": "2026-12-05T12:30:00+00:00"});
-        assert_eq!(invite_line(&open, now).as_deref(), Some("discord.gg/x · expires in 30 minutes · used 0 of no limit"));
-        assert_eq!(listed("[]", now), (0, "You have no friend invites.".into()));
-        assert_eq!(listed(&json!([invite, open]).to_string(), now).0, 2);
+        let invite = |code: &str| Invite { code: code.into(), about: "Never expires · not used yet".into() };
+        assert_eq!(listed(&[]), "You have no friend invites.");
+        assert_eq!(listed(&[invite("AbC"), invite("x")]), "discord.gg/AbC · Never expires · not used yet\ndiscord.gg/x · Never expires · not used yet");
+    }
+
+    #[test]
+    fn a_code_may_be_typed_as_its_link() {
+        for typed in ["AbC", " https://discord.gg/AbC ", "discord.gg/AbC", "http://discord.com/invite/AbC/"] {
+            assert_eq!(code_in(typed), "AbC");
+        }
+        assert_eq!(code_in("  "), "");
     }
 }

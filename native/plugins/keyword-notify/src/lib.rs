@@ -1,62 +1,46 @@
 //! KeywordNotify: Equicord's plugin of the same name for Phoenix. A message
-//! that matches one of your keywords shows a notification and is kept in
-//! the plugin's inbox, its settings page, newest first.
+//! that has one of your keywords shows a notification and is kept on the
+//! plugin's page, newest first.
 //!
-//! The keywords are in `keywords.json` in the plugin's data folder, which
-//! the settings page opens in Notepad:
-//!
-//! ```json
-//! { "keywords": [
-//!   { "regex": "protonn?", "ignore_case": true, "ignore_bots": true,
-//!     "whitelist": [], "blacklist": [], "list_priority": "blacklist" }
-//! ] }
-//! ```
-//!
-//! Each keyword is a regular expression, matched against a message's text
-//! and its embeds' titles, descriptions and fields. The lists hold channel,
-//! user or server IDs: a keyword with a whitelist looks only there, and
-//! never at what its blacklist holds; `list_priority` says which wins when
-//! a message is on both. Bots are left out unless they are whitelisted.
-//! Your own messages are matched but never notified or kept.
+//! The keywords are a table on the page: each is a word or a few, found as
+//! whole words whatever their capitals, or a regex, `/pattern/flags`, with
+//! the flags `i`, `m` and `s`. They are looked for in a message's text and
+//! in its embeds' titles, descriptions and fields. Keywords an earlier
+//! version kept in `keywords.json` are taken from there once. Your own
+//! messages are matched but never notified or kept.
 
 mod keywords;
 
-use keywords::{Keywords, Message};
+use keywords::{Keywords, looked_at};
 use protoncord_phoenix_api::{
-    Desktop, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_UPDATE, Event, Events, Host, LogLevel, PcStr, Plugin, Status,
-    TaskHandle, TimerAction, event_bit, export_plugin,
-    options::{Opt, Options, Row},
+    CHANNELS, CHATS, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_UPDATE, Event, Events, Host, LogLevel, PEOPLE, PcStr, Plugin,
+    SERVERS, Status, event_bit, export_plugin,
+    options::{Opt, Options, Row, table_text},
 };
-use protonncord_plugin_kit::{local_time, one_line, user_name};
+use protonncord_plugin_kit::{local_time, one_line, pings, saved::that_fit, snowflake, user_name};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     ffi::c_void,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, SystemTime},
+    fs,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    time::SystemTime,
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Keywords", ""),
+    Opt::table("keywords", "", &["Keyword, or /regex/i"]),
+    Opt::list("only", "Only from", PEOPLE | CHATS | CHANNELS | SERVERS, ""),
+    Opt::list("never", "Never from", PEOPLE | CHATS | CHANNELS | SERVERS, "Ignore Keywords"),
+    Opt::switch("bots", "From bots too", "", false),
     Opt::switch("notify", "Notifications", "", true),
-    Opt::switch("sound", "Sound", "", true),
 ];
 
 const NAMESPACE: &str = "inbox";
 /// The most matches kept, as the original's default.
 const KEPT: usize = 50;
-/// The largest keywords file read.
-const FILE_LIMIT: u64 = 1024 * 1024;
-const SOUND: &str = "Windows Notify Messaging.wav";
-
-/// A file's size and time, or `None` while there is no such file.
-type Stamp = Option<(u64, Option<SystemTime>)>;
+/// The longest text of a match kept, and shown in a notification.
+const LONGEST: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Match {
@@ -81,10 +65,10 @@ impl Match {
         let text = |field: &str| value[field].as_str().unwrap_or_default().to_owned();
         Some(Self {
             key,
-            message: protonncord_plugin_kit::snowflake(&value["message"]),
+            message: snowflake(&value["message"]),
             at: text("at"),
             name: text("name"),
-            guild: protonncord_plugin_kit::snowflake(&value["guild"]),
+            guild: snowflake(&value["guild"]),
             found: text("found"),
             text: text("text"),
         })
@@ -92,70 +76,83 @@ impl Match {
 
     fn row(&self) -> Row {
         let place = if self.guild == 0 { "DM" } else { "Server" };
-        Row::Text {
-            title: format!("{} · {} · {place} · {}", one_line(&self.found, 30), self.name, self.at),
-            subtitle: one_line(&self.text, 140),
-        }
+        Row::Text { title: format!("{} · {place} · {}", self.name, self.at), subtitle: one_line(&self.text, 140) }.tagged(&short(&self.found))
     }
+}
+
+/// What was found, as the tag of a row has room for: 60 bytes.
+fn short(found: &str) -> String {
+    let mut tag = String::new();
+    for letter in found.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        if tag.len() + letter.len_utf8() > 40 {
+            tag.push('\u{2026}');
+            break;
+        }
+        tag.push(letter);
+    }
+    tag
 }
 
 struct Shared {
     host: Host,
     options: Options,
-    desktop: Desktop,
     events: Events,
-    path: PathBuf,
     keywords: RwLock<Arc<Keywords>>,
     inbox: Mutex<VecDeque<Match>>,
-    seen: Mutex<Option<Stamp>>,
-    dirty: AtomicBool,
     sequence: Mutex<u64>,
 }
 
 impl Shared {
     fn event(&self, event: &Event<'_>) {
-        let Ok(json) = serde_json::from_str::<Value>(event.json) else { return };
-        // An update without new text (an embed loading) has nothing new.
-        if event.kind == EVENT_MESSAGE_UPDATE && json.get("content").is_none() && json.get("embeds").is_none() {
+        let keywords = Arc::clone(&self.keywords.read().unwrap_or_else(PoisonError::into_inner));
+        if keywords.is_empty() {
             return;
         }
-        let (author, bot) = keywords::author(&json);
-        let author = if author == 0 { event.user } else { author };
-        let keywords = Arc::clone(&self.keywords.read().unwrap_or_else(PoisonError::into_inner));
-        let message = Message { channel: event.channel, guild: event.guild, author, bot, json: &json };
-        let Some(found) = keywords.matches(&message) else { return };
-        if author == event.account {
+        let in_text = keywords.find(event.text);
+        // Few messages have a keyword or an embed: only they are parsed.
+        let embeds = event.json.contains("\"embeds\"") && !event.json.contains("\"embeds\":[]");
+        if in_text.is_none() && !embeds {
+            return;
+        }
+        let only = self.options.ids("only");
+        if !looked_at([event.channel, event.guild, event.user], &only, &self.options.ids("never")) {
+            return;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(event.json) else { return };
+        let Some(found) = in_text.or_else(|| keywords.find_in_embeds(&message)) else { return };
+        if event.user == event.account {
             self.host.log(LogLevel::INFO, "a keyword matched one of your own messages");
             return;
         }
-        let name = user_name(&json["author"]).unwrap_or("Someone").to_owned();
-        {
-            let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-            // An edit of a message already kept is not a second match.
-            if inbox.iter().any(|kept| kept.message == event.message) {
-                return;
-            }
+        // A bot picked by name is one to look at.
+        if message["author"]["bot"].as_bool() == Some(true) && !self.options.on("bots") && !only.contains(&event.user) {
+            return;
         }
+        // An edit of a message already kept is not a second match.
+        if self.inbox.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|kept| kept.message == event.message) {
+            return;
+        }
+        let text = pings::said(&message, LONGEST);
         let record = Match {
             key: self.key(),
             message: event.message,
             at: local_time(),
-            name: name.clone(),
+            name: user_name(&message["author"]).unwrap_or("Someone").to_owned(),
             guild: event.guild,
             found,
-            text: event.text.chars().take(2000).collect(),
+            text,
         };
         if self.keep(&record).is_err() {
             self.host.log(LogLevel::WARN, "could not keep a match");
         }
         if self.options.on("notify") {
-            let volume = if self.options.on("sound") { 100 } else { 0 };
-            let body = one_line(event.text, 200);
-            if let Err(status) = self.events.notify(&format!("Keyword from {name}"), &body, SOUND, volume) {
+            let title = format!("{}: {}", record.name, short(&record.found));
+            if let Err(status) = self.events.notify(&title, &record.text, "", 0) {
                 self.host.log(LogLevel::WARN, &format!("could not show a notification: status {status}"));
             }
         }
         self.host.log(LogLevel::INFO, "a keyword matched a message");
+        self.show();
     }
 
     fn key(&self) -> String {
@@ -169,21 +166,13 @@ impl Shared {
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         let mut write = self.host.storage()?.begin_write(NAMESPACE)?;
         write.put(&record.key, record.to_json())?;
-        let mut gone = Vec::new();
-        while inbox.len() + 1 > KEPT {
-            if let Some(old) = inbox.pop_front() {
-                write.delete(&old.key)?;
-                gone.push(old);
-            }
+        let extra = (inbox.len() + 1).saturating_sub(KEPT);
+        for old in inbox.iter().take(extra) {
+            write.delete(&old.key)?;
         }
-        if let Err(status) = write.commit() {
-            for old in gone.into_iter().rev() {
-                inbox.push_front(old);
-            }
-            return Err(status);
-        }
+        write.commit()?;
+        inbox.drain(..extra);
         inbox.push_back(record.clone());
-        self.dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -213,95 +202,79 @@ impl Shared {
         Ok(())
     }
 
-    /// Whether the keywords file is another than when this was last asked.
-    fn file_changed(&self) -> bool {
-        let stamp = fs::metadata(&self.path).ok().map(|meta| (meta.len(), meta.modified().ok()));
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).replace(stamp) != Some(stamp)
+    /// Takes the keywords of the file an earlier version kept them in,
+    /// once.
+    fn import(&self, folder: &Path) {
+        let file = folder.join(keywords::FILE);
+        let Ok(text) = fs::read_to_string(&file) else { return };
+        let Some(old) = keywords::from_file(&text) else {
+            self.host.log(LogLevel::WARN, "keywords.json cannot be read; its keywords are not used");
+            return;
+        };
+        if self.options.rows("keywords").is_empty() && !old.keywords.is_empty() {
+            // The keywords last: once they are there, this is not done again.
+            let kept = that_fit(&old.keywords);
+            let taken = self
+                .options
+                .set_text("only", &old.only)
+                .and_then(|_| self.options.set_text("never", &old.never))
+                .and_then(|_| self.options.set_switch("bots", old.bots))
+                .and_then(|_| self.options.set_text("keywords", &table_text(kept)));
+            if taken.is_err() {
+                self.host.log(LogLevel::WARN, "the keywords in keywords.json could not be kept");
+                return;
+            }
+            if kept.len() < old.keywords.len() {
+                let left = old.keywords.len() - kept.len();
+                self.options.set_notice(&format!("{left} keywords did not fit. keywords.imported.json has them."));
+            }
+            if old.merged {
+                self.host.log(LogLevel::INFO, "the keywords of keywords.json had lists of their own; they share them now");
+            }
+        }
+        let _ = fs::rename(&file, folder.join("keywords.imported.json"));
     }
 
-    fn reload(&self) {
-        let keywords = match read(&self.path) {
-            Ok(Some(text)) => Keywords::parse(&text),
-            Ok(None) => Keywords::default(),
-            Err(problem) => Keywords::failed(problem),
-        };
+    /// Uses the keywords as the table has them now.
+    fn read(&self) {
+        let keywords = Keywords::new(&self.options.rows("keywords"));
         *self.keywords.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(keywords);
         self.show();
     }
 
-    /// The keywords file's row, then the inbox, newest first.
+    /// The regexes that cannot be read, then the matches, newest first.
     fn show(&self) {
         let keywords = Arc::clone(&self.keywords.read().unwrap_or_else(PoisonError::into_inner));
-        let active = match keywords.active() {
-            0 => "None active".to_owned(),
-            count => format!("{count} active"),
-        };
-        let mut rows =
-            vec![Row::Button { id: "edit".into(), title: keywords::FILE.into(), subtitle: active, label: "Edit keywords".into() }];
-        if let Some(problem) = &keywords.problem {
-            rows.push(Row::Text { title: "Keywords file".into(), subtitle: problem.clone() });
-        }
+        let problem = |(keyword, why): &(String, String)| Row::Text { title: one_line(keyword, 60), subtitle: why.clone() };
+        let mut rows: Vec<Row> = keywords.problems.iter().take(50).map(problem).collect();
+        rows.push(Row::Section { title: "Matches".into(), subtitle: String::new() });
         let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        let summary = match inbox.len() {
-            0 => "No matches yet".to_owned(),
-            1 => "1 match".to_owned(),
-            count => format!("{count} matches"),
-        };
-        rows.push(Row::Section { title: "Inbox".into(), subtitle: String::new() });
-        rows.push(Row::Button { id: "clear".into(), title: "Matches".into(), subtitle: summary, label: "Clear".into() });
+        rows.push(match inbox.len() {
+            0 => Row::Text { title: "No matches yet".into(), subtitle: String::new() },
+            count => Row::Button {
+                id: "clear".into(),
+                title: if count == 1 { "1 match".to_owned() } else { format!("{count} matches") },
+                subtitle: String::new(),
+                label: "Clear".into(),
+            },
+        });
         rows.extend(inbox.iter().rev().map(Match::row));
         drop(inbox);
         let _ = self.options.set_extra(rows);
     }
 
     fn setting(&self, id: &str, value: u8) {
-        match id {
-            "edit" => {
-                let opened = write_starter(&self.path).is_ok() && self.desktop.edit_file(keywords::FILE).is_ok();
-                self.options.set_notice(if opened { "" } else { "Could not open keywords.json." });
-            }
-            "clear" => {
-                if self.clear().is_err() {
-                    self.options.set_notice("Could not clear the inbox.");
-                }
-                self.show();
-            }
-            _ => {
-                let _ = self.options.handle(id, value);
-            }
+        if id == "clear" {
+            self.options.set_notice(if self.clear().is_ok() { "" } else { "The matches could not be cleared." });
+            self.show();
+        } else if self.options.handle(id, value) == Ok(true) && id == "keywords" {
+            self.read();
         }
-    }
-}
-
-/// The keywords file's text, or `None` while there is no file.
-fn read(path: &Path) -> Result<Option<String>, &'static str> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("Could not read keywords.json."),
-    };
-    let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| "Could not read keywords.json.")?;
-    if bytes.len() as u64 > FILE_LIMIT {
-        return Err("keywords.json is larger than 1 MB.");
-    }
-    String::from_utf8(bytes).map(Some).map_err(|_| "keywords.json is not UTF-8 text.")
-}
-
-fn write_starter(path: &Path) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    match OpenOptions::new().create_new(true).write(true).open(path) {
-        Ok(mut file) => file.write_all(keywords::STARTER.as_bytes()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
     }
 }
 
 struct KeywordNotify {
     shared: Arc<Shared>,
-    timer: Option<TaskHandle>,
 }
 
 impl Plugin for KeywordNotify {
@@ -309,27 +282,20 @@ impl Plugin for KeywordNotify {
         let shared = Shared {
             host,
             options: Options::load(host, OPTIONS)?,
-            desktop: host.desktop()?,
             events: host.events()?,
-            path: host.data_dir()?.join(keywords::FILE),
             keywords: RwLock::new(Arc::new(Keywords::default())),
             inbox: Mutex::new(VecDeque::new()),
-            seen: Mutex::new(None),
-            dirty: AtomicBool::new(false),
             sequence: Mutex::new(0),
         };
-        Ok(Self { shared: Arc::new(shared), timer: None })
+        Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        if write_starter(&shared.path).is_err() {
-            shared.host.log(LogLevel::WARN, "could not write the starter keywords.json");
-        }
         shared.load()?;
-        shared.options.publish("KeywordNotify", "Notifies you of messages that match your keywords.")?;
-        shared.file_changed();
-        shared.reload();
+        shared.options.publish("KeywordNotify", "Notifies you of messages that have your keywords.")?;
+        shared.import(&shared.host.data_dir()?);
+        shared.read();
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
@@ -337,23 +303,11 @@ impl Plugin for KeywordNotify {
         let events = Arc::clone(shared);
         shared
             .events
-            .subscribe(event_bit(EVENT_MESSAGE_CREATE) | event_bit(EVENT_MESSAGE_UPDATE), move |event| events.event(event))?;
-        // Saved keywords and new matches show within seconds, without a button.
-        let watcher = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(Duration::from_secs(2), Duration::from_secs(2), move || {
-            if watcher.file_changed() {
-                watcher.reload();
-            } else if watcher.dirty.swap(false, Ordering::AcqRel) {
-                watcher.show();
-            }
-            TimerAction::Continue
-        })?);
-        Ok(())
+            .subscribe(event_bit(EVENT_MESSAGE_CREATE) | event_bit(EVENT_MESSAGE_UPDATE), move |event| events.event(event))
     }
 
     fn stop(&mut self) -> Result<(), Status> {
         let _ = self.shared.events.unsubscribe();
-        self.timer = None;
         Ok(())
     }
 }
@@ -373,7 +327,7 @@ export_plugin! {
     id: "protonncord.keyword-notify",
     name: "KeywordNotify",
     version: "0.1.0",
-    capabilities: ["events", "settings", "storage", "desktop", "tasks"]
+    capabilities: ["events", "settings", "storage"]
 }
 
 #[cfg(test)]
@@ -392,7 +346,15 @@ mod tests {
             text: "hi proton".into(),
         };
         assert_eq!(Match::from_json("1".into(), record.to_json().as_bytes()), Some(record.clone()));
-        let Row::Text { title, subtitle } = record.row() else { panic!("not a text row") };
-        assert_eq!((title.as_str(), subtitle.as_str()), ("proton · Ann · Server · 14:02, 4 Dec", "hi proton"));
+        let Row::Tagged(tag, row) = record.row() else { panic!("no tag") };
+        let Row::Text { title, subtitle } = *row else { panic!("not a text row") };
+        assert_eq!((title.as_str(), subtitle.as_str(), tag.as_str()), ("Ann · Server · 14:02, 4 Dec", "hi proton", "proton"));
+    }
+
+    #[test]
+    fn a_tag_has_room_for_what_was_found() {
+        assert_eq!(short("be  right\nback"), "be right back");
+        assert_eq!(short(&"猫".repeat(30)).len(), 13 * 3 + 3);
+        assert!(short(&"a".repeat(200)).len() <= 60);
     }
 }

@@ -14,6 +14,7 @@ use protoncord_phoenix_api::{
 };
 use serde_json::{Map, Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     ffi::c_void,
     sync::{
         Arc, Mutex, PoisonError,
@@ -127,6 +128,50 @@ static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// menu no plugin adds to costs nothing.
 static KINDS: AtomicU32 = AtomicU32::new(0);
 
+/// A list on a plugin's page that names an item for the menus of what it
+/// lists: the item is the host's, ticked where the menu is of something on
+/// the list. See `settings::shaped`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct List {
+    /// The list's row on the page.
+    pub(crate) row: String,
+    pub(crate) label: String,
+    pub(crate) menus: Vec<u32>,
+    pub(crate) ids: HashSet<u64>,
+}
+
+/// The lists of each plugin, by its ID.
+static LISTS: Mutex<BTreeMap<String, Vec<List>>> = Mutex::new(BTreeMap::new());
+/// As [`KINDS`], for them.
+static LIST_KINDS: AtomicU32 = AtomicU32::new(0);
+/// The icon of an item that is on, among the `MENU_ICON_*`.
+pub(crate) const TICK: u32 = u32::MAX;
+
+/// Sets the lists of `plugin`'s page that have menu items; none takes the
+/// items away.
+pub(crate) fn set_lists(plugin: &str, lists: Vec<List>) {
+    let mut all = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if lists.is_empty() {
+        all.remove(plugin);
+    } else {
+        all.insert(plugin.to_owned(), lists);
+    }
+    let kinds = all.values().flatten().flat_map(|list| &list.menus).fold(0, |kinds, menu| kinds | 1 << menu);
+    LIST_KINDS.store(kinds, Ordering::Release);
+}
+
+impl Target {
+    /// What a menu of this kind is of, where a list can hold it.
+    fn listed_as(&self, menu: u32) -> Option<u64> {
+        match menu {
+            MENU_USER => self.user,
+            MENU_CHANNEL => self.channel,
+            MENU_GUILD => self.guild,
+            _ => None,
+        }
+    }
+}
+
 fn registrations() -> std::sync::MutexGuard<'static, Vec<Registration>> {
     REGISTRATIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -169,7 +214,7 @@ pub(crate) fn revoke(owner: u64) {
 /// Whether any plugin adds to menus of this kind: with items of its own,
 /// or a message's with items its projected row has.
 pub(crate) fn wanted(menu: u32) -> bool {
-    KINDS.load(Ordering::Acquire) & 1 << menu != 0 || (menu == MENU_MESSAGE && crate::projection::has_row_items())
+    (KINDS.load(Ordering::Acquire) | LIST_KINDS.load(Ordering::Acquire)) & 1 << menu != 0 || (menu == MENU_MESSAGE && crate::projection::has_row_items())
 }
 
 /// One item to add to a menu being built.
@@ -183,6 +228,32 @@ pub(crate) struct Shown {
     /// The message's projected row added it: a click goes to the projecting
     /// plugin (`projection::click_row`), not to a menu handler.
     pub(crate) row: bool,
+    /// A list on a plugin's page added it: a click puts what the menu is of
+    /// on the list, or takes it off.
+    pub(crate) list: Option<Listing>,
+}
+
+/// What clicking a list's item does: the plugin and row whose list it is,
+/// and whether what the menu is of goes on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Listing {
+    pub(crate) plugin: String,
+    pub(crate) id: u64,
+    pub(crate) on: bool,
+}
+
+/// Leaves out each item its plugin has listed already: one that is there for
+/// either of two needs is given under each, and a message may meet both.
+fn once_each(shown: &mut Vec<Shown>) {
+    let mut at = 0;
+    while at < shown.len() {
+        let same = |before: &Shown| (before.owner, before.menu, &before.label) == (shown[at].owner, shown[at].menu, &shown[at].label);
+        if shown[..at].iter().any(same) {
+            shown.remove(at);
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// The items to add to a menu opened on `target` that takes items of these
@@ -215,9 +286,11 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
                     label: item.label.clone(),
                     icon: item.icon,
                     row: false,
+                    list: None,
                 })
         })
         .collect();
+    once_each(&mut shown);
     if kinds.contains(&MENU_MESSAGE)
         && let Some(message) = &target.message
     {
@@ -228,9 +301,31 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
             label,
             icon: 0,
             row: true,
+            list: None,
         }));
     }
+    let lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    for (plugin, list) in lists.iter().flat_map(|(plugin, lists)| lists.iter().map(move |list| (plugin, list))) {
+        let of = list.menus.iter().filter(|&&menu| kinds.contains(&menu)).find_map(|&menu| Some((menu, target.listed_as(menu)?)));
+        if let Some((menu, id)) = of {
+            let on = list.ids.contains(&id);
+            shown.push(Shown {
+                menu,
+                owner: 0,
+                id: list.row.clone(),
+                label: list.label.clone(),
+                icon: if on { TICK } else { 0 },
+                row: false,
+                list: Some(Listing { plugin: plugin.clone(), id, on: !on }),
+            });
+        }
+    }
     shown
+}
+
+/// An item of a list was clicked. Called on Phoenix's UI thread.
+pub(crate) fn click_list(row: &str, listing: &Listing) {
+    crate::settings::shaped::clicked_in_menu(&listing.plugin, row, listing.id, listing.on);
 }
 
 /// Tells the plugin that owns the item that it was clicked. Called on
@@ -726,6 +821,14 @@ mod tests {
         support(MENU_USER);
         assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_some());
         assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), None);
+    }
+
+    #[test]
+    fn an_item_listed_under_two_needs_shows_once() {
+        let item = |owner, id: &str, label: &str| Shown { menu: MENU_MESSAGE, owner, id: id.into(), label: label.into(), icon: 0, row: false, list: None };
+        let mut shown = vec![item(1, "files", "Hide Media"), item(2, "hide", "Hide Media"), item(1, "embeds", "Hide Media"), item(1, "show", "Show Media")];
+        once_each(&mut shown);
+        assert_eq!(shown.iter().map(|shown| shown.id.as_str()).collect::<Vec<_>>(), ["files", "hide", "show"]);
     }
 
     #[test]

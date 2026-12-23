@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["commands", "actions", "desktop", "tasks", "settings", "storage"],
+  "capabilities": ["commands", "actions", "desktop", "tasks", "settings"],
   "permissions": { "discord": ["interface"], "account": ["friends"], "desktop": ["dialogs", "clipboard"] },
   "description": "Makes, lists and revokes friend invite links with slash commands.",
   "authors": ["ProtonnCord"],

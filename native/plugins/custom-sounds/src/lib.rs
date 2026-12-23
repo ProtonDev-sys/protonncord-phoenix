@@ -1,6 +1,8 @@
 //! CustomSounds: Vencord's plugin of the same name for Phoenix. Any of the
 //! sounds Phoenix lists in its settings plays a file the user chose
-//! instead, through `protoncord.audio`.
+//! instead, through `protoncord.audio`. The page has a dropdown of the
+//! sounds, which opens a file for the one picked, and a row for each that
+//! plays a file.
 //!
 //! A chosen file is copied into the plugin's own folder as
 //! `sounds/<sound>.<kind>`, with its original name kept in `sounds.json`
@@ -32,54 +34,47 @@ const fn sound(name: &'static str, title: &'static str, versions: &'static [&'st
     Sound { name, title, versions }
 }
 
-/// Sections of the page, each with its sounds, as Phoenix's settings
-/// order them.
-const SECTIONS: &[(&str, &[Sound])] = &[
-    ("Notifications", &[
-        sound("message1", "New Message", &["asmr_message1", "bit_message1", "bop_message1", "ducky_message1", "lofi_message1", "halloween_message1"]),
-        sound("message3", "New Message in the channel I'm reading", &[]),
-        sound("call_ringing", "Incoming Ring", &["call_ringing_beat", "call_ringing_snow_halation", "halloween_call_ringing", "winter_call_ringing"]),
-    ]),
-    ("Voice and video", &[
-        sound("deafen", "Deafen", &["halloween_deafen", "winter_deafen"]),
-        sound("undeafen", "Undeafen", &["halloween_undeafen", "winter_undeafen"]),
-        sound("mute", "Mute", &["halloween_mute", "winter_mute"]),
-        sound("unmute", "Unmute", &["halloween_unmute", "winter_unmute"]),
-        sound("camera_on", "Camera On", &[]),
-        sound("camera_off", "Camera Off", &[]),
-        sound("disconnect", "Voice Disconnected", &["halloween_disconnect", "winter_disconnect"]),
-        sound("ptt_start", "PTT Activate", &[]),
-        sound("ptt_stop", "PTT Deactivate", &[]),
-        sound("user_join", "User Join", &["halloween_user_join", "winter_user_join"]),
-        sound("user_leave", "User Leave", &["halloween_user_leave", "winter_user_leave"]),
-        sound("user_moved", "User Moved", &[]),
-        sound("call_calling", "Outgoing Ring", &["halloween_call_calling", "winter_call_calling"]),
-        sound("stream_started", "Stream Started", &[]),
-        sound("stream_ended", "Stream Stopped", &[]),
-        sound("stream_user_joined", "Viewer Join", &[]),
-        sound("stream_user_left", "Viewer Leave", &[]),
-        sound("activity_launch", "Activity Start", &[]),
-        sound("activity_end", "Activity End", &[]),
-        sound("activity_user_join", "Activity User Join", &[]),
-        sound("activity_user_left", "Activity User Leave", &[]),
-        sound("reconnect", "Invited to Speak", &[]),
-    ]),
+/// Phoenix's sounds, as its settings order them.
+const SOUNDS: &[Sound] = &[
+    sound("message1", "New Message", &["asmr_message1", "bit_message1", "bop_message1", "ducky_message1", "lofi_message1", "halloween_message1"]),
+    sound("message3", "New Message in the channel I'm reading", &[]),
+    sound("call_ringing", "Incoming Ring", &["call_ringing_beat", "call_ringing_snow_halation", "halloween_call_ringing", "winter_call_ringing"]),
+    sound("deafen", "Deafen", &["halloween_deafen", "winter_deafen"]),
+    sound("undeafen", "Undeafen", &["halloween_undeafen", "winter_undeafen"]),
+    sound("mute", "Mute", &["halloween_mute", "winter_mute"]),
+    sound("unmute", "Unmute", &["halloween_unmute", "winter_unmute"]),
+    sound("camera_on", "Camera On", &[]),
+    sound("camera_off", "Camera Off", &[]),
+    sound("disconnect", "Voice Disconnected", &["halloween_disconnect", "winter_disconnect"]),
+    sound("ptt_start", "PTT Activate", &[]),
+    sound("ptt_stop", "PTT Deactivate", &[]),
+    sound("user_join", "User Join", &["halloween_user_join", "winter_user_join"]),
+    sound("user_leave", "User Leave", &["halloween_user_leave", "winter_user_leave"]),
+    sound("user_moved", "User Moved", &[]),
+    sound("call_calling", "Outgoing Ring", &["halloween_call_calling", "winter_call_calling"]),
+    sound("stream_started", "Stream Started", &[]),
+    sound("stream_ended", "Stream Stopped", &[]),
+    sound("stream_user_joined", "Viewer Join", &[]),
+    sound("stream_user_left", "Viewer Leave", &[]),
+    sound("activity_launch", "Activity Start", &[]),
+    sound("activity_end", "Activity End", &[]),
+    sound("activity_user_join", "Activity User Join", &[]),
+    sound("activity_user_left", "Activity User Leave", &[]),
+    sound("reconnect", "Invited to Speak", &[]),
 ];
 
 const TITLE: &str = "CustomSounds";
-const DESCRIPTION: &str = "Plays sound files of your own in place of Phoenix's sounds.";
+const DESCRIPTION: &str = "Plays sound files of your own in place of Discord's.";
 /// The folder under the plugin's own, and the file naming what was chosen.
 const FOLDER: &str = "sounds";
 const NAMES: &str = "sounds.json";
-const CHOOSE: &str = ".choose";
+/// The dropdown's ID, and what it says before a sound is picked.
+const REPLACE: &str = "replace";
+const PICK: &str = "Choose a sound";
 const RESET: &str = ".reset";
 
-fn sounds() -> impl Iterator<Item = &'static Sound> {
-    SECTIONS.iter().flat_map(|(_, sounds)| sounds.iter())
-}
-
 fn find(name: &str) -> Option<&'static Sound> {
-    sounds().find(|sound| sound.name == name)
+    SOUNDS.iter().find(|sound| sound.name == name)
 }
 
 /// Every name Phoenix may load `sound` by.
@@ -106,31 +101,26 @@ impl PartialEq for Sound {
     }
 }
 
-fn asked(id: &str) -> Option<Asked> {
-    if let Some(name) = id.strip_suffix(CHOOSE) {
-        return find(name).map(Asked::Choose);
+/// `value` is the option picked, for the dropdown; its first is no sound.
+fn asked(id: &str, value: u8) -> Option<Asked> {
+    if id == REPLACE {
+        return SOUNDS.get(usize::from(value).checked_sub(1)?).map(Asked::Choose);
     }
     id.strip_suffix(RESET).and_then(find).map(Asked::Reset)
 }
 
-/// What the first section says.
-const HOW: &str = "Choose opens a sound file: MP3, WAV, Ogg, FLAC or M4A, up to 8 MB.";
+/// The rows of the sounds that play a file: ID, title and the file's name.
+fn replaced(chosen: &Map<String, Value>) -> Vec<(String, &'static str, String)> {
+    let row = |sound: &Sound| {
+        let file = chosen.get(sound.name)?.as_str()?;
+        Some((format!("{}{RESET}", sound.name), sound.title, shown(file)))
+    };
+    SOUNDS.iter().filter_map(row).collect()
+}
 
-/// The rows of the page, given each chosen sound's original file name:
-/// ID, title, subtitle, button label, and whether it is a button.
-fn rows(chosen: &Map<String, Value>) -> Vec<(String, &'static str, String, &'static str, bool)> {
-    let mut rows = Vec::new();
-    for (index, &(section, sounds)) in SECTIONS.iter().enumerate() {
-        let subtitle = if index == 0 { HOW } else { "" };
-        rows.push((String::new(), section, subtitle.to_owned(), "", false));
-        for sound in sounds {
-            match chosen.get(sound.name).and_then(Value::as_str) {
-                Some(file) => rows.push((format!("{}{RESET}", sound.name), sound.title, file.to_owned(), "Reset", true)),
-                None => rows.push((format!("{}{CHOOSE}", sound.name), sound.title, "Phoenix's".to_owned(), "Choose", true)),
-            }
-        }
-    }
-    rows
+/// A file's name as a row says it.
+fn shown(file: &str) -> String {
+    if file.chars().nth(80).is_none() { file.to_owned() } else { file.chars().take(79).chain(['\u{2026}']).collect() }
 }
 
 struct CustomSounds {
@@ -170,19 +160,11 @@ impl CustomSounds {
     }
 
     fn publish(&self) {
-        let chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let rows = rows(&chosen);
+        let rows = replaced(&self.chosen.lock().unwrap_or_else(PoisonError::into_inner));
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut items: Vec<SettingsItem<'_>> = rows
-            .iter()
-            .map(|(id, title, subtitle, label, button)| {
-                if *button {
-                    SettingsItem::Button { id, title, subtitle, label }
-                } else {
-                    SettingsItem::Section { title, subtitle }
-                }
-            })
-            .collect();
+        let options: Vec<&str> = std::iter::once(PICK).chain(SOUNDS.iter().map(|sound| sound.title)).collect();
+        let mut items = vec![SettingsItem::Choice { id: REPLACE, title: "Replace a sound", subtitle: "", options: &options, chosen: 0 }];
+        items.extend(rows.iter().map(|(id, title, file)| SettingsItem::Button { id, title, subtitle: file, label: "Reset" }));
         if !notice.is_empty() {
             items.push(SettingsItem::Text { title: "Could not do that", subtitle: &notice });
         }
@@ -193,20 +175,37 @@ impl CustomSounds {
         *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = notice.to_owned();
     }
 
-    /// Gives Phoenix every kept file, as the plugin starts.
+    /// Gives Phoenix every kept file, as the plugin starts. One that is
+    /// gone is chosen no more; one Phoenix does not take now it may take
+    /// after an update.
     fn give_kept(&self) {
         let names: Vec<&Sound> = {
             let chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
-            sounds().filter(|sound| chosen.contains_key(sound.name)).collect()
+            SOUNDS.iter().filter(|sound| chosen.contains_key(sound.name)).collect()
         };
         for sound in names {
-            let bytes = self.kept(sound).and_then(|path| fs::read(path).ok());
-            let given = bytes.as_deref().filter(|bytes| sound_kind(bytes).is_some()).map(|bytes| self.give(sound, bytes));
-            if !matches!(given, Some(Ok(()))) {
-                self.host.log(LogLevel::WARN, &format!("the file chosen for {} cannot be played; Phoenix's is kept", sound.title));
-                self.chosen.lock().unwrap_or_else(PoisonError::into_inner).remove(sound.name);
+            match self.kept_bytes(sound).map(|bytes| self.give(sound, &bytes)) {
+                Some(Ok(())) => {}
+                Some(Err(status)) => {
+                    self.host.log(LogLevel::WARN, &format!("Phoenix did not take the file chosen for {}: status {status}", sound.title));
+                }
+                None => {
+                    self.host.log(LogLevel::WARN, &format!("the file chosen for {} is gone; Phoenix's plays", sound.title));
+                    self.chosen.lock().unwrap_or_else(PoisonError::into_inner).remove(sound.name);
+                }
             }
         }
+    }
+
+    /// What is kept for `sound`, if it is a sound file.
+    fn kept_bytes(&self, sound: &Sound) -> Option<Vec<u8>> {
+        self.kept(sound).and_then(|path| fs::read(path).ok()).filter(|bytes| sound_kind(bytes).is_some())
+    }
+
+    /// Gives Phoenix what `sound` played before: the file kept for it, or
+    /// its own.
+    fn give_back(&self, sound: &Sound) {
+        let _ = self.give(sound, &self.kept_bytes(sound).unwrap_or_default());
     }
 
     fn choose(&self, sound: &'static Sound) {
@@ -214,21 +213,24 @@ impl CustomSounds {
             Ok(Some(chosen)) => chosen,
             Ok(None) => return,
             Err(_) => {
-                self.set_notice("That is not a sound file Phoenix can play, or it is larger than 8 MB.");
+                self.set_notice("It takes an MP3, WAV, Ogg, FLAC or M4A file of up to 8 MB.");
                 return;
             }
         };
         let Some(kind) = sound_kind(&chosen.bytes) else {
-            self.set_notice("That is not a sound file Phoenix can play.");
+            self.set_notice("It takes an MP3, WAV, Ogg, FLAC or M4A file of up to 8 MB.");
             return;
         };
-        if self.keep(sound, kind, &chosen.bytes).is_err() {
-            self.set_notice("The file could not be kept in the plugin's folder.");
+        // Phoenix has it before it takes the place of the one kept: what
+        // played before still does when either fails.
+        if self.give(sound, &chosen.bytes).is_err() {
+            self.give_back(sound);
+            self.set_notice("Discord did not take that file.");
             return;
         }
-        if self.give(sound, &chosen.bytes).is_err() {
-            let _ = self.give(sound, &[]);
-            self.set_notice("Phoenix did not take that file.");
+        if self.keep(sound, kind, &chosen.bytes).is_err() {
+            self.give_back(sound);
+            self.set_notice("The file could not be kept in the plugin's folder.");
             return;
         }
         self.set_notice("");
@@ -241,10 +243,10 @@ impl CustomSounds {
     /// earlier one for the sound.
     fn keep(&self, sound: &Sound, kind: &str, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(self.sound_folder())?;
-        if let Some(old) = self.kept(sound) {
-            fs::remove_file(old)?;
-        }
-        fs::write(self.sound_folder().join(format!("{}.{kind}", sound.name)), bytes)
+        let new = self.sound_folder().join(format!("{}.{kind}", sound.name));
+        let old = self.kept(sound).filter(|old| *old != new);
+        fs::write(&new, bytes)?;
+        old.map_or(Ok(()), fs::remove_file)
     }
 
     fn reset(&self, sound: &'static Sound) {
@@ -292,12 +294,12 @@ impl Plugin for CustomSounds {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, _value: u8) {
+unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin instance.
         let plugin = unsafe { &*user.cast::<CustomSounds>() };
         let Ok(id) = (unsafe { id.as_str() }) else { return };
-        match asked(id) {
+        match asked(id, value) {
             Some(Asked::Choose(sound)) => plugin.choose(sound),
             Some(Asked::Reset(sound)) => plugin.reset(sound),
             None => return,
@@ -333,7 +335,7 @@ mod tests {
             winter_unmute winter_user_join winter_user_leave";
         let bundled: Vec<&str> = bundled.split_whitespace().collect();
         let mut seen = Vec::new();
-        for sound in sounds() {
+        for sound in SOUNDS {
             for name in every_name(sound) {
                 assert!(bundled.contains(&name), "{name}");
                 assert!(protoncord_phoenix_api::is_sound_name(name), "{name}");
@@ -342,7 +344,7 @@ mod tests {
             }
         }
         // Every holiday version of a listed sound is listed with it.
-        for sound in sounds() {
+        for sound in SOUNDS {
             for holiday in [format!("halloween_{}", sound.name), format!("winter_{}", sound.name)] {
                 if bundled.contains(&holiday.as_str()) {
                     assert!(sound.versions.contains(&holiday.as_str()), "{holiday}");
@@ -353,23 +355,26 @@ mod tests {
 
     #[test]
     fn events_name_the_sound_and_what_to_do() {
-        assert_eq!(asked("message1.choose"), Some(Asked::Choose(find("message1").unwrap())));
-        assert_eq!(asked("user_join.reset"), Some(Asked::Reset(find("user_join").unwrap())));
-        assert_eq!(asked("nope.choose"), None);
-        assert_eq!(asked("message1"), None);
+        assert_eq!(asked(REPLACE, 1), Some(Asked::Choose(find("message1").unwrap())));
+        assert_eq!(asked(REPLACE, SOUNDS.len() as u8), Some(Asked::Choose(find("reconnect").unwrap())));
+        // What the dropdown says before one is picked is no sound.
+        assert_eq!(asked(REPLACE, 0), None);
+        assert_eq!(asked(REPLACE, 200), None);
+        assert_eq!(asked("user_join.reset", 0), Some(Asked::Reset(find("user_join").unwrap())));
+        assert_eq!(asked("nope.reset", 0), None);
+        assert_eq!(asked("message1", 1), None);
     }
 
     #[test]
     fn the_page_shows_what_was_chosen() {
         let mut chosen = Map::new();
+        assert_eq!(replaced(&chosen), []);
+        chosen.insert("mute".into(), Value::from("a".repeat(200)));
         chosen.insert("message1".into(), Value::from("ping.wav"));
-        let rows = rows(&chosen);
-        assert_eq!(rows.len(), SECTIONS.len() + sounds().count());
-        assert!(rows.len() <= 64);
-        let message = rows.iter().find(|row| row.1 == "New Message").unwrap();
-        assert_eq!((message.0.as_str(), message.2.as_str(), message.3), ("message1.reset", "ping.wav", "Reset"));
-        let mute = rows.iter().find(|row| row.1 == "Mute").unwrap();
-        assert_eq!((mute.0.as_str(), mute.2.as_str(), mute.3), ("mute.choose", "Phoenix's", "Choose"));
+        let rows = replaced(&chosen);
+        assert_eq!(rows[0], ("message1.reset".to_owned(), "New Message", "ping.wav".to_owned()));
+        assert_eq!((rows.len(), rows[1].1, rows[1].2.chars().count()), (2, "Mute", 80));
+        assert!(SOUNDS.iter().all(|sound| sound.title.chars().count() <= 60));
     }
 
     #[test]

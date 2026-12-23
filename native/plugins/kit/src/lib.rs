@@ -3,18 +3,28 @@
 
 pub use serde_json;
 pub mod cdn;
+pub mod clock;
 pub mod authors;
 pub mod commands;
+pub mod fetch;
 pub mod render;
 pub mod header;
+pub mod invites;
+pub mod known;
 pub mod member_list;
+pub mod people;
 pub mod lzutf8;
 pub mod presence;
 pub mod sounds;
+pub mod soon;
+pub mod pings;
+pub mod voice;
 pub mod servers;
 pub mod zip;
 pub mod palette;
 pub mod gif;
+pub mod saved;
+pub mod text;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.
@@ -103,21 +113,21 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    /// Whether it is text to read: a `text/` type, or a name with a
-    /// source or text file's extension where Discord gave no type.
+    /// Whether it is text to read: a `text/` type, one Discord read a
+    /// character set for, or a name with a source or text file's extension,
+    /// whose type may be a guess (`.ts` is `video/mp2t`).
     pub fn is_text(&self) -> bool {
         const EXTENSIONS: &[&str] = &[
             "txt", "md", "log", "json", "csv", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs", "py", "js", "ts",
             "tsx", "jsx", "c", "h", "cpp", "hpp", "cs", "java", "kt", "go", "lua", "sh", "ps1", "bat", "html", "css", "sql",
         ];
         let kind = self.content_type.as_deref().unwrap_or_default();
-        let kind = kind.split(';').next().unwrap_or_default().trim();
-        if kind.starts_with("text/") || matches!(kind, "application/json" | "application/xml" | "application/x-sh") {
+        let (kind, charset) = kind.split_once(';').map_or((kind, false), |(kind, rest)| (kind, rest.contains("charset=")));
+        if charset || kind.starts_with("text/") || matches!(kind.trim(), "application/json" | "application/xml" | "application/x-sh") {
             return true;
         }
         let extension = self.filename.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
-        (kind.is_empty() || kind == "application/octet-stream")
-            && extension.is_some_and(|extension| EXTENSIONS.contains(&extension.as_str()))
+        extension.is_some_and(|extension| EXTENSIONS.contains(&extension.as_str()))
     }
 }
 
@@ -288,7 +298,7 @@ pub fn local_date() -> String {
 
 /// `text` on one line and at most `most` characters, for a settings row.
 pub fn one_line(text: &str, most: usize) -> String {
-    let mut words = text.split_whitespace();
+    let mut words = text.split(|letter: char| letter.is_whitespace() || letter.is_control()).filter(|word| !word.is_empty());
     let Some(first) = words.next() else { return "(no text)".to_owned() };
     let mut line = first.chars().chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())));
     let mut cut: String = line.by_ref().take(most).collect();
@@ -296,6 +306,23 @@ pub fn one_line(text: &str, most: usize) -> String {
         cut.push('\u{2026}');
     }
     cut
+}
+
+/// `text` as Discord's markdown draws it as it is written: its markup
+/// escaped, its control characters gone, and cut after `most` characters.
+pub fn plain(text: &str, most: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (count, letter) in text.chars().filter(|letter| !letter.is_control()).enumerate() {
+        if count == most {
+            out.push('\u{2026}');
+            break;
+        }
+        if "\\*_~`|[]()<>#-:".contains(letter) {
+            out.push('\\');
+        }
+        out.push(letter);
+    }
+    out
 }
 
 /// IDs written in a line of text, separated by commas or spaces.
@@ -380,6 +407,13 @@ mod tests {
         assert_eq!(one_line(&"a".repeat(20), 10).chars().count(), 11);
         assert_eq!(ids("1, 2,x\n3"), std::collections::HashSet::from([1, 2, 3]));
         assert_eq!(user_name(&serde_json::json!({"username": "ann", "global_name": null})), Some("ann"));
+    }
+
+    #[test]
+    fn markup_is_written_out() {
+        assert_eq!(plain("a *b*\n[c](d)", 20), "a \\*b\\*\\[c\\]\\(d\\)");
+        assert_eq!(plain("abcdef", 3), "abc\u{2026}");
+        assert_eq!(plain("abc", 3), "abc");
     }
 
     #[test]
@@ -474,6 +508,14 @@ mod tests {
         assert_eq!((attachments[0].id, attachments[0].size), (5, 12));
         let text: Vec<bool> = attachments.iter().map(Attachment::is_text).collect();
         assert_eq!(text, [true, true, false]);
+        let typed = |filename: &str, kind: &str| Attachment {
+            filename: filename.into(),
+            content_type: Some(kind.into()),
+            ..Attachment::default()
+        };
+        assert!(typed("index.ts", "video/mp2t").is_text());
+        assert!(typed("site.webmanifest", "application/manifest+json; charset=utf-8").is_text());
+        assert!(!typed("clip.mp4", "video/mp4").is_text());
         assert!(clicked_attachments(r#"{"message":{"id":"1"}}"#).is_empty());
     }
 

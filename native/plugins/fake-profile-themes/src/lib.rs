@@ -10,21 +10,18 @@ use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options, Row},
 };
+use protonncord_plugin_kit::{saved::take_over, serde_json};
 use std::{ffi::c_void, sync::Arc};
 
-const DESCRIPTION: &str = "Profile theme colours without Nitro, hidden in the bio as invisible 3y3 text.";
-const NITRO_FIRST: &str = "nitro_first";
+const DESCRIPTION: &str = "Gives profiles theme colours without Nitro, kept as invisible text in the bio.";
+const PRIMARY: &str = "primary";
+const ACCENT: &str = "accent";
+/// Both colours in one text, as an earlier version kept them.
 const COLOURS: &str = "colours";
 const COPY: &str = "copy";
-/// The colours until others are typed.
-const FIRST: &str = "#5865f2, #eb459e";
+const FOR_WHOM: &str = "Shown to people with this plugin or Vencord, not to you";
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Profiles", ""),
-    Opt::switch(NITRO_FIRST, "Nitro colours first", "", true),
-    Opt::section("Your colours", ""),
-    Opt::field(COLOURS, "Primary and accent", FIRST, FIRST),
-];
+const OPTIONS: &[Opt] = &[Opt::colour(PRIMARY, "Primary", "", "#5865f2"), Opt::colour(ACCENT, "Accent", "", "#eb459e")];
 
 /// Where Unicode's tag characters start: each stands for the ASCII
 /// character at the same offset.
@@ -60,7 +57,8 @@ fn colour(text: &str) -> Option<(u32, &str)> {
     Some((u32::from_str_radix(&text[..digits], 16).ok()?, &text[digits..]))
 }
 
-/// The colours typed on the settings page: `#rrggbb,#rrggbb`.
+/// Two colours in one text, `#rrggbb,#rrggbb`: what CopyProfileColors copies
+/// from somebody's profile.
 fn typed(text: &str) -> Option<[u32; 2]> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let (primary, accent) = text.split_once(',')?;
@@ -71,11 +69,12 @@ fn typed(text: &str) -> Option<[u32; 2]> {
     Some([read(primary)?, read(accent)?])
 }
 
-/// The hook's answer for a profile: its hidden colours as its theme.
-fn answer(json: &str, nitro_first: bool) -> Option<String> {
+/// The hook's answer for a profile: its hidden colours as its theme, unless
+/// it has colours of its own from Nitro.
+fn answer(json: &str) -> Option<String> {
     let profile: serde_json::Value = serde_json::from_str(json).ok()?;
     let own = &profile["user_profile"];
-    if nitro_first && own["theme_colors"].as_array().is_some_and(|colours| colours.len() == 2) {
+    if own["theme_colors"].as_array().is_some_and(|colours| colours.len() == 2) {
         return None;
     }
     let [primary, accent] = decode(own["bio"].as_str()?)?;
@@ -90,14 +89,19 @@ struct Shared {
 impl Shared {
     fn event(&self, id: &str, value: u8) {
         if id != COPY {
-            let _ = self.options.handle(id, value);
+            // Two colours pasted in either field are both.
+            let both = self.options.settings().input_text(id, 0).ok().and_then(|text| typed(&text));
+            if let Some([primary, accent]) = both {
+                let _ = self.options.set_text(PRIMARY, &format!("#{primary:06x}"));
+                let _ = self.options.set_text(ACCENT, &format!("#{accent:06x}"));
+                let _ = self.options.republish();
+            } else {
+                let _ = self.options.handle(id, value);
+            }
             return;
         }
-        let written = self.options.text(COLOURS);
-        let Some([primary, accent]) = typed(if written.is_empty() { FIRST } else { &written }) else {
-            self.options.set_notice("The colours are not two hex colours, such as #5865f2,#eb459e.");
-            return;
-        };
+        let read = |id| colour(&self.options.text(id)).map_or(0, |(colour, _)| colour);
+        let (primary, accent) = (read(PRIMARY), read(ACCENT));
         match self.host.desktop().and_then(|desktop| desktop.set_clipboard_text(&encode(primary, accent))) {
             Ok(()) => {
                 self.options.set_notice("");
@@ -114,6 +118,10 @@ struct FakeProfileThemes {
 
 impl Plugin for FakeProfileThemes {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, PRIMARY, &[COLOURS], |old| match old.text(COLOURS).and_then(typed) {
+            Some([primary, accent]) => vec![(PRIMARY, format!("#{primary:06x}")), (ACCENT, format!("#{accent:06x}"))],
+            None => Vec::new(),
+        });
         Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)? }) })
     }
 
@@ -123,15 +131,14 @@ impl Plugin for FakeProfileThemes {
         shared.options.set_extra(vec![Row::Button {
             id: COPY.into(),
             title: "Colours for your bio".into(),
-            subtitle: String::new(),
+            subtitle: FOR_WHOM.into(),
             label: "Copy".into(),
         }])?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        let hook = Arc::clone(shared);
-        shared.host.profiles()?.set(move |profile| answer(profile.json, hook.options.on(NITRO_FIRST)))?;
+        shared.host.profiles()?.set(|profile| answer(profile.json))?;
         shared.host.log(LogLevel::INFO, "active");
         Ok(())
     }
@@ -188,15 +195,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_theme_is_shown_unless_nitro_comes_first() {
+    fn a_hidden_theme_is_shown_where_nitro_gives_none() {
         let bio = format!("bio{}", encode(1, 2)).replace('"', "");
         let plain = serde_json::json!({"user": {"id": "1"}, "user_profile": {"bio": bio}}).to_string();
         let nitro = serde_json::json!({"user": {"id": "1"}, "user_profile": {"bio": bio, "theme_colors": [3, 4]}}).to_string();
-        assert_eq!(answer(&plain, true).as_deref(), Some(r#"{"theme":[1,2]}"#));
-        assert_eq!(answer(&nitro, true), None);
-        assert_eq!(answer(&nitro, false).as_deref(), Some(r#"{"theme":[1,2]}"#));
+        assert_eq!(answer(&plain).as_deref(), Some(r#"{"theme":[1,2]}"#));
+        assert_eq!(answer(&nitro), None);
         let none = serde_json::json!({"user_profile": {"bio": "hi"}}).to_string();
-        assert_eq!(answer(&none, false), None);
+        assert_eq!(answer(&none), None);
     }
 
     #[test]
@@ -205,11 +211,12 @@ mod tests {
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
         let items = manifest["settings"]["items"].as_array().unwrap();
-        assert_eq!(items[1]["id"], NITRO_FIRST);
-        assert_eq!(items[3]["id"], COLOURS);
-        assert_eq!(items[3]["value"], FIRST);
-        assert_eq!(items[3]["hint"], FIRST);
-        assert_eq!(items[4]["id"], COPY);
+        assert_eq!(items.len(), OPTIONS.len() + 1);
+        for (item, option) in items.iter().zip(OPTIONS) {
+            let Opt::Shaped { id, title, default, .. } = *option else { panic!() };
+            assert_eq!((&item["id"], &item["title"], &item["value"], &item["shape"]), (&id.into(), &title.into(), &default.into(), &"colour".into()));
+        }
+        assert_eq!((&items[2]["id"], &items[2]["subtitle"]), (&COPY.into(), &FOR_WHOM.into()));
         assert_eq!(manifest["capabilities"], serde_json::json!(["profiles", "settings", "storage", "desktop"]));
         assert_eq!(manifest["tags"], serde_json::json!(["Appearance", "Customisation"]));
     }

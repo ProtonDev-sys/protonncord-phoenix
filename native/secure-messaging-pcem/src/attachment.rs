@@ -12,10 +12,17 @@ use zeroize::Zeroizing;
 pub const LIMIT: usize = 500 * 1024 * 1024;
 pub const MAX_FILES: usize = 10;
 pub const DETACHED_MIME: &str = "application/vnd.protonn-cord.secure-message";
+/// The name of the file that holds the text of a message too long for its
+/// envelope.
+pub const DETACHED_NAME: &str = "message.txt";
+
+/// What the body of a message starts with whose text is one of its files.
+pub const DETACHED_BODY: &str = "PCET1:";
 const META_LIMIT: usize = 8192;
 const ROOT: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-root\0";
 const KDF: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-kdf\0";
 
+#[derive(Clone, Copy)]
 pub struct File<'a> {
     pub name: &'a str,
     pub mime: &'a str,
@@ -792,7 +799,45 @@ pub fn seal(
     caption: &str,
     files: &[File<'_>],
 ) -> Result<(Zeroizing<String>, Vec<Vec<u8>>)> {
-    if !(1..=MAX_FILES).contains(&files.len()) || caption.encode_utf16().count() > super::MAX_TEXT {
+    if caption.encode_utf16().count() > super::MAX_TEXT {
+        return Err(Error::Format);
+    }
+    let (descriptor, blobs) = seal_bundle(channel, author, files)?;
+    Ok((Zeroizing::new(format!("PCEA2:{}", super::json(&(caption, descriptor.fields())))), blobs))
+}
+
+/// As [`seal`], for a message whose text is too long for its envelope: the
+/// text is sealed as the last file of the bundle, as the Electron client
+/// sends one, and readers show it as the message's text.
+pub fn seal_detached(
+    channel: &str,
+    author: &str,
+    text: &str,
+    files: &[File<'_>],
+) -> Result<(Zeroizing<String>, Vec<Vec<u8>>)> {
+    let index = files.len();
+    let text = File { name: DETACHED_NAME, mime: DETACHED_MIME, data: text.as_bytes(), spoiler: false };
+    let files: Vec<File> = files.iter().copied().chain([text]).collect();
+    let (descriptor, blobs) = seal_bundle(channel, author, &files)?;
+    Ok((Zeroizing::new(format!("{DETACHED_BODY}{}", super::json(&(descriptor.fields(), index)))), blobs))
+}
+
+/// What opens a bundle, as its message's body names it.
+struct Descriptor {
+    id: String,
+    key: Zeroizing<String>,
+    count: usize,
+    root: String,
+}
+
+impl Descriptor {
+    fn fields(&self) -> (&str, &str, usize, &str) {
+        (&self.id, &self.key, self.count, &self.root)
+    }
+}
+
+fn seal_bundle(channel: &str, author: &str, files: &[File<'_>]) -> Result<(Descriptor, Vec<Vec<u8>>)> {
+    if !(1..=MAX_FILES).contains(&files.len()) {
         return Err(Error::Format);
     }
     let mut rng = StdRng::from_os_rng();
@@ -846,19 +891,13 @@ pub fn seal(
         bundle.count,
         blobs.iter().map(|b| Sha256::digest(b).into()),
     );
-    let compact = (
-        caption,
-        (
-            encode(bundle.id),
-            encode(*bundle.key),
-            bundle.count,
-            encode(root),
-        ),
-    );
-    Ok((
-        Zeroizing::new(format!("PCEA2:{}", super::json(&compact))),
-        blobs,
-    ))
+    let descriptor = Descriptor {
+        id: encode(bundle.id),
+        key: Zeroizing::new(encode(*bundle.key)),
+        count: bundle.count,
+        root: encode(root),
+    };
+    Ok((descriptor, blobs))
 }
 
 pub struct Content {

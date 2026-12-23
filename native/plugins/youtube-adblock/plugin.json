@@ -14,8 +14,6 @@
   "settings": {
     "title": "YoutubeAdblock",
     "description": "YouTube embeds play without ads.",
-    "items": [
-      {"kind": "text", "title": "Players", "subtitle": "The player is changed when it starts: a video already playing keeps its ads"}
-    ]
+    "items": []
   }
 }

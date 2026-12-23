@@ -6,7 +6,7 @@ mod provider;
 use protoncord_phoenix_api::{
     COMPOSER_ACTIVE, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, ERROR, Host, INVALID_ARGUMENT, LogLevel,
     Net, OK, Outgoing, PLUGIN_PANICKED, PcOp, PcStr, Plugin, Settings, SettingsItem, Status,
-    TaskHandle, TimerAction, Translation, export_plugin,
+    Translation, export_plugin,
 };
 use provider::{Config, Provider};
 use std::{
@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -76,8 +76,6 @@ struct State {
     status: Mutex<String>,
     /// What the page last showed, so unchanged refreshes are skipped.
     shown: Mutex<String>,
-    /// The settings file's size and time when the timer last looked.
-    seen: Mutex<Option<Stamp>>,
     /// The channel whose composer menu was last opened, if any.
     open_channel: Mutex<u64>,
     /// Whether the outgoing send hook was registered.
@@ -86,7 +84,7 @@ struct State {
     sent: Mutex<VecDeque<Sent>>,
 }
 
-struct Translate(Arc<State>, Option<TaskHandle>);
+struct Translate(Arc<State>);
 
 impl Plugin for Translate {
     fn new(host: Host) -> Result<Self, Status> {
@@ -98,11 +96,10 @@ impl Plugin for Translate {
             config: host.data_dir()?.join(CONFIG),
             status: Mutex::new(String::new()),
             shown: Mutex::new(String::new()),
-            seen: Mutex::new(None),
             open_channel: Mutex::new(0),
             can_send: AtomicBool::new(false),
             sent: Mutex::new(VecDeque::new()),
-        }), None))
+        })))
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -138,26 +135,10 @@ impl Plugin for Translate {
                     .log(LogLevel::INFO, "outgoing auto-translate disabled: send hook unavailable");
             }
         }
-        // A host that will not show the page (one from before the language
-        // lists were dropdowns, until Phoenix is restarted with the one this
-        // came with) still translates: the timer below tries again.
+        // A host that will not show the page still translates.
         if let Err(status) = self.0.refresh() {
-            self.0.host.log(LogLevel::WARN, &format!("the settings page could not be shown yet ({status:?})"));
-            self.0.forget_config();
+            self.0.host.log(LogLevel::WARN, &format!("the settings page could not be shown ({status:?})"));
         }
-        // Follows edits to the settings file without a reload button.
-        let state = Arc::clone(&self.0);
-        self.1 = Some(self.0.host.tasks()?.every(Duration::from_secs(2), Duration::from_secs(2), move || {
-            if state.config_changed() && state.refresh().is_err() {
-                state.forget_config();
-            }
-            TimerAction::Continue
-        })?);
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), Status> {
-        self.1 = None;
         Ok(())
     }
 }
@@ -170,31 +151,7 @@ fn ensure_config(path: &Path) -> io::Result<()> {
     }
 }
 
-/// A file's size and time, or `None` while there is no such file.
-type Stamp = Option<(u64, Option<SystemTime>)>;
-
-/// Whether the file at `path` is another than when `seen` was last asked
-/// about, which the first asking always is.
-fn file_changed(path: &Path, seen: &Mutex<Option<Stamp>>) -> bool {
-    let stamp = fs::metadata(path)
-        .ok()
-        .map(|meta| (meta.len(), meta.modified().ok()));
-    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    seen.replace(stamp) != Some(stamp)
-}
-
 impl State {
-    /// Whether the settings file is another than when this was last asked,
-    /// by its size and time, so the timer reads it only after an edit.
-    fn config_changed(&self) -> bool {
-        file_changed(&self.config, &self.seen)
-    }
-
-    /// Makes the timer read the settings file again whatever its time.
-    fn forget_config(&self) {
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
     fn load(&self) -> Result<Config, &'static str> {
         let mut bytes = Vec::new();
         fs::File::open(&self.config)
@@ -392,21 +349,25 @@ impl State {
                 subtitle: if can_send { "" } else { CANNOT_SEND },
                 checked: shown_config.auto_translate && can_send,
             },
-            SettingsItem::Choice {
-                id: "sent_source",
-                title: "From",
-                subtitle: "",
-                options: &sent_from.labels,
-                chosen: sent_from.chosen,
-            },
-            SettingsItem::Choice {
-                id: "sent_target",
-                title: "To",
-                subtitle: "",
-                options: &sent_to.labels,
-                chosen: sent_to.chosen,
-            },
         ]);
+        if shown_config.auto_translate && can_send {
+            items.extend([
+                SettingsItem::Choice {
+                    id: "sent_source",
+                    title: "From",
+                    subtitle: "",
+                    options: &sent_from.labels,
+                    chosen: sent_from.chosen,
+                },
+                SettingsItem::Choice {
+                    id: "sent_target",
+                    title: "To",
+                    subtitle: "",
+                    options: &sent_to.labels,
+                    chosen: sent_to.chosen,
+                },
+            ]);
+        }
         let problem = config.as_ref().err().map(|error| (*error).to_owned()).unwrap_or(status);
         if !problem.is_empty() {
             items.push(SettingsItem::Text { title: "Could not do that", subtitle: &problem });
@@ -710,6 +671,26 @@ export_plugin! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest's page, shown until Translate has run, offers what the
+    /// page it publishes first does.
+    #[test]
+    fn the_manifest_offers_every_service_and_language() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let items = manifest["settings"]["items"].as_array().unwrap();
+        let item = |id: &str| items.iter().find(|item| item["id"] == id).unwrap_or_else(|| panic!("no {id}"));
+        let config = Config::default();
+        let services: Vec<&str> = Provider::ALL.iter().map(|provider| provider.label()).collect();
+        assert_eq!(item("provider")["options"], serde_json::json!(services));
+        assert_eq!(item("provider")["subtitle"], config.provider.about());
+        for (id, detect, code) in [("source", true, &config.source_language), ("target", false, &config.target_language)] {
+            let menu = languages::Menu::new(detect, code);
+            assert_eq!(item(id)["options"], serde_json::json!(menu.labels), "{id}");
+            assert_eq!(item(id)["chosen"], menu.chosen, "{id}");
+        }
+        assert_eq!(item("auto_translate")["checked"], config.auto_translate);
+        assert!(!items.iter().any(|item| item["id"] == "sent_target"), "hidden while nothing sent is translated");
+    }
 
     #[test]
     fn rewrites_message_content_and_skips_commands_and_pcem() {

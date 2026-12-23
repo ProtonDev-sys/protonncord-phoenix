@@ -21,11 +21,19 @@
 //! poll. The body gate notes the text of each message as it is made, and
 //! the conversation open then ([`typed`]); the request whose future holds
 //! that text is the message's. Its conversation is the one whose ID the
-//! future holds, of the open one and those that are protected: a message
-//! is sealed ahead for a protected conversation, and given to hooks ahead
-//! only for the open one, and only when the future names no protected
-//! one. Where any of this cannot be told nothing waits, and the gates do
+//! future holds, of the open one and those that are protected, or the open
+//! one if it holds several and that is protected: a message is sealed ahead
+//! for a protected conversation, and given to hooks ahead only for the open
+//! one, and only when the future names no protected one. Where any of this cannot be told nothing waits, and the gates do
 //! the work in the poll, as they always did.
+//!
+//! A message with encrypted files waits here too, for their upload: its
+//! envelope is made by then, and only the bytes are still on their way.
+//!
+//! An edit in a protected conversation waits as a message does. No gate
+//! sees it made, but Phoenix's length check is given its text just before
+//! ([`checked`]), and the message is one whose editor was opened
+//! ([`editor_opened`]), whose ID the future holds.
 
 use crate::{log, policy, send, sites::Site, tweaks::Tweak};
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -55,19 +63,35 @@ pub(crate) const TWEAK: Tweak = Tweak {
 /// How long the thread rests each time a waiting future is polled, before
 /// its task is woken again: the task is polled in a loop meanwhile.
 const PAUSE: Duration = Duration::from_millis(1);
-/// The longest a message waits. A plugin that takes longer is waited for
-/// in the poll, where the sandbox ends one that does not answer.
+/// The longest a message waits for plugins. One that takes longer is waited
+/// for in the poll, where the sandbox ends one that does not answer.
 const LONGEST: Duration = Duration::from_secs(8);
+/// The longest a message waits to be sealed: a text too long for its
+/// envelope is uploaded as a file on the way.
+const LONGEST_SEALING: Duration = Duration::from_secs(60);
+/// The longest a message waits for its encrypted files to be uploaded, which
+/// takes as long as the line does.
+const LONGEST_UPLOAD: Duration = Duration::from_secs(60 * 60);
+/// How often a future that waits for an upload is looked at again: Phoenix
+/// may have dropped it, and made another request's where it was.
+const LOOKED_AT: Duration = Duration::from_millis(500);
 /// How long a text the body gate noted is some request's to find.
 const TYPED_FOR: Duration = Duration::from_secs(30);
-/// How long an envelope made ahead is the send's to take.
-const SEALED_FOR: Duration = Duration::from_secs(60);
+/// How long a message sealed ahead is the send's to take: longer than it may
+/// wait for the upload of its text.
+const SEALED_FOR: Duration = Duration::from_secs(120);
 /// How many pending answers of the executor must have agreed with what
 /// its caller's code says pending is, before the gate gives that answer
 /// itself.
 const AGREED: u32 = 2;
-/// The longest text looked for in a future.
-const MAX_TEXT: usize = 8000;
+/// The longest text given to send hooks ahead, and the longest uploaded in
+/// a moment where it goes as a file: 4,000 characters of three bytes each,
+/// and some of four.
+const SHORT_TEXT: usize = 16_000;
+/// The most messages kept whose editors were opened.
+const MOST_EDITED: usize = 16;
+/// The most texts kept that were made or checked and no request held yet.
+const MOST_TYPED: usize = 8;
 /// How many blocks of memory are read at most to find a text in a future,
 /// how much of each the future points at, and how many pointers deep.
 const MAX_BLOCKS: usize = 4096;
@@ -101,28 +125,65 @@ static WRONG: AtomicBool = AtomicBool::new(false);
 struct Waiting {
     future: usize,
     since: Instant,
+    longest: Duration,
+    /// For one that may wait long, the text it holds and when it was last
+    /// seen to.
+    text: Option<(String, Instant)>,
     done: Arc<AtomicBool>,
+}
+
+/// What a message waits for before its request starts.
+struct Work {
+    run: Box<dyn FnOnce() + Send>,
+    longest: Duration,
+    /// The text of a message that may wait long.
+    text: Option<String>,
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
 /// A message just made: its text, and the conversation open then (0 for
-/// none).
+/// none). Or a text just checked, which may be an edit's.
 struct Typed {
     text: String,
     open: u64,
+    edit: bool,
     at: Instant,
 }
 
+/// A message of `account`'s own whose editor was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Edited {
+    pub(crate) account: u64,
+    pub(crate) channel: u64,
+    pub(crate) message: u64,
+}
+
+static EDITED: Mutex<VecDeque<Edited>> = Mutex::new(VecDeque::new());
+
 static TYPED: Mutex<VecDeque<Typed>> = Mutex::new(VecDeque::new());
 
-/// An envelope made ahead of its send.
+/// A message or an edit sealed ahead of its send.
 struct Sealed {
     account: u64,
     channel: u64,
+    /// The message edited, and whether its files become those it was sealed
+    /// with.
+    edit: Option<(u64, bool)>,
     text: String,
-    generation: u64,
-    envelope: String,
+    sending: send::Sending,
     at: Instant,
+}
+
+impl Sealed {
+    /// Whether it is still the send's to take: it is while its files are
+    /// being uploaded.
+    fn fresh(&self) -> bool {
+        match self.sending.transfer.as_ref().map(|transfer| transfer.ended()) {
+            Some(None) => true,
+            Some(Some((_, ended))) => ended.max(self.at).elapsed() < SEALED_FOR,
+            None => self.at.elapsed() < SEALED_FOR,
+        }
+    }
 }
 
 static SEALED: Mutex<Vec<Sealed>> = Mutex::new(Vec::new());
@@ -280,16 +341,48 @@ pub(crate) fn typed(message: usize) {
         return trace(|| "a message's text cannot be read as it is made".to_owned());
     };
     trace(|| format!("a message of {} bytes of text is made", text.len()));
-    if text.is_empty() || text.len() > MAX_TEXT {
+    if text.is_empty() {
         return;
     }
+    note_typed(text, false);
+}
+
+fn note_typed(text: String, edit: bool) {
     let open = crate::navigation::current().unwrap_or(0);
     let mut typed = lock(&TYPED);
-    typed.retain(|typed| typed.at.elapsed() < TYPED_FOR);
-    if typed.len() == 8 {
+    // One checked text is enough: an edit's request follows it.
+    typed.retain(|typed| typed.at.elapsed() < TYPED_FOR && !(edit && typed.edit));
+    if typed.len() == MOST_TYPED {
         typed.pop_front();
     }
-    typed.push_back(Typed { text, open, at: Instant::now() });
+    typed.push_back(Typed { text, open, edit, at: Instant::now() });
+}
+
+/// The editor of the account's own encrypted message was opened: a text
+/// checked from now on may be an edit of it.
+pub(crate) fn editor_opened(edited: Edited) {
+    let mut opened = lock(&EDITED);
+    opened.retain(|other| other.message != edited.message);
+    if opened.len() == MOST_EDITED {
+        opened.pop_front();
+    }
+    opened.push_back(edited);
+}
+
+/// Phoenix checks the length of a text before it sends it, a message's or
+/// an edit's.
+pub(crate) fn checked(text: usize, len: usize) {
+    if len == 0
+        || len > send::LONGEST_TEXT
+        || LAYOUT.get().is_none()
+        || WRONG.load(Ordering::Acquire)
+        || lock(&EDITED).is_empty()
+    {
+        return;
+    }
+    if let Some(text) = memory::read(text, len).and_then(|bytes| String::from_utf8(bytes).ok()) {
+        note_typed(text, true);
+    }
 }
 
 /// Called with the executor's arguments before each poll. True when the
@@ -302,8 +395,20 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     }
     let mut waiting = lock(&WAITING);
     if let Some(index) = waiting.iter().position(|waiting| waiting.future == future) {
-        let (done, waited) = (waiting[index].done.load(Ordering::Acquire), waiting[index].since.elapsed());
-        if !done && waited < LONGEST {
+        let this = &mut waiting[index];
+        if let Some((text, seen)) = &mut this.text
+            && seen.elapsed() >= LOOKED_AT
+        {
+            if holds(future, layout.state, &[text.as_bytes()]).is_none() {
+                // Another request's by now.
+                waiting.swap_remove(index);
+                return false;
+            }
+            *seen = Instant::now();
+        }
+        let (done, waited) = (this.done.load(Ordering::Acquire), this.since.elapsed());
+        let longest = this.longest;
+        if !done && waited < longest {
             drop(waiting);
             if put_off(out, context, layout) {
                 return true;
@@ -313,10 +418,10 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
         }
         waiting.swap_remove(index);
         drop(waiting);
-        note_waited(waited, done);
+        note_waited(waited, done, longest);
         return false;
     }
-    waiting.retain(|waiting| waiting.since.elapsed() < LONGEST * 4);
+    waiting.retain(|waiting| waiting.since.elapsed() < waiting.longest * 4);
     drop(waiting);
     // Nearly every request ends here: no message was just made.
     let none = {
@@ -331,7 +436,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     if memory::read(future + layout.state, 1).is_none_or(|state| state[0] != 0) {
         return false;
     }
-    let Some(work) = work(future, layout) else { return false };
+    let Some(Work { run, longest, text }) = work(future, layout) else { return false };
     if waker(context).is_none() {
         note_once(&NO_WAKER, "the task of a request cannot be woken; plugins work on messages on Discord's thread");
         return false;
@@ -339,14 +444,15 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     let done = Arc::new(AtomicBool::new(false));
     let finished = Arc::clone(&done);
     let spawned = std::thread::Builder::new().name("protoncord-send".into()).spawn(move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         finished.store(true, Ordering::Release);
     });
     if spawned.is_err() {
         return false;
     }
     trace(|| "the request waits for its plugins".to_owned());
-    lock(&WAITING).push(Waiting { future, since: Instant::now(), done });
+    let since = Instant::now();
+    lock(&WAITING).push(Waiting { future, since, longest, text: text.map(|text| (text, since)), done });
     if put_off(out, context, layout) {
         return true;
     }
@@ -374,9 +480,14 @@ fn note_once(said: &AtomicBool, what: &str) {
 }
 
 /// Says, a few times, how long a message waited.
-fn note_waited(waited: Duration, done: bool) {
+fn note_waited(waited: Duration, done: bool, longest: Duration) {
+    let uploads = longest == LONGEST_UPLOAD;
     if !done {
-        return log("send", "WARN", &format!("plugins kept a message for over {} s; it goes on without waiting", LONGEST.as_secs()));
+        let what = if uploads { "the upload of its files" } else { "plugins" };
+        return log("send", "WARN", &format!("{what} kept a message for over {} s; it goes on without waiting", longest.as_secs()));
+    }
+    if uploads {
+        return log("send", "INFO", &format!("a message waited {} ms for its files, off Discord's thread", waited.as_millis()));
     }
     if NOTED.fetch_add(1, Ordering::Relaxed) < 4 {
         log("send", "INFO", &format!("a message waited {} ms for its plugins, off Discord's thread", waited.as_millis()));
@@ -412,18 +523,30 @@ fn wrong(what: &str) {
 }
 
 /// The work a request's message needs before its first poll, if any.
-fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
-    let Typed { text, open, .. } = {
+fn work(future: usize, layout: Layout) -> Option<Work> {
+    let Typed { text, open, edit, .. } = {
         let mut typed = lock(&TYPED);
         let texts: Vec<&[u8]> = typed.iter().map(|typed| typed.text.as_bytes()).collect();
         let index = holds(future, layout.state, &texts)?;
-        typed.remove(index)?
+        // A new message's text was checked too, before it was made.
+        let made = typed.iter().position(|other| !other.edit && other.text == typed[index].text);
+        let taken = typed.remove(made.unwrap_or(index))?;
+        typed.retain(|other| !other.edit || other.text != taken.text);
+        taken
     };
     trace(|| "a request never polled holds the text of a message just made".to_owned());
-    // An envelope typed by hand, or one the body gate made of a message
-    // with files, is sent as it is.
+    if edit {
+        return edit_work(future, layout, text);
+    }
+    // An envelope typed by hand is sent as it is, and so is one the body
+    // gate made of a message with files, once those are uploaded.
     if send::looks_encrypted(&text) {
-        return None;
+        let transfer = send::uploading(&text)?;
+        let run = Box::new(move || {
+            // How it ended is looked at when the message leaves.
+            let _ = transfer.wait();
+        });
+        return Some(Work { run, longest: LONGEST_UPLOAD, text: Some(text) });
     }
     // While the list is not known every conversation is protected and
     // nothing can be told apart.
@@ -440,10 +563,15 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
             named.iter().filter(|channel| protected.contains(channel)).count()
         )
     });
-    // One conversation, and no doubt which: a request that names a
-    // protected one beside the open one is given to nobody ahead.
-    let [channel] = named[..] else {
-        note_once(&UNNAMED, "a message's conversation cannot be told before its request starts; its plugins work on Discord's thread");
+    let Some(channel) = conversation(&named, open, &protected) else {
+        note_once(
+            &UNNAMED,
+            &format!(
+                "a message's conversation cannot be told before its request starts (it names {} of {}); its plugins work on Discord's thread",
+                named.len(),
+                known.len()
+            ),
+        );
         return None;
     };
     let account = send::sender_in(future, channel)?;
@@ -454,16 +582,78 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
     if sealed && !send::has_preparer() {
         return None;
     }
-    Some(Box::new(move || {
-        if !sealed {
-            return send::ask_ahead(account, channel, &text);
+    if !sealed {
+        if text.len() > SHORT_TEXT {
+            return None;
         }
-        if let Some((generation, envelope)) = send::prepare(account, channel, &text) {
-            let mut made = lock(&SEALED);
-            made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
-            made.push(Sealed { account, channel, text, generation, envelope, at: Instant::now() });
-        }
-    }))
+        let run = Box::new(move || send::ask_ahead(account, channel, &text));
+        return Some(Work { run, longest: LONGEST, text: None });
+    }
+    let held = text.clone();
+    let run = Box::new(move || {
+        // One that is refused is asked for again where it is sent, and
+        // refused there.
+        let Ok(sending) = send::seal_message(account, channel, &text) else { return };
+        keep(Sealed { account, channel, edit: None, text, sending, at: Instant::now() });
+    });
+    let longest = if held.len() > SHORT_TEXT { LONGEST_UPLOAD } else { LONGEST_SEALING };
+    Some(Work { run, longest, text: Some(held) })
+}
+
+/// The conversation of a message whose request names `named`, of those it
+/// could be for. Beside its own a request can come upon another's ID, in
+/// what it points at: it is then the open one's if that is protected.
+/// Sealed for the wrong one it would go nowhere, as a send takes only what
+/// was made for its own conversation. But a request that names a protected
+/// one beside an open one that is not is given to no hook ahead.
+fn conversation(named: &[u64], open: u64, protected: &[u64]) -> Option<u64> {
+    match *named {
+        [channel] => Some(channel),
+        _ => Some(open).filter(|open| named.contains(open) && protected.contains(open)),
+    }
+}
+
+/// The work of a request that holds `text`, which was checked but is no new
+/// message's: an edit, if it names one message whose editor was opened.
+fn edit_work(future: usize, layout: Layout, text: String) -> Option<Work> {
+    let Edited { account, channel, message } = edited_in(future, layout.state)?;
+    if send::looks_encrypted(&text)
+        || send::sender_in(future, channel) != Some(account)
+        || !policy::is_protected(account, channel)
+    {
+        return None;
+    }
+    let held = text.clone();
+    let run = Box::new(move || {
+        // As for a message, a refusal is said where the edit is sent.
+        let Ok((sending, refiles)) = send::seal_edit(account, channel, message, &text) else { return };
+        keep(Sealed { account, channel, edit: Some((message, refiles)), text, sending, at: Instant::now() });
+    });
+    // It may have files to fetch and upload again.
+    Some(Work { run, longest: LONGEST_UPLOAD, text: Some(held) })
+}
+
+/// The one message whose editor was opened that the future names.
+fn edited_in(future: usize, size: usize) -> Option<Edited> {
+    let opened = lock(&EDITED).clone();
+    let named = ids_held(future, size, &opened.iter().map(|edited| edited.message).collect::<Vec<_>>());
+    trace(|| format!("it names {} of the messages whose editors were opened", named.len()));
+    let [message] = named[..] else { return None };
+    opened.into_iter().find(|edited| edited.message == message)
+}
+
+/// Keeps what was sealed for its send, and waits until its files are there.
+fn keep(sealed: Sealed) {
+    let transfer = sealed.sending.transfer.clone();
+    {
+        let mut made = lock(&SEALED);
+        made.retain(Sealed::fresh);
+        made.push(sealed);
+    }
+    if let Some(transfer) = transfer {
+        // How it ended is looked at when the message leaves.
+        let _ = transfer.wait();
+    }
 }
 
 /// Which of `ids` the future at `future`, `size` bytes of it, holds as a
@@ -500,14 +690,27 @@ fn ids_held(future: usize, size: usize, ids: &[u64]) -> Vec<u64> {
     found
 }
 
-/// The envelope made ahead for `text` in `channel`, with the generation of
-/// the plugin that made it. Each is taken once.
-pub(crate) fn sealed(account: u64, channel: u64, text: &str) -> Option<(u64, String)> {
+/// What was sealed ahead for `text` in `channel`. Each is taken once.
+pub(crate) fn sealed(account: u64, channel: u64, text: &str) -> Option<send::Sending> {
+    take(account, channel, None, text).map(|sealed| sealed.sending)
+}
+
+/// The edit of `message` sealed ahead with the new text `text`, and whether
+/// the message's files become those it was sealed with.
+pub(crate) fn sealed_edit(account: u64, channel: u64, message: u64, text: &str) -> Option<(send::Sending, bool)> {
+    let sealed = take(account, channel, Some(message), text)?;
+    let (_, refiles) = sealed.edit?;
+    Some((sealed.sending, refiles))
+}
+
+fn take(account: u64, channel: u64, message: Option<u64>, text: &str) -> Option<Sealed> {
     let mut made = lock(&SEALED);
-    made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
-    let index = made.iter().position(|sealed| sealed.account == account && sealed.channel == channel && sealed.text == text)?;
-    let sealed = made.swap_remove(index);
-    Some((sealed.generation, sealed.envelope))
+    made.retain(Sealed::fresh);
+    let index = made.iter().position(|sealed| {
+        (sealed.account, sealed.channel, sealed.edit.map(|(message, _)| message)) == (account, channel, message)
+            && sealed.text == text
+    })?;
+    Some(made.swap_remove(index))
 }
 
 /// Which of `texts` the future at `future`, `size` bytes of it, holds: as
@@ -669,6 +872,46 @@ mod tests {
         both.sort_unstable();
         assert_eq!(both, [protected, open]);
         assert!(ids_held(future.as_ptr() as usize, size, &[other]).is_empty());
+    }
+
+    #[test]
+    fn a_message_is_for_the_one_conversation_named_or_the_open_protected_one() {
+        let protected = [1, 2];
+        assert_eq!(conversation(&[], 1, &protected), None);
+        assert_eq!(conversation(&[2], 1, &protected), Some(2));
+        assert_eq!(conversation(&[3], 3, &protected), Some(3));
+        assert_eq!(conversation(&[2, 1], 1, &protected), Some(1));
+        assert_eq!(conversation(&[1, 2], 3, &protected), None);
+        assert_eq!(conversation(&[1, 3], 3, &protected), None, "a hook must not be given it");
+    }
+
+    #[test]
+    fn an_edit_is_told_by_the_message_whose_editor_was_opened() {
+        let edited = |message| Edited { account: 7, channel: 8, message };
+        for message in 0..MOST_EDITED as u64 + 2 {
+            editor_opened(edited(1_250_000_000_000_000_000 + message));
+        }
+        editor_opened(edited(1_250_000_000_000_000_005));
+        assert_eq!(lock(&EDITED).len(), MOST_EDITED);
+        assert_eq!(lock(&EDITED).back(), Some(&edited(1_250_000_000_000_000_005)));
+        let mut future = vec![0usize; 64];
+        let size = future.len() * 8;
+        let named = |future: &[usize]| edited_in(future.as_ptr() as usize, size);
+        assert_eq!(named(&future), None);
+        // The first two made room for the last.
+        future[4] = 1_250_000_000_000_000_001;
+        assert_eq!(named(&future), None);
+        future[9] = 1_250_000_000_000_000_005;
+        assert_eq!(named(&future), Some(edited(1_250_000_000_000_000_005)));
+        future[12] = 1_250_000_000_000_000_006;
+        assert_eq!(named(&future), None, "two are no telling");
+        // Only the text checked last can be an edit's.
+        for text in ["one", "two"] {
+            note_typed(text.into(), true);
+        }
+        note_typed("two".into(), false);
+        let kept: Vec<(String, bool)> = lock(&TYPED).drain(..).map(|typed| (typed.text, typed.edit)).collect();
+        assert_eq!(kept, [("two".to_owned(), true), ("two".to_owned(), false)]);
     }
 
     #[test]

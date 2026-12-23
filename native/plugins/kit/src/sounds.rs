@@ -2,10 +2,11 @@
 //! its Equibored repository, small WAV reading and writing, and the
 //! numbers their settings take.
 
-use protoncord_phoenix_api::{Host, Request};
+use protoncord_phoenix_api::{Host, Request, sound_kind};
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -14,35 +15,65 @@ pub const EQUIBORED: &str = "https://raw.githubusercontent.com/Equicord/Equibore
 /// The largest clip fetched.
 const MOST: usize = 4 << 20;
 
-/// Clips fetched from Equibored, each once.
+/// Clips fetched from Equibored, each once: they are kept in the plugin's
+/// folder, so that they need no network later, and no memory while none
+/// plays.
 pub struct Clips {
     host: Host,
-    fetched: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    folder: Option<PathBuf>,
 }
 
 impl Clips {
     pub fn new(host: Host) -> Self {
-        Self { host, fetched: Mutex::default() }
+        Self { host, folder: host.data_dir().ok().map(|folder| folder.join("clips")) }
     }
 
     /// The clip at `path` under Equibored's sounds, fetched the first time
     /// it is asked for. It waits for the network: call it from a task or an
     /// event, not a settings callback.
-    pub fn get(&self, path: &str) -> Result<Arc<Vec<u8>>, String> {
-        if let Some(clip) = self.fetched.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
-            return Ok(clip.clone());
-        }
-        let url = format!("{EQUIBORED}{path}");
-        let request = Request { max_response: MOST, timeout: Duration::from_secs(20), ..Request::get(&url) };
-        let net = self.host.net().map_err(|status| format!("no network access ({status:?})"))?;
-        let clip = match net.request(&request) {
-            Ok((200, body)) => Arc::new(body),
-            Ok((status, _)) => return Err(format!("Equibored answered {status} for {path}")),
-            Err(status) => return Err(format!("{path} could not be fetched ({status:?})")),
-        };
-        self.fetched.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_owned(), clip.clone());
-        Ok(clip)
+    pub fn get(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.file(path, &format!("{EQUIBORED}{path}"), MOST, |bytes| sound_kind(bytes).is_some())
     }
+
+    /// The same for any file the plugin may fetch, kept as `name`: `is` says
+    /// whether what the link gave is what it should be.
+    pub fn file(&self, name: &str, link: &str, most: usize, is: fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
+        let kept = self.folder.as_deref().map(|folder| folder.join(file_name(name)));
+        if let Some(bytes) = kept.as_deref().and_then(|file| fs::read(file).ok()).filter(|bytes| is(bytes)) {
+            return Ok(bytes);
+        }
+        let request = Request { max_response: most, timeout: Duration::from_secs(20), ..Request::get(link) };
+        let net = self.host.net().map_err(|status| format!("no network access ({status:?})"))?;
+        let bytes = match net.request(&request) {
+            Ok((200, bytes)) if is(&bytes) => bytes,
+            Ok((200, _)) => return Err(format!("{name} is not what it was")),
+            Ok((status, _)) => return Err(format!("the answer for {name} was {status}")),
+            Err(status) => return Err(format!("{name} could not be fetched ({status:?})")),
+        };
+        if let Some(file) = kept {
+            // One that cannot be kept is fetched again the next time.
+            let _ = keep(&file, &bytes);
+        }
+        Ok(bytes)
+    }
+}
+
+/// `path` as the name of one file.
+fn file_name(path: &str) -> String {
+    path.chars().map(|letter| if letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-') { letter } else { '_' }).collect()
+}
+
+/// Writes a file whole or not at all: a clip cut short would be kept as if
+/// it were one.
+fn keep(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    // Two fetches of one clip at once write a file each.
+    static PARTS: AtomicU32 = AtomicU32::new(0);
+    let part = file.with_extension(format!("part{}", PARTS.fetch_add(1, Ordering::Relaxed)));
+    fs::write(&part, bytes)?;
+    fs::rename(&part, file)
 }
 
 /// A whole number of percent from a setting's text, such as "50" or "50%",
@@ -161,6 +192,19 @@ mod tests {
         assert_eq!(number("1.25", 1.0, 0.5, 2.0), 1.25);
         assert_eq!(number("9", 1.0, 0.5, 2.0), 2.0);
         assert_eq!(number("NaN", 1.0, 0.5, 2.0), 1.0);
+    }
+
+    #[test]
+    fn a_clip_is_kept_whole_under_one_name() {
+        assert_eq!(file_name("keyboardSounds/osu/key-press-1.mp3"), "keyboardSounds_osu_key-press-1.mp3");
+        assert_eq!(file_name("../../x"), ".._.._x");
+        let folder = std::env::temp_dir().join(format!("protonncord-clips-{}", std::process::id()));
+        let file = folder.join(file_name("moyai/moyai.mp3"));
+        keep(&file, b"ID3 one").unwrap();
+        keep(&file, b"ID3 two").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"ID3 two");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

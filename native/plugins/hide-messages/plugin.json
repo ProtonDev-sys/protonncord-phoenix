@@ -14,9 +14,6 @@
   "settings": {
     "title": "HideMessages",
     "description": "Right-click a message to hide it.",
-    "items": [
-      {"kind": "section", "title": "Hidden messages"},
-      {"kind": "switch", "id": "keep", "title": "Keep hidden after a restart", "checked": false}
-    ]
+    "items": []
   }
 }

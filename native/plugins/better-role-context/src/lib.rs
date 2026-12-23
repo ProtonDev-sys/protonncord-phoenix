@@ -14,7 +14,7 @@ fn color(role: &ClickedRole) -> Result<&str, &'static str> {
     match (&role.name, &role.color) {
         (_, Some(color)) => Ok(color),
         (Some(_), None) => Err("the role has no colour"),
-        (None, None) => Err("Phoenix has not loaded the role"),
+        (None, None) => Err("Discord has not loaded the role"),
     }
 }
 
@@ -77,6 +77,6 @@ mod tests {
         };
         assert_eq!(color(&role(Some("Mods"), Some("#e91e63"))), Ok("#e91e63"));
         assert_eq!(color(&role(Some("Mods"), None)), Err("the role has no colour"));
-        assert_eq!(color(&role(None, None)), Err("Phoenix has not loaded the role"));
+        assert_eq!(color(&role(None, None)), Err("Discord has not loaded the role"));
     }
 }

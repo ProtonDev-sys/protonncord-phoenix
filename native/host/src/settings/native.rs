@@ -2249,6 +2249,11 @@ fn redraw() {
     crate::window::refresh();
 }
 
+/// As [`redraw`], from any thread.
+pub(super) fn redraw_soon() {
+    let _ = crate::ui_thread::post(Box::new(redraw));
+}
+
 /// Has the window drawn again a little later, twice: for a control that
 /// has just been put on the page. Discord's colour picker has been seen
 /// with its square half painted in its first frame, and left so until

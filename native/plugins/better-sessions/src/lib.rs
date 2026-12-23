@@ -1,21 +1,19 @@
 //! BetterSessions: Vencord's plugin of the same name for Phoenix, its
 //! alerts part. Every ten minutes it reads the devices signed in to the
 //! account (`protoncord.account`'s `sessions`), and a device it has not
-//! seen before gets a notification. The first check only learns them.
+//! seen before gets a notification. The first check of an account only
+//! learns them.
 //!
 //! It only reads: no device is ever signed out, and nothing is renamed.
 //! Which devices it has seen is kept in its storage, by Discord's hash of
 //! each session; their places are never logged.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, TimerAction, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::serde_json::{self, Value};
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, time::Duration};
 
 const NAME: &str = "BetterSessions";
-const DESCRIPTION: &str = "Notifies you when a new device signs in to your account. Those already signed in at the first check are not reported.";
+const DESCRIPTION: &str = "Notifies you when a new device signs in to your account.";
 /// Where the hashes of the sessions seen are kept.
 const NAMESPACE: &str = "sessions";
 /// How often the devices are read once a read worked.
@@ -70,14 +68,19 @@ struct BetterSessions {
     host: Host,
 }
 
-/// The hashes of the sessions seen before, or `None` before the first check.
-fn seen(host: Host) -> Result<Option<BTreeSet<String>>, Status> {
-    let read = host.storage()?.begin_read(NAMESPACE)?;
-    let keys = read.list_prefix("")?;
-    if keys.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(keys.into_iter().filter_map(|key| String::from_utf8(key).ok()).collect()))
+/// The sessions of `now` that are new, or `None` when none of them was seen
+/// before. Phoenix's own is always among an account's, so that is an account
+/// not checked before, the first or another signed in to: its devices are
+/// only learned.
+fn new<'a>(now: &'a [Session], seen: &BTreeSet<String>) -> Option<Vec<&'a Session>> {
+    let new: Vec<&Session> = now.iter().filter(|session| !seen.contains(&session.hash)).collect();
+    (new.len() < now.len()).then_some(new)
+}
+
+/// The hashes of the sessions seen before.
+fn seen(host: Host) -> Result<BTreeSet<String>, Status> {
+    let keys = host.storage()?.begin_read(NAMESPACE)?.list_prefix("")?;
+    Ok(keys.into_iter().filter_map(|key| String::from_utf8(key).ok()).collect())
 }
 
 fn remember(host: Host, sessions: &[&Session]) -> Result<(), Status> {
@@ -93,13 +96,16 @@ fn remember(host: Host, sessions: &[&Session]) -> Result<(), Status> {
 fn check(host: Host, first: &mut bool) -> Result<(), Status> {
     let answer: Value = serde_json::from_str(&host.account()?.sessions()?).map_err(|_| protoncord_phoenix_api::ERROR)?;
     let now = sessions(&answer);
-    let Some(seen) = seen(host)? else {
+    if now.is_empty() {
+        return Ok(());
+    }
+    let seen = seen(host)?;
+    let Some(new) = new(&now, &seen) else {
         remember(host, &now.iter().collect::<Vec<_>>())?;
         host.log(LogLevel::INFO, &format!("learned the {} signed in now", devices(now.len())));
         *first = false;
         return Ok(());
     };
-    let new: Vec<&Session> = now.iter().filter(|session| !seen.contains(&session.hash)).collect();
     if *first {
         host.log(LogLevel::INFO, &format!("knows {}; {} signed in now", devices(seen.len()), now.len()));
         *first = false;
@@ -121,40 +127,31 @@ fn devices(count: usize) -> String {
     if count == 1 { "1 device".to_owned() } else { format!("{count} devices") }
 }
 
+/// Checks after `wait`, and then again and again. `first` and `failed` say
+/// how the checks before it went, so the log says each thing once.
+fn check_after(host: Host, wait: Duration, mut first: bool, failed: bool) -> Result<(), Status> {
+    let task = host.tasks()?.after(wait, move || {
+        let result = check(host, &mut first);
+        if let Err(status) = result
+            && !failed
+        {
+            host.log(LogLevel::INFO, &format!("cannot read the devices yet: status {status}"));
+        }
+        let wait = if result.is_ok() { EVERY } else { RETRY };
+        let _ = check_after(host, wait, first, result.is_err());
+    })?;
+    task.detach();
+    Ok(())
+}
+
 impl Plugin for BetterSessions {
     fn new(host: Host) -> Result<Self, Status> {
         Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        let settings = self.host.settings()?;
-        settings.publish_page(NAME, DESCRIPTION)?;
-        let host = self.host;
-        let mut next = Instant::now();
-        let mut first = true;
-        let mut failed = false;
-        host.tasks()?
-            .every(Duration::from_secs(5), RETRY, move || {
-                if Instant::now() < next {
-                    return TimerAction::Continue;
-                }
-                match check(host, &mut first) {
-                    Ok(()) => {
-                        next = Instant::now() + EVERY;
-                        failed = false;
-                    }
-                    Err(status) => {
-                        if !failed {
-                            host.log(LogLevel::INFO, &format!("cannot read the devices yet: status {status}"));
-                        }
-                        failed = true;
-                        next = Instant::now() + RETRY;
-                    }
-                }
-                TimerAction::Continue
-            })?
-            .detach();
-        Ok(())
+        self.host.settings()?.publish_page(NAME, DESCRIPTION)?;
+        check_after(self.host, Duration::from_secs(5), true, false)
     }
 }
 
@@ -188,6 +185,16 @@ mod tests {
         assert_eq!(read[1].about, "Android");
         assert_eq!(read[2].about, "A device Discord does not name");
         assert!(sessions(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn another_accounts_devices_are_only_learned() {
+        let now: Vec<Session> = ["a", "b"].iter().map(|hash| Session { hash: (*hash).into(), about: String::new() }).collect();
+        let seen = |hashes: &[&str]| hashes.iter().map(|hash| (*hash).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(new(&now, &seen(&[])), None, "the first check");
+        assert_eq!(new(&now, &seen(&["x", "y"])), None, "another account");
+        assert_eq!(new(&now, &seen(&["a", "x"])), Some(vec![&now[1]]));
+        assert_eq!(new(&now, &seen(&["a", "b"])), Some(vec![]));
     }
 
     #[test]

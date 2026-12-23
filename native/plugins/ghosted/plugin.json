@@ -15,11 +15,11 @@
     "title": "Ghosted",
     "description": "Counts the DMs you have left unanswered.",
     "items": [
-      {"kind": "section", "title": "Count"},
-      {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": false},
-      {"kind": "switch", "id": "bots", "title": "DMs from bots", "checked": false},
-      {"kind": "section", "title": "Never count"},
-      {"kind": "input", "id": "exempt", "title": "These users", "hint": "User IDs"}
+      {"kind": "switch", "id": "groups", "title": "Group DMs too", "checked": false},
+      {"kind": "switch", "id": "bots", "title": "Bots too", "checked": false},
+      {"kind": "input", "id": "exempt", "title": "Never count", "shape": "people", "menu": "Ignore Unanswered DMs"},
+      {"kind": "section", "title": "Unanswered"},
+      {"kind": "text", "title": "No DM is waiting for you"}
     ]
   }
 }

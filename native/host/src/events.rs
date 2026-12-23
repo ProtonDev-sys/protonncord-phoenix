@@ -27,7 +27,7 @@ use protoncord_phoenix_api::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
@@ -336,6 +336,34 @@ pub(crate) fn learn_names() {
 /// account's lists.
 const SESSION_WAIT: Duration = Duration::from_secs(120);
 
+/// How long to wait before a list Discord did not give is asked for again,
+/// in seconds. It limits these, and without them no plugin knows a name
+/// until Discord is started again: few tries, far apart.
+const LIST_WAITS: &[u64] = &[10, 30, 60, 120, 300];
+
+/// The body `ask` gives, asked again after each of `waits` while Discord
+/// says it was asked too often, is at fault itself or cannot be reached. A
+/// refusal of the session is final: asking again would only be refused again.
+fn until_given(
+    waits: &[u64],
+    sleep: impl Fn(Duration),
+    ask: impl Fn() -> Result<(u32, Vec<u8>), String>,
+) -> Result<Vec<u8>, String> {
+    let mut waits = waits.iter();
+    loop {
+        let (error, passing) = match ask() {
+            Ok((200..=299, body)) => return Ok(body),
+            Ok((status, _)) => (format!("HTTP {status}"), status == 429 || status >= 500),
+            Err(error) => (error, true),
+        };
+        let Some(&wait) = waits.next().filter(|_| passing) else {
+            return Err(error);
+        };
+        crate::log("events", "INFO", &format!("asking for one of the account's lists again in {wait} s: {error}"));
+        sleep(Duration::from_secs(wait));
+    }
+}
+
 /// Reads the account's relationships, servers and private conversations
 /// from Discord's API, as `READY` tells Phoenix, and queues them as a
 /// `READY` of the host's own: Phoenix applies its `READY` outside the
@@ -354,7 +382,8 @@ fn read_lists() {
         std::thread::sleep(Duration::from_millis(500));
     };
     let get = |path: &str| -> Result<Value, String> {
-        let body = crate::session::json("GET", path, None)?;
+        let body = until_given(LIST_WAITS, std::thread::sleep, || crate::session::api("GET", path, None))
+            .map_err(|error| format!("{path}: {error}"))?;
         serde_json::from_slice(&body).map_err(|error| format!("{path}: {error}"))
     };
     let lists = (|| {
@@ -451,6 +480,10 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
     // on the thread applying it, before the handler has started.
     unsafe { crate::local_messages::apply(address, effects) };
     let _ = std::panic::catch_unwind(|| {
+        if !dispatch.is_null() {
+            // SAFETY: as below; the handler has not started yet.
+            unsafe { note_members(&*dispatch) };
+        }
         if !dispatch.is_null() && crate::notifications::ignores_calls() {
             // SAFETY: as below; the handler has not started yet.
             unsafe { ignore_call(&*dispatch) };
@@ -497,6 +530,32 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
         raw.push_back(Raw { kind, data, previous });
         queue.ready.notify_one();
     });
+}
+
+/// Whether every event that changes who is in a conversation is seen here.
+pub(crate) fn watches_members() -> bool {
+    MEMBERS_CHANGE.iter().all(|name| handler(name).is_some())
+}
+
+/// The events after which a conversation's members may be others.
+const MEMBERS_CHANGE: [&str; 5] =
+    ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE"];
+
+/// Has the member lists the host remembers forget a conversation the
+/// dispatch says changed.
+///
+/// # Safety
+/// `dispatch` must be a live dispatch of Phoenix's.
+unsafe fn note_members(dispatch: &Dispatch) {
+    if dispatch.name.is_null() || dispatch.name_len > 64 || dispatch.data.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    let name = unsafe { std::slice::from_raw_parts(dispatch.name, dispatch.name_len) };
+    if name.starts_with(b"CHANNEL_") && MEMBERS_CHANGE.iter().any(|known| known.as_bytes() == name) {
+        // SAFETY: as above.
+        crate::session::members_changed(unsafe { std::slice::from_raw_parts(dispatch.data, dispatch.data_len) });
+    }
 }
 
 /// Keeps a call a plugin ignores from ringing the account: takes the
@@ -843,6 +902,8 @@ struct Directory {
 struct Relationship {
     /// Discord's type: 1 friend, 2 blocked, 3 incoming request, 4 outgoing.
     kind: i64,
+    /// Whether the account ignores them.
+    ignored: bool,
     /// The nickname the account gave them.
     nickname: Option<String>,
     /// When it began, as Discord gives it (ISO 8601).
@@ -1010,7 +1071,8 @@ impl Directory {
         if user != 0 {
             let nickname = relationship["nickname"].as_str().filter(|name| !name.is_empty()).map(str::to_owned);
             let since = relationship["since"].as_str().filter(|since| !since.is_empty()).map(str::to_owned);
-            self.relationships.insert(user, Relationship { kind: relationship["type"].as_i64().unwrap_or(0), nickname, since });
+            let ignored = relationship["user_ignored"].as_bool() == Some(true);
+            self.relationships.insert(user, Relationship { kind: relationship["type"].as_i64().unwrap_or(0), ignored, nickname, since });
         }
     }
 
@@ -1034,6 +1096,15 @@ impl Directory {
         let names: Vec<String> =
             channel.recipients.iter().map(|&user| self.user_name(user)).filter(|name| !name.is_empty()).collect();
         names.join(", ")
+    }
+
+    /// A conversation's name, a server's channel with its server's.
+    fn channel_title(&self, id: u64) -> String {
+        let name = self.channel_name(id);
+        match self.channels.get(&id).and_then(|channel| self.guilds.get(&channel.guild)) {
+            Some(server) if !name.is_empty() => format!("#{name} in {server}"),
+            _ => name,
+        }
     }
 
     /// Who is in a voice channel, as far as the host has seen.
@@ -1107,6 +1178,138 @@ pub(crate) fn user(id: u64) -> Option<(String, bool)> {
     let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
     let bot = directory.users.get(&id)?.bot;
     Some((directory.user_name(id), bot))
+}
+
+/// The account's friends and everyone it has a DM with, by ID and name.
+pub(crate) fn people() -> Vec<(u64, String)> {
+    const FRIEND: i64 = 1;
+    const DM: i64 = 1;
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    let friends = directory.relationships.iter().filter(|(_, relationship)| relationship.kind == FRIEND).map(|(&user, _)| user);
+    let written_to = directory.channels.values().filter(|channel| channel.kind == DM).flat_map(|channel| channel.recipients.iter().copied());
+    let users: std::collections::BTreeSet<u64> = friends.chain(written_to).collect();
+    users.into_iter().map(|user| (user, directory.user_name(user))).collect()
+}
+
+/// Everyone the account blocked or ignored, by ID and name.
+pub(crate) fn blocked() -> Vec<(u64, String)> {
+    const BLOCKED: i64 = 2;
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    let blocked = directory.relationships.iter().filter(|(_, relationship)| relationship.kind == BLOCKED || relationship.ignored);
+    blocked.map(|(&user, _)| (user, directory.user_name(user))).collect()
+}
+
+/// The most names asked of Discord one at a time while Phoenix runs.
+const MOST_ASKED: usize = 200;
+
+/// The names asked for one at a time: every one there has been, and those
+/// still to be asked, each with whether it may be a person and whether it
+/// may be a conversation.
+#[derive(Default)]
+struct Asked {
+    ever: HashSet<u64>,
+    waiting: Vec<(u64, bool, bool)>,
+    working: bool,
+    /// When Discord last could not be asked: not again for a while.
+    failed: Option<Instant>,
+}
+
+/// How long after Discord could not be asked it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+static ASKED: std::sync::LazyLock<Mutex<Asked>> = std::sync::LazyLock::new(Default::default);
+
+/// Asks Discord once what the person or conversation `id` is called, which
+/// nothing Phoenix was sent has said, and calls `known` once it is known.
+pub(crate) fn ask_name(id: u64, person: bool, conversation: bool, known: fn()) {
+    if !(person || conversation) || crate::session::account().is_none() {
+        return;
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if asked.failed.is_some_and(|at| at.elapsed() < ASK_AGAIN) || asked.ever.len() >= MOST_ASKED || !asked.ever.insert(id) {
+        return;
+    }
+    asked.waiting.push((id, person, conversation));
+    if asked.working {
+        return;
+    }
+    let work = move || {
+        let next = || {
+            let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = asked.waiting.pop();
+            asked.working = next.is_some();
+            next
+        };
+        while let Some((id, person, conversation)) = next() {
+            match name_from_discord(id, person, conversation) {
+                Ok(true) => known(),
+                Ok(false) => {}
+                Err(()) => {
+                    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+                    let asked = &mut *asked;
+                    asked.failed = Some(Instant::now());
+                    asked.ever.remove(&id);
+                    for (id, ..) in asked.waiting.drain(..) {
+                        asked.ever.remove(&id);
+                    }
+                }
+            }
+        }
+    };
+    asked.working = std::thread::Builder::new().name("protoncord-names".into()).spawn(work).is_ok();
+}
+
+/// Whether Discord said who or what `id` is, which the directory then has;
+/// an error where it could not be asked.
+fn name_from_discord(id: u64, person: bool, conversation: bool) -> Result<bool, ()> {
+    const TOO_MANY: u32 = 429;
+    let get = |path: String| match crate::session::api("GET", &path, None) {
+        Ok((200, body)) => Ok(serde_json::from_slice::<Value>(&body).ok()),
+        Ok((TOO_MANY | 500.., _)) | Err(_) => Err(()),
+        Ok(_) => Ok(None),
+    };
+    let directory = || DIRECTORY.write().unwrap_or_else(PoisonError::into_inner);
+    if conversation && let Some(channel) = get(format!("/channels/{id}"))? {
+        directory().learn_channel(&channel, 0);
+        return Ok(true);
+    }
+    if person && let Some(user) = get(format!("/users/{id}"))? {
+        directory().learn(&user);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The conversations the host knows, by ID and name: the account's DMs, its
+/// group DMs and the channels of servers, whichever are asked for.
+pub(crate) fn conversations(dms: bool, groups: bool, channels: bool) -> Vec<(u64, String)> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    // Text, voice and announcement channels, stages and forums; no
+    // categories or threads.
+    let wanted = |kind: i64| match kind {
+        1 => dms,
+        3 => groups,
+        0 | 2 | 5 | 13 | 15 => channels,
+        _ => false,
+    };
+    directory.channels.iter().filter(|(_, channel)| wanted(channel.kind)).map(|(&id, _)| (id, directory.channel_title(id))).collect()
+}
+
+/// What a conversation is called where it stands by itself: a server's
+/// channel with its server.
+pub(crate) fn channel_title(id: u64) -> Option<String> {
+    let title = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).channel_title(id);
+    (!title.is_empty()).then_some(title)
+}
+
+/// The account's servers, by ID and name.
+pub(crate) fn servers() -> Vec<(u64, String)> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    directory.guilds.iter().map(|(&id, name)| (id, name.as_ref().to_owned())).collect()
+}
+
+pub(crate) fn server_name(id: u64) -> Option<String> {
+    DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).guilds.get(&id).map(|name| name.as_ref().to_owned())
 }
 
 pub(crate) fn lookup(kind: u32, id: u64) -> Option<String> {
@@ -1299,6 +1502,7 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
                     directory.channels.values().filter(|channel| matches!(channel.kind, 1 | 3)).count()
                 ),
             );
+            crate::settings::names_known();
             vec![event(0, 0, 0, 0, String::new())]
         }
         LEARN_GUILD => {
@@ -1401,6 +1605,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_list_discord_refuses_is_asked_for_again_a_few_times() {
+        let (asked, waited) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        let ask = |given_on: usize, refusal: u32| {
+            asked.set(0);
+            waited.borrow_mut().clear();
+            until_given(
+                &[10, 30],
+                |wait| waited.borrow_mut().push(wait.as_secs()),
+                || {
+                    asked.set(asked.get() + 1);
+                    Ok(if asked.get() == given_on { (200, b"lists".to_vec()) } else { (refusal, Vec::new()) })
+                },
+            )
+        };
+        assert_eq!(ask(1, 429), Ok(b"lists".to_vec()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (1, vec![]));
+        assert_eq!(ask(3, 429), Ok(b"lists".to_vec()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (3, vec![10, 30]));
+        assert_eq!(ask(0, 503), Err("HTTP 503".to_owned()));
+        assert_eq!(asked.get(), 3);
+        // The session is not taken: asked once, never again.
+        assert_eq!(ask(0, 401), Err("HTTP 401".to_owned()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (1, vec![]));
+    }
+
+    #[test]
     fn asking_whether_a_plugin_may_notify_counts_nothing() {
         let owner = u64::MAX - 0x4556;
         for _ in 0..=BURST {
@@ -1489,7 +1719,7 @@ mod tests {
         let mut world = World::default();
         world.on(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"since":"2020-01-02T03:04:05+00:00","user":{"id":"40","username":"bob"}}"#);
         let since = Some("2020-01-02T03:04:05+00:00".to_owned());
-        assert_eq!(world.directory.relationships.get(&40), Some(&Relationship { kind: 1, nickname: None, since }));
+        assert_eq!(world.directory.relationships.get(&40), Some(&Relationship { kind: 1, ignored: false, nickname: None, since }));
         assert_eq!(world.directory.describe(NAMED_USER, 40).unwrap()["since"], "2020-01-02T03:04:05+00:00");
         let removed = world.on(EVENT_RELATIONSHIP_REMOVE, r#"{"id":"40","type":1}"#);
         assert_eq!((removed[0].user, removed[0].text.as_str()), (40, "bob"));

@@ -48,12 +48,12 @@ use std::{
 };
 
 const TITLE: &str = "Agents";
-const DESCRIPTION: &str = "Start a message with a keyword and a request, as a reply or not: it is sent as you typed it, and the answer follows as your next message, written as you. Or ask with the keyword's slash command, and only you see it.";
+const DESCRIPTION: &str = "Start a message with a keyword and a request: the answer follows as your next message, written as you. With the keyword's slash command, only you see it.";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
-    Opt::number("limit", "Longest message (characters)", 50.0, 2000.0, "280"),
-    Opt::number("history", "Recent messages it reads", 5.0, 50.0, "30"),
+    Opt::slider("limit", "Longest message (letters)", (50.0, 2000.0, 10.0), "", "280"),
+    Opt::slider("history", "Recent messages it reads", (5.0, 50.0, 1.0), "", "30"),
     Opt::switch("web", "Search the web", "", true),
     Opt::switch("ping", "Ping who you reply to", "", false),
     Opt::field("about", "About you", "What it should know", ""),
@@ -78,6 +78,14 @@ const SEEN: &str = "seen";
 const MODELS: &str = "models";
 /// Where each tool's MCP servers are kept, and those switched on.
 const SERVERS: &str = "servers";
+/// When each backend's models and MCP servers were last listed, in Unix
+/// milliseconds.
+const LISTED: &str = "listed";
+/// How long what was listed is taken as it is when the plugin starts, and
+/// when its keyword is picked on the page: listing runs the tool, which
+/// takes seconds.
+const LISTED_FOR: Duration = Duration::from_secs(24 * 3600);
+const LISTED_FOR_PICKED: Duration = Duration::from_secs(3600);
 /// Where the automations are kept.
 const AUTOMATIONS: &str = "automations";
 /// The most times an automation runs in a while: a reaction or a reply in a
@@ -365,6 +373,17 @@ fn sent_question(messages: &Value, me: u64, typed: &str, since_ms: u64) -> Optio
         .max()
 }
 
+/// What `LISTED` calls a tool's MCP servers.
+fn servers_key(backend: Backend) -> String {
+    format!("{} servers", backend.name())
+}
+
+/// Whether `at` is less than `within` before `now`. One after it, from a
+/// clock put back since, is not.
+fn is_recent(at: Option<u64>, now: u64, within: Duration) -> bool {
+    at.and_then(|at| now.checked_sub(at)).is_some_and(|ago| u128::from(ago) < within.as_millis())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
@@ -627,8 +646,11 @@ impl State {
         }
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
-                if let Err(why) = state.list_servers_now(backend) {
-                    state.unserved.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, why);
+                match state.list_servers_now(backend) {
+                    Ok(_) => state.set_listed(&servers_key(backend)),
+                    Err(why) => {
+                        state.unserved.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, why);
+                    }
                 }
                 state.finding.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
                 let _ = state.show();
@@ -838,7 +860,7 @@ impl State {
         rows.push(Row::Choice {
             id: format!("a{at}.discord"),
             title: "In Discord".into(),
-            subtitle: format!("{}. Done as you, wherever you are", level.about()),
+            subtitle: level.about().into(),
             options: Discord::ALL.iter().map(|level| level.name().to_owned()).collect(),
             chosen: level as usize,
         });
@@ -921,6 +943,10 @@ impl State {
                 chosen: picked,
             });
         }
+        // Up here, away from the keyword's Remove.
+        if askers.len() < askers::MOST {
+            lead.push(Row::Button { id: "add".into(), title: "Add a keyword".into(), subtitle: String::new(), label: "Add".into() });
+        }
         let mut shown = Vec::with_capacity(askers.len());
         let mut shown_levels = Vec::with_capacity(askers.len());
         for (at, asker) in askers.iter().enumerate() {
@@ -937,11 +963,7 @@ impl State {
             lead.push(Row::Input {
                 id: format!("a{at}.keyword"),
                 title: "Typed as".into(),
-                subtitle: if command.is_empty() {
-                    "Start a message with it".into()
-                } else {
-                    format!("Start a message with it, or use /{command} to ask privately")
-                },
+                subtitle: if command.is_empty() { "Start a message with it".into() } else { format!("Or /{command}, to ask privately") },
                 value: asker.keyword.clone(),
                 secret: false,
             });
@@ -993,7 +1015,7 @@ impl State {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
-                    subtitle: "Runs commands and the MCP servers you switch on, unattended, for up to half an hour. People in the chat can try to steer it".into(),
+                    subtitle: "Runs commands on this PC unattended. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
                 self.discord_rows(at, asker, &mut lead);
@@ -1016,14 +1038,6 @@ impl State {
                 });
             }
         }
-        if askers.len() < askers::MOST {
-            lead.push(Row::Button {
-                id: "add".into(),
-                title: "Add a keyword".into(),
-                subtitle: String::new(),
-                label: "Add".into(),
-            });
-        }
         *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = shown;
         *self.shown_levels.lock().unwrap_or_else(PoisonError::into_inner) = shown_levels;
 
@@ -1042,12 +1056,13 @@ impl State {
                 subtitle: automations::about(automation, |id| self.name_of(id)),
                 checked: automation.on,
             });
-            extra.push(Row::Button {
+            let remove = Row::Button {
                 id: format!("auto.{}.remove", automation.id),
                 title: format!("Remove {}", automation.name),
                 subtitle: String::new(),
                 label: "Remove".into(),
-            });
+            };
+            extra.push(remove.under());
         }
         let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         extra.extend([
@@ -1102,6 +1117,9 @@ impl State {
                 "pick" => {
                     self.picked.store(usize::from(value), Ordering::Relaxed);
                     self.picked_server.store(0, Ordering::Relaxed);
+                    if let Some(asker) = self.askers().get(usize::from(value)) {
+                        self.list_again(&[asker.backend], LISTED_FOR_PICKED);
+                    }
                     Ok(())
                 }
                 // The new keyword's settings show, to name it.
@@ -1214,6 +1232,38 @@ impl State {
         Ok(())
     }
 
+    /// Whether `what` was listed less than `within` ago.
+    fn is_listed(&self, what: &str, within: Duration) -> bool {
+        let read = self.host.storage().and_then(|storage| storage.begin_read(LISTED));
+        let at = read.and_then(|read| read.get(what)).ok().flatten().and_then(|at| Some(u64::from_le_bytes(at.try_into().ok()?)));
+        is_recent(at, now_ms(), within)
+    }
+
+    fn set_listed(&self, what: &str) {
+        let written = self.host.storage().and_then(|storage| storage.begin_write(LISTED)).and_then(|mut write| {
+            write.put(what, now_ms().to_le_bytes())?;
+            write.commit()
+        });
+        if written.is_err() {
+            self.host.log(LogLevel::INFO, "when a list was made could not be saved: it is made again next time");
+        }
+    }
+
+    /// Lists the models of `backends`, and the MCP servers of those that
+    /// act, where the last list is older than `within`.
+    fn list_again(&self, backends: &[Backend], within: Duration) {
+        for &backend in backends {
+            if !self.is_listed(backend.name(), within) {
+                self.list_models(backend);
+            }
+        }
+        for backend in self.acting_tools().into_iter().filter(|backend| backends.contains(backend)) {
+            if !self.is_listed(&servers_key(backend), within) {
+                self.list_servers(backend);
+            }
+        }
+    }
+
     /// Finds a backend's models in the background, and shows them.
     fn list_models(&self, backend: Backend) {
         let Some(state) = self.me.upgrade() else { return };
@@ -1224,14 +1274,16 @@ impl State {
             tasks.spawn(move || {
                 match state.find_models(backend) {
                     Ok((models, levels)) => {
-                        if let Ok(mut write) = state.host.storage().and_then(|storage| storage.begin_write(MODELS)) {
-                            let kept = serde_json::to_vec(&models).unwrap_or_default();
-                            let mut put = write.put(backend.name(), kept);
+                        let kept = state.host.storage().and_then(|storage| storage.begin_write(MODELS)).and_then(|mut write| {
+                            write.put(backend.name(), serde_json::to_vec(&models).unwrap_or_default())?;
                             if !levels.is_empty() {
-                                let kept = serde_json::to_vec(&levels).unwrap_or_default();
-                                put = put.and_then(|()| write.put(levels_key(backend), kept));
+                                write.put(levels_key(backend), serde_json::to_vec(&levels).unwrap_or_default())?;
                             }
-                            let _ = put.and_then(|()| write.commit());
+                            write.commit()
+                        });
+                        // One that has no key yet lists them once it has.
+                        if kept.is_ok() && (backend.key_variable().is_none() || state.key(backend).is_some()) {
+                            state.set_listed(backend.name());
                         }
                         if !levels.is_empty() {
                             state.levels.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, levels);
@@ -2259,17 +2311,12 @@ impl Plugin for Agents {
         // SAFETY: the state outlives the registration; the host drains
         // events before the plugin is dropped.
         unsafe { self.0.options.settings().set_handler(Some(on_event), Arc::as_ptr(&self.0).cast_mut().cast())? };
-        // The models of the backends in use, found again: a tool or an API
-        // may have new ones.
+        // The models of the backends in use, found again once a day: a tool
+        // or an API may have new ones.
         let mut used: Vec<Backend> = self.0.askers().iter().map(|asker| asker.backend).collect();
         used.sort_by_key(|backend| *backend as usize);
         used.dedup();
-        for backend in used {
-            self.0.list_models(backend);
-        }
-        for backend in self.0.acting_tools() {
-            self.0.list_servers(backend);
-        }
+        self.0.list_again(&used, LISTED_FOR);
         self.0.set_commands();
         let _ = self.0.watch();
         let state = Arc::clone(&self.0);
@@ -2356,6 +2403,10 @@ mod tests {
     fn the_pages_rows_are_named_for_what_they_change() {
         assert_eq!(asker_row("a2.model"), Some((2, "model")));
         assert_eq!(asker_row("add"), None);
+        assert!(is_recent(Some(5), 10, Duration::from_millis(6)));
+        assert!(!is_recent(Some(4), 10, Duration::from_millis(6)));
+        assert!(!is_recent(Some(11), 10, LISTED_FOR), "the clock was put back");
+        assert!(!is_recent(None, 10, LISTED_FOR), "never");
         assert_eq!(asker_row("about"), None);
         assert_eq!(backend_row("key.4", "key."), Some(Backend::Anthropic));
         assert_eq!(backend_row("forget.8", "forget."), Some(Backend::Gemini));
