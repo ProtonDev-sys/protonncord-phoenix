@@ -8,11 +8,12 @@
 //! the hooks answer is applied to it before Phoenix reads it, so every place
 //! Phoenix shows the profile shows the change.
 //!
-//! The function is found from the struct's name: serde passes
-//! `deserialize_struct` the name followed by its field names, stored one
-//! after another (`"UserProfile" "user" "user_profile" "badges" ...`). The
-//! one function loading that run has a single caller, the deserializer,
-//! whose single caller is the function the host hooks.
+//! The function is found from the struct's names, which serde's code loads
+//! and which are stored one after another (`"UserProfile" "user"
+//! "user_profile" "badges" ...`): from the functions loading the struct's
+//! own name, and from those loading most of its fields' names. From either,
+//! the function the host hooks is a few callers up: the deserializer, and
+//! in newer builds a `serde_json::Value` the text is read into first.
 //!
 //! The account's own profile is never changed, so Phoenix's profile editor
 //! starts from what the account really has.
@@ -22,17 +23,35 @@ use protoncord_hook::Image;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
-/// The struct's name and its first fields, as serde stores them.
-const NAME_RUN: &[u8] = b"UserProfileuseruser_profilebadges";
-/// The first fields alone, when LLVM places `"UserProfile"` elsewhere.
-const FIELDS_RUN: &[u8] = b"useruser_profilebadges";
+/// The struct's name and its first field, as serde stores them. In some
+/// builds the name is stored elsewhere, and in 2.0.100863 only what prints
+/// the struct for debugging loads it, which leads to no reader.
+const NAME: &[u8] = b"UserProfileuser";
+/// Fields stored one after another, in pairs from all over the struct. The
+/// text of a field between two others is stored elsewhere when other code
+/// has the same text, and that changes between builds, as the fields do: one
+/// such change splits one pair at most.
+const FIELDS: [&[u8]; 5] = [
+    b"user_profilebadges",
+    b"guild_badgesmutual_guilds",
+    b"mutual_friends_countconnected_accounts",
+    b"premium_sincepremium_guild_since",
+    b"guild_memberguild_member_profile",
+];
+/// The fewest of [`FIELDS`] loaded by a function that reads or writes the
+/// struct. In every build seen each of those loads all of them.
+const FEWEST_FIELDS: usize = 3;
+/// The most callers between a function loading those names and the one the
+/// host hooks: 2 or 3 when the struct is read straight from the text, 4 when
+/// it is read from a `serde_json::Value`.
+const MOST_CALLERS: usize = 4;
 /// The longest function that only checks the text and reads the profile.
 const MOST_PARSE: usize = 0x100;
 /// The longest profile text the hooks are given.
@@ -350,38 +369,67 @@ fn is_parse(image: &Image, parse: usize, deserialize: usize) -> bool {
             .all(|&register| crate::code::last_write(&body, first, register).is_none())
 }
 
-fn find_parse_from(image: &Image, needle: &[u8]) -> Result<(usize, usize), String> {
-    let runs = image.find_data(needle);
-    let mut layer = starts_of(image, image.lea_references(&runs).into_iter().map(|(_, site)| site));
-    if layer.is_empty() {
-        return Err("found 0 functions naming UserProfile's fields, not 1".into());
+/// The functions loading the struct's name.
+fn naming(image: &Image) -> BTreeSet<usize> {
+    let names = image.find_data(NAME);
+    starts_of(image, image.lea_references(&names).into_iter().map(|(_, site)| site))
+}
+
+/// The functions loading at least [`FEWEST_FIELDS`] of [`FIELDS`].
+fn naming_fields(image: &Image) -> BTreeSet<usize> {
+    let mut loaded: BTreeMap<usize, usize> = BTreeMap::new();
+    for fields in image.find_data_all(&FIELDS) {
+        for function in starts_of(image, image.lea_references(&fields).into_iter().map(|(_, site)| site)) {
+            *loaded.entry(function).or_default() += 1;
+        }
     }
-    // Walk up callers (2 hops in older builds: shim -> deserialize -> parse;
-    // 3 hops when the visitor is wrapped before `serde_json::from_str`).
+    loaded.into_iter().filter(|&(_, count)| count >= FEWEST_FIELDS).map(|(function, _)| function).collect()
+}
+
+/// The callers of `layer`, and theirs, that read a profile's text, each with
+/// the function it reads the profile through.
+fn readers(image: &Image, mut layer: BTreeSet<usize>) -> BTreeSet<(usize, usize)> {
     let mut found = BTreeSet::new();
-    for _ in 0..3 {
+    let mut seen = layer.clone();
+    for _ in 0..MOST_CALLERS {
         let mut next = BTreeSet::new();
         for target in layer {
             for caller in callers(image, target) {
                 if is_parse(image, caller, target) {
                     found.insert((caller, target));
                 }
-                next.insert(caller);
+                if seen.insert(caller) {
+                    next.insert(caller);
+                }
             }
         }
         layer = next;
-        if layer.is_empty() {
-            break;
-        }
     }
+    found
+}
+
+fn find_parse(image: &Image) -> Result<(usize, usize), String> {
+    let (named, fielded) = (naming(image), naming_fields(image));
+    if named.is_empty() && fielded.is_empty() {
+        return Err("no function names UserProfile or its fields".into());
+    }
+    // Either will do, and where both lead to a reader it is to the same one.
+    let found = [named, fielded]
+        .into_iter()
+        .map(|layer| readers(image, layer))
+        .filter(|found| !found.is_empty())
+        .reduce(|named, fielded| &named & &fielded)
+        .unwrap_or_default();
     match found.into_iter().collect::<Vec<_>>()[..] {
         [one] => Ok(one),
         ref many => Err(format!("found {} profile readers, not 1", many.len())),
     }
 }
 
-fn find_parse(image: &Image) -> Result<(usize, usize), String> {
-    find_parse_from(image, NAME_RUN).or_else(|_| find_parse_from(image, FIELDS_RUN))
+/// The text [`find`] looks for, for the one pass over the data that finds
+/// every feature's.
+pub(crate) fn needles() -> impl Iterator<Item = &'static [u8]> {
+    [NAME].into_iter().chain(FIELDS)
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -499,17 +547,29 @@ mod tests {
         assert_eq!(get(8), None);
     }
 
+    /// The fields' names lead to the reader in every build, and the
+    /// struct's name to the same one or to none, so a later build can lose
+    /// either.
     #[test]
-    #[ignore = "reads two whole Phoenix builds; run with --ignored"]
-    fn finds_the_profile_reader_in_every_windows_build() {
-        let mut paths: Vec<std::path::PathBuf> =
-            protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
-        paths.extend(protoncord_hook::location::installed());
-        for path in paths.into_iter().filter(|path| path.exists()) {
-            let image = Image::open(&path, None).unwrap();
-            let (parse, _) = find_parse(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-            check(&image, &[parse]).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-            eprintln!("{}: reads profiles at {:#x}", path.display(), parse - image.base());
+    fn the_name_and_the_fields_lead_to_the_same_profile_reader() {
+        let mut builds = protoncord_hook::builds::windows_history();
+        builds.extend(std::env::var_os("PROTONCORD_PHOENIX").map(|path| ("candidate".to_owned(), path.into())));
+        for (build, path) in builds {
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{build}: {error}"));
+            let _calls = image.index_search(&[], &needles().collect::<Vec<_>>());
+            let one = find_parse(&image).unwrap_or_else(|why| panic!("{build}: {why}"));
+            check(&image, &[one.0]).unwrap_or_else(|why| panic!("{build}: {why}"));
+            let (named, fielded) = (naming(&image), naming_fields(&image));
+            eprintln!(
+                "{build}: reads profiles at {:#x}; {} functions load the name, {} the fields",
+                one.0 - image.base(),
+                named.len(),
+                fielded.len()
+            );
+            let one = BTreeSet::from([one]);
+            assert_eq!(readers(&image, fielded), one, "{build}: from the fields");
+            let named = readers(&image, named);
+            assert!(named.is_empty() || named == one, "{build}: from the name");
         }
     }
 }

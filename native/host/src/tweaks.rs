@@ -122,8 +122,6 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         b"history: opened for a jump",
         b"PresenceUpdatestatussinceactivitiesafk",
         b"op 3 presence update",
-        b"UserProfileuseruser_profilebadges",
-        b"useruser_profilebadges",
         b"profile.roles-toggle",
         &REACTION_KEY_TEMPLATE,
         b"\x1a/me/player/play?device_id=\xc0",
@@ -131,6 +129,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         crate::quests::TILE_ANCHOR,
     ];
     needles.extend(crate::events::event_needles());
+    needles.extend(crate::profiles::needles());
     needles
 }
 
