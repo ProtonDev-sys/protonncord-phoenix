@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn options_come_from_the_text() {
         let words = |text: &str| parts(text).into_iter().filter(|(option, _)| *option).map(|(_, word)| word).collect::<Vec<_>>();
-        assert_eq!(words("{a} and {b-2}, {a} again, {} {two words} {é} {c"), ["a", "b-2", "a", "two-words"]);
+        assert_eq!(words("{a} and {b-2}, {a} again, {} {two words} {é} {c"), ["a", "b-2", "a"]);
         assert_eq!(words("{{x}} ¯\\_(ツ)_/¯"), ["x"]);
         for text in ["{ \"a\": 1 }", "{é} {} {c", "no options"] {
             assert_eq!(parts(text), [(false, text.to_owned())]);

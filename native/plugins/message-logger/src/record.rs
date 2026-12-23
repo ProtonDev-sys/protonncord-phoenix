@@ -204,7 +204,6 @@ mod tests {
     #[test]
     fn what_a_row_cannot_hold_is_left_out() {
         assert_eq!(cut("\u{1b}[31mred\tone\ntwo"), " [31mred one\ntwo");
-        let long = cut(&"\u{e9}".repeat(3000));
-        assert!(long.len() <= LONGEST && long.chars().all(|letter| letter == '\u{e9}'));
+        assert_eq!(cut(&"\u{e9}".repeat(LONGEST + 5)), "\u{e9}".repeat(LONGEST));
     }
 }

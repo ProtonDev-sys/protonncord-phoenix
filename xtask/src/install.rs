@@ -321,7 +321,9 @@ mod tests {
                 serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).expect("a JSON manifest");
             let items = manifest["settings"]["items"].as_array().cloned().unwrap_or_default();
             let changes = items.iter().any(|item| item["id"].as_str().is_some_and(|id| id.ends_with(".change")));
-            let fields = items.iter().any(|item| item["kind"] == "input");
+            // One that shows only after another choice is not on the page
+            // at first, which is the one the manifest declares.
+            let fields = source.contains("Opt::only(") || items.iter().any(|item| item["kind"] == "input");
             let dialogs = manifest["permissions"]["desktop"].as_array().is_some_and(|all| all.iter().any(|one| one == "dialogs"));
             let shows = [".ask(", ".show("].iter().any(|call| source.contains(call));
             if changes || !fields || (dialogs && !shows) {

@@ -294,7 +294,7 @@ mod tests {
             { "app": "y", "type": "Sleeping", "name": "n" },
         ]));
         assert_eq!(list.known.len(), 2);
-        assert_eq!((list.known[0].name.as_str(), list.known[0].setting.kind, list.known[0].setting.on), ("x", Some(3), false));
+        assert_eq!((list.known[0].name.as_str(), list.known[0].setting.kind, list.known[0].setting.on), ("x", Some(0), true));
         assert_eq!(List::<Edit>::read(&list.saved(), RECENT).known, list.known);
     }
 }

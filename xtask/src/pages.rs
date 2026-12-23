@@ -73,7 +73,7 @@ fn leave_out(plugins: &[(String, String, String)], features: &str) -> Result {
     for (folder, ..) in plugins {
         catalogue::install_approved(&home, folder)?;
     }
-    let phoenix = Phoenix::launch(&home, &[("PROTONCORD_TEST_WITHOUT", features)])?;
+    let phoenix = Phoenix::launch_signed_out(&home, &[("PROTONCORD_TEST_WITHOUT", features)])?;
     let deadline = Instant::now() + Duration::from_secs(150);
     loop {
         let log = phoenix.log();
@@ -165,10 +165,12 @@ fn at_rest(ui: &Ui<'_>, left: i32) -> Result<Capture> {
 /// Checks that the plugins in `only`, or every one, first show the page
 /// their manifest declares, and captures those pages, each with all it
 /// holds: `<folder>.bmp`, and `<folder>-2.bmp` and on for the rest
-/// of one longer than the window.
+/// of one longer than the window. `manifests` only compares them, for every
+/// plugin, which needs no account.
 pub fn run(only: &[&str]) -> Result {
     files::build()?;
     let home = files::test_home("pages")?;
+    let (captured, only) = if only == ["manifests"] { (false, &[][..]) } else { (true, only) };
     let plugins = bundled()?;
     for name in only {
         if !plugins.iter().any(|(folder, ..)| folder == name) {
@@ -182,6 +184,17 @@ pub fn run(only: &[&str]) -> Result {
             let source = files::root().join("native").join("plugins").join(folder);
             phoenix::set_enabled(&crate::install::install_plugin(&source, &home.join("plugins"))?, false)?;
         }
+    }
+    if !captured {
+        let phoenix = Phoenix::launch_signed_out(&home, &[])?;
+        let on = plugins.iter().filter(|(folder, ..)| !LEFT_OFF.contains(&folder.as_str()));
+        for (_, id, _) in on {
+            phoenix.wait_for_log(&format!("[{id}] active v"), 1, Duration::from_secs(90))?;
+        }
+        thread::sleep(Duration::from_secs(5));
+        let drifted: Vec<String> = plugins.iter().filter_map(|plugin| drift(&home, plugin)).collect();
+        println!("{} of {} pages are their manifests'", plugins.len() - drifted.len(), plugins.len());
+        return if drifted.is_empty() { Ok(()) } else { Err(drifted.join("\n")) };
     }
     let phoenix = Phoenix::launch(&home, &[])?;
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(60))?;
