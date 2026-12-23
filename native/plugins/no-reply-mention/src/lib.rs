@@ -3,85 +3,82 @@
 //! message as it leaves: Discord's `allowed_mentions.replied_user` is set to
 //! false, so mentions written in the text still ping.
 
-use protoncord_phoenix_api::{Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::Options};
-use protonncord_plugin_kit::{
-    edit_body,
-    serde_json::{Map, Value, json},
-};
-use std::{ffi::c_void, sync::Arc};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
+use protonncord_plugin_kit::serde_json::{self, Map, Value, json};
 
 const TITLE: &str = "NoReplyMention";
 const DESCRIPTION: &str = "Replies you send do not ping the person you reply to.";
 
-/// Whether a message body is a reply.
-fn is_reply(body: &str) -> bool {
-    protonncord_plugin_kit::serde_json::from_str::<Value>(body)
-        .is_ok_and(|body| body.get("message_reference").is_some_and(|reference| reference.get("message_id").is_some()))
+/// What to do with a message on its way out.
+#[derive(Debug, PartialEq)]
+enum Ping {
+    /// It is not a reply.
+    None,
+    /// A reply that pings no one already.
+    Off,
+    /// A reply, as it is without its ping.
+    Taken(String),
 }
 
-/// A reply's body with its ping taken off, or `None` when it is not a reply
-/// or already does not ping.
-fn without_ping(body: &str) -> Option<String> {
-    edit_body(body, |fields| {
-        if !fields.get("message_reference").is_some_and(|reference| reference.get("message_id").is_some()) {
-            return false;
-        }
-        match fields.get_mut("allowed_mentions") {
-            Some(Value::Object(allowed)) => {
-                if allowed.get("replied_user") == Some(&Value::Bool(false)) {
-                    return false;
-                }
-                allowed.insert("replied_user".into(), Value::Bool(false));
+fn take_ping(body: &str) -> Ping {
+    // Most messages are not replies.
+    if !body.contains("message_reference") {
+        return Ping::None;
+    }
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(body) else { return Ping::None };
+    // A forward refers to its message too, as type 1.
+    let is_reply = |reference: &Value| reference.get("message_id").is_some() && reference.get("type").and_then(Value::as_u64) != Some(1);
+    if !fields.get("message_reference").is_some_and(is_reply) {
+        return Ping::None;
+    }
+    match fields.get_mut("allowed_mentions") {
+        Some(Value::Object(allowed)) => {
+            if allowed.get("replied_user") == Some(&Value::Bool(false)) {
+                return Ping::Off;
             }
-            // Without `allowed_mentions` Discord pings every mention in the
-            // text and the replied user; this keeps the first.
-            _ => {
-                let allowed: Map<String, Value> =
-                    json!({ "parse": ["users", "roles", "everyone"], "replied_user": false }).as_object().cloned().unwrap_or_default();
-                fields.insert("allowed_mentions".into(), Value::Object(allowed));
-            }
+            allowed.insert("replied_user".into(), Value::Bool(false));
         }
-        true
-    })
+        // Without `allowed_mentions` Discord pings every mention in the
+        // text and the replied user; this keeps the first.
+        _ => {
+            let allowed: Map<String, Value> =
+                json!({ "parse": ["users", "roles", "everyone"], "replied_user": false }).as_object().cloned().unwrap_or_default();
+            fields.insert("allowed_mentions".into(), Value::Object(allowed));
+        }
+    }
+    Ping::Taken(Value::Object(fields).to_string())
 }
 
 struct NoReplyMention {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for NoReplyMention {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, &[])?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish(TITLE, DESCRIPTION)?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
+        self.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
         let host = self.host;
         self.host.send_hooks()?.set(move |outgoing| {
             // An edit never pings again.
-            if outgoing.message != 0 || !is_reply(outgoing.body) {
+            if outgoing.message != 0 {
                 return None;
             }
-            let changed = without_ping(outgoing.body);
-            host.log(LogLevel::INFO, if changed.is_some() { "took the ping off a reply" } else { "a reply that pings no one already" });
-            changed
-        })?;
-        Ok(())
+            match take_ping(outgoing.body) {
+                Ping::None => None,
+                Ping::Off => {
+                    host.log(LogLevel::INFO, "a reply that pings no one already");
+                    None
+                }
+                Ping::Taken(body) => {
+                    host.log(LogLevel::INFO, "took the ping off a reply");
+                    Some(body)
+                }
+            }
+        })
     }
-}
-
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<NoReplyMention>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
 }
 
 export_plugin! {
@@ -89,7 +86,7 @@ export_plugin! {
     id: "protonncord.no-reply-mention",
     name: "NoReplyMention",
     version: "0.1.0",
-    capabilities: ["send", "settings", "storage"]
+    capabilities: ["send", "settings"]
 }
 
 #[cfg(test)]
@@ -97,8 +94,8 @@ mod tests {
     use super::*;
 
     fn allowed(body: &str) -> Value {
-        let changed = without_ping(body).expect("changed");
-        protonncord_plugin_kit::serde_json::from_str::<Value>(&changed).unwrap()["allowed_mentions"].clone()
+        let Ping::Taken(changed) = take_ping(body) else { panic!("the ping stays on {body}") };
+        serde_json::from_str::<Value>(&changed).unwrap()["allowed_mentions"].clone()
     }
 
     #[test]
@@ -111,11 +108,11 @@ mod tests {
 
     #[test]
     fn other_messages_are_left_alone() {
-        assert_eq!(without_ping(r#"{"content":"hi"}"#), None);
-        assert_eq!(without_ping(r#"{"content":"hi","message_reference":null}"#), None);
+        assert_eq!(take_ping(r#"{"content":"hi"}"#), Ping::None);
+        assert_eq!(take_ping(r#"{"content":"hi","message_reference":null}"#), Ping::None);
+        assert_eq!(take_ping(r#"{"content":"","message_reference":{"type":1,"message_id":"1"}}"#), Ping::None);
+        assert_eq!(take_ping("message_reference, not json"), Ping::None);
         let quiet = r#"{"content":"hi","message_reference":{"message_id":"1"},"allowed_mentions":{"replied_user":false}}"#;
-        assert_eq!(without_ping(quiet), None);
-        assert_eq!(without_ping("not json"), None);
-        assert!(is_reply(quiet) && !is_reply(r#"{"content":"hi","message_reference":null}"#) && !is_reply("x"));
+        assert_eq!(take_ping(quiet), Ping::Off);
     }
 }

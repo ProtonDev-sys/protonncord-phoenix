@@ -13,11 +13,10 @@
   "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "SilentMessageToggle",
-    "description": "A button beside the message box sends your next messages without notifying anyone.",
+    "description": "A button beside the message box sends messages without notifying anyone.",
     "items": [
-      {"kind": "switch", "id": "once", "title": "Turn off after one message", "checked": true},
-      {"kind": "switch", "id": "everywhere", "title": "One setting for every conversation", "checked": false},
-      {"kind": "switch", "id": "remember", "title": "Keep it after a restart", "subtitle": "", "checked": false}
+      {"kind": "choice", "id": "everywhere", "title": "The button is for", "options": ["This chat", "Every chat"], "chosen": 0},
+      {"kind": "switch", "id": "once", "title": "Turn off after one message", "checked": true}
     ]
   }
 }

@@ -50,7 +50,7 @@ Every request ProtonnCord makes to Discord itself, for any plugin, goes one at a
 
 ## NoBlockedMessages
 
-Open **ProtonnCord → Plugins → NoBlockedMessages** to hide messages from blocked and ignored users completely instead of showing collapsed placeholders. It supports toggling ignored users, notification/unread suppression for collapsed users, AutoMod message exemptions, hiding replies to blocked/ignored users (when off, such a reply shows as an ordinary message, without the "Blocked message" header), default-hide vs. override-only mode, and configuring comma-separated override user IDs via the settings file or clipboard. Changes apply live without restarting Phoenix.
+Messages from people you blocked or ignored are taken out of chat, where Discord leaves a line to open them with. **Hide** says whose: **Everyone**, but those under **Except** (whom Discord then shows as it always does), or **Only some**, those under **People**. **Ignored people too** and **Replies to them too** say what else goes; a reply that stays shows as an ordinary message, without the "Blocked message" header. AutoMod's messages about them stay. Changes apply at once.
 
 ## NoTrack
 
@@ -58,7 +58,7 @@ Removes what Discord collects from the reports Phoenix sends. **Analytics** empt
 
 ## SilentTyping
 
-Nobody sees you typing: Phoenix's typing requests never reach Discord. A button beside the message box turns hiding on and off; the switch for that button and for hiding itself are on its settings page.
+Nobody sees you typing: Phoenix's typing requests never reach Discord. A button beside the message box turns hiding on and off. Without it (**Button beside the message box**) typing is always hidden.
 
 ## Signature
 
@@ -66,7 +66,7 @@ Ends each message you send with a line of your own, quoted, small or plain. A bu
 
 ## SilentMessageToggle
 
-A button beside the message box sends your messages without notifying anyone, as `@silent` does. By default it turns itself off after one message and each conversation has its own; the settings page can make it one setting for every conversation and keep it after a restart.
+A button beside the message box sends your messages without notifying anyone, as `@silent` does. By default it is for the chat you press it in and turns itself off after one message. **The button is for** can make it **Every chat**, and with **Turn off after one message** off it stays on, after a restart too with **Keep it after a restart**. Messages with files are not made silent, as plugins are not given those.
 
 ## WriteUpperCase
 
@@ -124,7 +124,7 @@ Each `{word}` in the text is an option the command asks for, filled in with what
 
 ## MessageTags
 
-Saves messages as tags. `/tags-create` saves one under a name, and the tag becomes a command of its own: `/name` sends its message. `/tags-list` and `/tags-preview` show your tags to you alone, and `/tags-delete` removes one. Type `\n` in a message for a line break. There can be 21 tags.
+Saves messages as tags, each a command of its own: `/name` sends its message. The settings page has a table of them, and names under it any that cannot be a command, such as one with the name of another. `/tags-create` saves one from a conversation, `/tags-list` and `/tags-preview` show your tags to you alone, and `/tags-delete` removes one. Type `\n` in a message for a line break. There can be 21 tags.
 
 ## AlwaysTrust
 
@@ -148,31 +148,31 @@ Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) beco
 
 ## BlockKeywords
 
-Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Regular expressions** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
+Hides messages that hold a word you block. The settings page has a table of them: a word or phrase matches whole, in upper or lower case, and `/pattern/i` is a regular expression as JavaScript writes it (with the flags `i`, `m` and `s`; without `i` its case counts). One that cannot be used is named under the table. Only the text of a message is looked at, not its embeds. Changing the table asks again about the messages on screen.
 
 ## ToneIndicators
 
-A tone indicator in a message, such as `/j` or `/srs`, is spelled out in a small line under it: `/j: joking · /srs: serious`. It knows the common ones; **Your own** adds more, written `jk=Just kidding; nm=Not mad`, and **Prefix** changes the `/` they start with. Indicators in code, links and `s/find/replace` are left alone.
+A tone indicator in a message, such as `/j` or `/srs`, is spelled out in a small line under it: `/j: joking · /srs: serious`. It knows the common ones; the table **Your own** adds more, and yours are used first. Indicators in code, links and `s/find/replace` are left alone.
 
 ## UnitConverter
 
-Amounts in the other system's units are converted into yours in a small line under the message, such as `5 km ≈ 3.11 mi`: lengths, weights, temperatures and speeds, at most six to a message. Metric amounts are converted to imperial; with **I use metric** on, imperial ones are converted to metric instead. Amounts in code are left alone.
+Amounts in the other system's units are converted into yours in a small line under the message, such as `5 km ≈ 3.11 mi`: lengths, weights, volumes, temperatures and speeds, at most six to a message. **Convert to** is **Imperial** or **Metric**, to begin with whichever your PC's region uses. `1,500 m` is fifteen hundred and `1,8 m` one and eight tenths. Gallons and fluid ounces are the American ones. Amounts in code are left alone.
 
 ## ContentWarning
 
-A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
+A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). The settings page has a table of the words; each word or phrase matches whole, in any case. Pictures and embeds are not covered.
 
 ## HideMessages
 
-**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden after a restart** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
+**Hide Message** on a message's menu takes it out of chat, for good. The settings page lists the newest 20 you hid, each with **Show**, and **Show all** brings every one back. Which messages is saved, but not what they say: after a restart the page gives only a message's time until its conversation is opened. Hiding a DM from the list is not done yet.
 
 ## HideAttachments
 
-**Hide Media** on a message's menu draws it without its attachments and embeds, with a small "Media hidden" line in their place. **Show Media** brings them back, and **Show all** on the settings page does it for every message. Which messages are kept after Phoenix restarts.
+**Hide Media** on the menu of a message with attachments or embeds draws it without them, with a small "Media hidden" line in their place. The same item brings them back: while any are hidden it reads **Hide or Show Media**, as a menu cannot say which messages are. **Show all** on the settings page does it for every message. Which messages are kept after Phoenix restarts.
 
 ## RevealAllSpoilers
 
-**Reveal Spoilers** on a message's menu draws its text spoilers revealed, and **Reveal Spoilers in Chat** does it for every message in the conversation sent until then. Both last until Phoenix restarts, and either item can be switched off. Spoilered attachments are left as they are.
+**Reveal Spoilers** on a message's menu draws its text spoilers revealed, and **Reveal Spoilers in Chat** does it for every message in the conversation sent until then. Both last until Phoenix restarts, and either item can be switched off. They are on the menu once a message with a spoiler was shown. Spoilered attachments are left as they are.
 
 ## ImageLink
 
@@ -246,7 +246,7 @@ A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which 
 
 ## MessageLogger
 
-Keeps what deleted messages said, and what edited ones said before. Its settings page lists the newest 30 of up to 1000 kept, with who wrote them and when; **Clear** forgets them all. You can leave out bots, your own messages, and users, channels or servers by ID. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.
+Keeps what deleted messages said, and what edited ones said before. Its settings page lists them newest first, with who wrote them, where and when: an edit shows the part that changed, a deleted picture its file's name, and a row that does not fit opens when clicked. Search looks through all of them. The newest 1000 are kept, after a restart too, until **Clear**. You can leave out bots, your own messages, and people, chats, channels and servers, picked by name or with **Never Log** on their own menu. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.
 
 ## KeywordNotify
 
@@ -350,7 +350,7 @@ A 📌 goes after the name on the author line of a pinned message. Only the firs
 
 ## SilenceUsers
 
-Messages from the users you list under **Users** never show a notification, play a sound, or count toward unread and mention badges. They still show in chat.
+Messages from those under **People** never show a notification, play a sound, or count toward unread and mention badges. They still show in chat. Pick people by name, or with **Never Ping Me** on their own menu.
 
 ## OnePingPerDM
 
@@ -370,7 +370,7 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 ## StickerBlocker
 
-**Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Both items show only on messages with a sticker (on every message in an older ProtonnCord). Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
+**Block Sticker** on the menu of a message with a sticker blocks it. Every message with a blocked sticker is then drawn without it, with a small line naming it. The same item unblocks them: while any are blocked it reads **Block or Unblock Sticker**, as a menu cannot say which are. The plugin's page lists the blocked ones, each with **Unblock**. Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
 
 ## CopyAttachmentLinks
 
@@ -476,7 +476,7 @@ Discord's notification sounds play at the **Volume** you set, half of their usua
 
 ## IgnoreCalls
 
-A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. List user IDs or the channel IDs of DMs and group DMs.
+A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. Pick people and group DMs by name, or people with **Ignore Calls** on their own menu.
 
 ## NoPendingCount
 
@@ -488,7 +488,7 @@ Replies you send do not ping the person you reply to. Mentions you write in the 
 
 ## ReplyPingControl
 
-Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. With **Every reply** off, only replies from the user IDs in **Always from** notify. Replies that ping you notify as before. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
+Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. **Replies from** is **Everyone** or **Only some people**, picked by name or with **Notify Me of Replies** on their own menu. Replies that ping you, and those in DMs, notify as before. In a server where Discord notifies you of all messages, both show. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
 
 ## RepeatMessages
 
@@ -504,7 +504,7 @@ Each `@someone` in a message you send becomes a mention of someone in the conver
 
 ## ScheduledMessages
 
-`/send-later` keeps a message and sends it in the same conversation later: `in` takes a length of time (`10m`, `1h30m`, `45s`) and `at` a time of day (`14:30`, today or tomorrow). The settings page lists what is waiting, each with **Cancel**, and `/scheduled-messages` shows the list. Messages wait in `scheduled.json` in the plugin's data folder, so they are sent after a restart too, at most three to one conversation in the same minute. A message for a conversation Secure Messaging protects is dropped: it would leave unencrypted.
+`/send-later` keeps a message and sends it in the same conversation later: `in` takes a length of time (`10m`, `1h30m`, `45s`) and `at` a time (`14:30`, `2:30pm`, `9am 24 Dec`), up to 30 days ahead. The settings page lists what is waiting, each with **Cancel**; click one to change **Message** or **Send at**. `/scheduled-messages` shows the list. Messages wait in `scheduled.json` in the plugin's data folder, so they are sent after a restart too, at most three to one conversation in the same minute. One whose time passed while Discord was closed is sent when it starts. If that was more than a day ago, or Discord does not take a message, it stays on the page as not sent, with **Send now**. So does one for a conversation Secure Messaging protects: it would leave unencrypted.
 
 ## FriendInvites
 
@@ -684,11 +684,11 @@ A message's hover bar offers more quick reactions than Phoenix's three: up to **
 
 ## MessageColors
 
-A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code itself** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
+A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it, or with **Show the colour as** on **Coloured text** is itself drawn in it. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
 
 ## UrlHighlighter
 
-Links matching your patterns get a background colour. Patterns are separated by commas, and `*` stands for any run of characters, so `*github.com/*` matches every GitHub link; a pattern matches with or without `https://`. **Colour** takes a CSS colour such as `#faa61a`, and a six-digit code is made see-through so the link stays readable. A colour Phoenix cannot read shows a notice on the plugin's page.
+Links matching your patterns get a background colour. The settings page has a table of them: `github.com` matches every link it is part of, and with a `*`, which stands for any run of characters, a pattern is the whole link, such as `*.org/wiki/*`, with or without `https://`. **Colour** and **Strength** set what is drawn behind them.
 
 ## Checking the runtime
 

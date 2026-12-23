@@ -3,6 +3,7 @@
 
 pub use serde_json;
 pub mod cdn;
+pub mod clock;
 pub mod authors;
 pub mod commands;
 pub mod fetch;
@@ -21,6 +22,7 @@ pub mod palette;
 pub mod gif;
 pub mod saved;
 pub mod text;
+pub mod taken;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.
