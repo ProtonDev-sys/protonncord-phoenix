@@ -89,6 +89,7 @@ Usage: cargo xtask <command>
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
                        separate Phoenix and check its log (<name>:<check> for
                        a further check of it)
+  test-sign-in         Open the Discord the tests use, to sign in to it once
   run <seconds> [plugin=<name> ...] [NAME=value ...]
                        Start a separate Phoenix with those bundled plugins on and
                        that environment for a while
@@ -96,7 +97,7 @@ Usage: cargo xtask <command>
 Tests run a separate Phoenix on a desktop of its own that is never shown:
 nothing appears on your screen, and your mouse and keyboard are never used.
 Set PROTONCORD_TEST_VISIBLE=1 to watch a test on your own desktop instead.
-The machine's Discord account must be signed in to Phoenix.";
+They never use your Discord's sign-in, but one of their own: see test-sign-in.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -154,6 +155,7 @@ fn main() -> ExitCode {
         ["themes", only @ ..] => themes::run(only),
         ["theme-editor"] => theme_editor::run(),
         ["plugin-check", name] => catalogue::plugin_check(name),
+        ["test-sign-in"] => phoenix::sign_in(),
         ["run", seconds, environment @ ..] => catalogue::run(seconds, environment),
         ["memory", plugins @ ..] => smoke::memory(plugins),
         ["startup-time"] => smoke::startup_time(5),
