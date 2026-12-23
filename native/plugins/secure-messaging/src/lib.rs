@@ -48,6 +48,9 @@ const POLL: Duration = Duration::from_secs(3);
 const COUNTERS_AHEAD: u64 = 64;
 const COUNTERS_AHEAD_BY_CLOCK: u64 = 60 * 1_000_000;
 const NO_MEMBERS: &str = "Discord did not say who is in this conversation. Try again";
+/// Why an account that does not encrypt a conversation cannot send there: the
+/// host lets nothing readable into one that any account here encrypts.
+const ENCRYPTED_ELSEWHERE: &str = "Your other account encrypts this chat. Turn on encryption to send";
 const ATTACHMENT_CACHE_TTL: Duration = Duration::from_secs(600);
 const ATTACHMENT_CACHE_MAX_ENTRIES: usize = 2048;
 const CHANNEL_LATEST_TTL: Duration = Duration::from_secs(10);
@@ -673,17 +676,17 @@ impl Shared {
             // Its row goes with the click, so it is posted once however fast
             // the button is pressed: every click has a thread of its own.
             "announce" if self.with_menu(channel, |open| std::mem::replace(&mut open.shared, true)) == Some(false) => {
-                self.post_announcement(channel).inspect_err(|_| {
+                self.post_announcement(user, channel).inspect_err(|_| {
                     self.with_menu(channel, |open| open.shared = false);
                 })
             }
             "announce" => Ok(()),
-            _ if id.starts_with("resume:") => self.resume_chat(channel, id),
+            _ if id.starts_with("resume:") => self.resume_chat(user, channel, id),
             _ => {
                 if let Some(peer) = id.strip_prefix("recipient:") {
-                    self.toggle_recipient(channel, peer, value != 0)
+                    self.toggle_recipient(user, channel, peer, value != 0)
                 } else if let Some(peer) = id.strip_prefix("leave:") {
-                    self.toggle_recipient(channel, peer, false)
+                    self.toggle_recipient(user, channel, peer, false)
                 } else {
                     return;
                 }
@@ -721,13 +724,13 @@ impl Shared {
     /// A Verify button, in a lock menu or in a key card's message menu.
     fn verify_clicked(&self, id: &str, channel: u64) {
         let (Some((peer, shown)), Ok(user)) = (verify_target(id), self.user()) else { return };
-        let result = self.verify_peer(channel, peer, shown);
+        let result = self.verify_peer(user, channel, peer, shown);
         // A key card's row says why its key was not trusted.
         let row = self
             .announced
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .note(channel, peer, shown, result.err());
+            .note(user, channel, peer, shown, result.err());
         if let Some(message) = row {
             let _ = self.messaging.reproject(channel, message);
         }
@@ -776,7 +779,6 @@ impl Shared {
             for (channel, message) in opening {
                 let _ = self.messaging.reproject(channel, message);
             }
-            self.announced.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.channels.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.lacking.lock().unwrap_or_else(PoisonError::into_inner).clear();
             let menu = {
@@ -866,26 +868,14 @@ impl Shared {
         Ok(())
     }
 
+    /// The members of `channel` other than `user`, asked as `user`: another
+    /// account signed in here may be a member too, and is one like any other.
     fn snapshot(&self, user: u64, channel: u64) -> Result<Snapshot> {
         let (group, members) = self
             .messaging
-            .recipients(channel)
+            .recipients_as(user, channel)
             .map_err(|_| NO_MEMBERS)?;
-        let local = user.to_string();
-        let mut members: Vec<_> = members
-            .into_iter()
-            .filter(|&id| id != user)
-            .map(|id| id.to_string())
-            .collect();
-        members.sort_unstable();
-        let snapshot = Snapshot {
-            kind: if group { Kind::GroupDm } else { Kind::Dm },
-            participant_user_ids: members,
-        };
-        if !snapshot.valid(&local) {
-            return Err(NO_MEMBERS);
-        }
-        Ok(snapshot)
+        roster(user, group, members.iter().map(u64::to_string).collect())
     }
 
     pub(crate) fn status(&self, channel: u64) -> ChannelStatus {
@@ -976,7 +966,6 @@ impl Shared {
             return Ok(());
         }
         let snapshot = self.snapshot(user, channel)?;
-        if self.user()? != user { return Err("The signed-in account changed"); }
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         if !apart(account) {
@@ -1017,8 +1006,7 @@ impl Shared {
     }
 
     /// Trusts the key whose fingerprint the clicked Verify button showed.
-    fn verify_peer(&self, channel: u64, peer_id: &str, shown: &str) -> Result<()> {
-        let user = self.user()?;
+    fn verify_peer(&self, user: u64, channel: u64, peer_id: &str, shown: &str) -> Result<()> {
         let snapshot = self.snapshot(user, channel)?;
         if self.user()? != user { return Err("The signed-in account changed"); }
         if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
@@ -1030,7 +1018,7 @@ impl Shared {
             .announced
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .find(channel, peer_id, shown);
+            .find(user, channel, peer_id, shown);
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
@@ -1047,8 +1035,7 @@ impl Shared {
         Ok(())
     }
 
-    fn toggle_recipient(&self, channel: u64, peer_id: &str, include: bool) -> Result<()> {
-        let user = self.user()?;
+    fn toggle_recipient(&self, user: u64, channel: u64, peer_id: &str, include: bool) -> Result<()> {
         let snapshot = self.snapshot(user, channel)?;
         if self.user()? != user { return Err("The signed-in account changed"); }
         if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
@@ -1063,8 +1050,9 @@ impl Shared {
         Ok(())
     }
 
-    fn post_announcement(&self, channel: u64) -> Result<()> {
-        let user = self.user()?;
+    /// Shares `user`'s key in `channel`, as `user`: posted by anyone else it
+    /// is nobody's key.
+    fn post_announcement(&self, user: u64, channel: u64) -> Result<()> {
         let local = user.to_string();
         let key = |account: &Account| account.state.identity.public(&local).map(|own| own.fingerprint).ok();
         let (announcement, posted) = {
@@ -1075,7 +1063,7 @@ impl Shared {
             (announcement, key(account))
         };
         self.messaging
-            .post(channel, &announcement)
+            .post_as(user, channel, &announcement)
             .map_err(|_| "Discord did not take your key. Try again")?;
         let mut slot = self.lock();
         // A key that replaced this one meanwhile is still to be shared.
@@ -1092,7 +1080,7 @@ impl Shared {
     fn refresh_channel_meta(&self, user: u64, channel: u64) -> Result<()> {
         let json = self
             .messaging
-            .channel_info(channel)
+            .channel_info_as(user, channel)
             .map_err(|_| NO_MEMBERS)?;
         let info: DiscordChannel =
             serde_json::from_str(&json).map_err(|_| NO_MEMBERS)?;
@@ -1101,11 +1089,9 @@ impl Shared {
             3 => true,
             _ => return Err("Not a DM or group DM"),
         };
-        let local = user.to_string();
         let mut participants: Vec<Participant> = info
             .recipients
             .into_iter()
-            .filter(|r| r.id != local)
             .map(|r| {
                 let name = match (r.global_name.as_deref(), r.username.as_deref()) {
                     (Some(g), Some(u)) if !g.is_empty() && !g.eq_ignore_ascii_case(u) => {
@@ -1119,11 +1105,8 @@ impl Shared {
             })
             .collect();
         participants.sort_by(|a, b| a.id.cmp(&b.id));
-        let snapshot = Snapshot {
-            kind: if group { Kind::GroupDm } else { Kind::Dm },
-            participant_user_ids: participants.iter().map(|p| p.id.clone()).collect(),
-        };
-        if !snapshot.valid(&local) || self.user()? != user {
+        let snapshot = roster(user, group, participants.iter().map(|p| p.id.clone()).collect())?;
+        if self.user()? != user {
             return Err(NO_MEMBERS);
         }
         let mut slot = self.lock();
@@ -1201,11 +1184,8 @@ impl Shared {
         } else {
             None
         };
-        if self.user()? != user {
-            return Err("The signed-in account changed");
-        }
         let mut slot = self.lock();
-        let account = slot.as_mut().ok_or("The signed-in account changed")?;
+        let account = self.open(&mut slot, user)?;
         destination.check(account)?;
         seal(account, members)
     }
@@ -1349,10 +1329,13 @@ impl Shared {
         if channel == 0 || message_id == 0 || author_id == 0 {
             return None;
         }
-        if envelope_str.starts_with(pcem::ANNOUNCEMENT) {
-            return self.project_announcement(channel, message_id, author_id, envelope_str);
-        }
         let shown = self.user().ok();
+        if let Some(user) = shown {
+            self.follow(user);
+        }
+        if envelope_str.starts_with(pcem::ANNOUNCEMENT) {
+            return self.project_announcement(shown?, channel, message_id, author_id, envelope_str);
+        }
         let author = author_id.to_string();
         // Decrypt from the published keys so projection never queues behind a
         // history check or vault write; only the first use opens the vault.
@@ -1381,7 +1364,8 @@ impl Shared {
     fn project_closed(&self, shown: u64, channel: u64, message_id: u64, author: &str, wire: &str) -> Option<String> {
         const MOST: usize = 256;
         let state = self.keys.get(shown)?;
-        let row = closed_row(state.closed(&shown.to_string(), &channel.to_string(), author, wire));
+        let why = state.closed(&shown.to_string(), &channel.to_string(), author, wire);
+        let row = viewed_by(closed_row(why), shown);
         let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
         closed.insert((channel, message_id));
         while closed.len() > MOST {
@@ -1482,16 +1466,19 @@ impl Shared {
 
     /// Avoid downloading or sealing a file for a known blocked chat. seal_body
     /// checks again after the work, under the same lock as the counter write.
+    ///
+    /// `user` is the account whose request the message goes out with, so it
+    /// is sealed as theirs even if Phoenix shows another by now.
     fn check_destination(&self, user: u64, channel: u64) -> Result<Destination> {
-        if self.user()? != user {
-            return Err("The signed-in account changed");
-        }
         self.settle(user, channel)?;
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let id = channel.to_string();
         if account.write_failed || account.state.channel_status(&id) != ChannelStatus::On {
-            return Err(account.blocked_reason(&id));
+            // Asked about a conversation `user` does not encrypt: another
+            // account signed in here does, and nothing readable leaves.
+            let elsewhere = !account.protects(&id) && self.messaging.is_protected(user, channel) == Ok(false);
+            return Err(if elsewhere { ENCRYPTED_ELSEWHERE } else { account.blocked_reason(&id) });
         }
         Ok(Destination { user, channel, chat: account.state.conversations[&id].clone() })
     }
@@ -1620,7 +1607,7 @@ impl Shared {
     /// menu by themselves. Nothing is asked of Discord while none is open.
     fn poll(&self) {
         let focus = self.focus();
-        if self.polls.fetch_add(1, Ordering::Relaxed) % 2 == 1 && focus.is_none() {
+        if self.polls.fetch_add(1, Ordering::Relaxed) % 2 == 1 && focus.is_none() && !self.switched() {
             return;
         }
         let ready = self.user().and_then(|user| {
@@ -1639,6 +1626,25 @@ impl Shared {
             (Err(_), Some(channel)) => self.publish_composer_menu(channel),
             (_, None) => self.publish_composer(),
         }
+    }
+
+    /// Whether Phoenix shows another account than the open one.
+    fn switched(&self) -> bool {
+        self.user().is_ok_and(|user| self.lock().as_ref().is_some_and(|account| account.user != user))
+    }
+
+    /// Opens `user`, whom Phoenix shows, if another account is open: the rows
+    /// of an account just switched to are asked about before the poll looks,
+    /// and its locks show at once. Rows never wait for the account lock; the
+    /// poll does.
+    fn follow(&self, user: u64) {
+        let Ok(mut slot) = self.account.try_lock() else { return };
+        if slot.as_ref().is_none_or(|account| account.user == user) || self.open(&mut slot, user).is_err() {
+            return;
+        }
+        drop(slot);
+        self.publish_readiness(Ok(user));
+        self.publish_composer();
     }
 
     fn refresh_channel_history(&self, user: u64, channel: u64, channel_id: &str, local: &str) {
@@ -1875,9 +1881,19 @@ fn inline_label(wire: &str) -> Option<String> {
 /// `row` with its links' previews asked for: the host sends the links in
 /// its text to Discord's link preview service.
 fn with_link_previews(row: String) -> String {
+    with_field(row, "link_previews", serde_json::Value::Bool(true))
+}
+
+/// `row` as `user`'s own view: it reads otherwise to another account signed
+/// in here, so the host asks again when Phoenix shows that one.
+fn viewed_by(row: String, user: u64) -> String {
+    with_field(row, "account", serde_json::Value::String(user.to_string()))
+}
+
+fn with_field(row: String, name: &str, value: serde_json::Value) -> String {
     match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&row) {
         Ok(mut fields) => {
-            fields.insert("link_previews".into(), serde_json::Value::Bool(true));
+            fields.insert(name.into(), value);
             serde_json::Value::Object(fields).to_string()
         }
         Err(_) => row,
@@ -1947,6 +1963,19 @@ fn closed_row(why: state::Closed) -> String {
         Closed::OtherKeyOfYours => "for another key of yours",
     };
     serde_json::json!({ "text": format!("🔒 Encrypted message · *{why}*"), "row_only": true }).to_string()
+}
+
+/// A conversation's members as Discord lists them to `user`, who is not
+/// listed. A list with `user` in it was made for another account, and leaves
+/// that one out: it is refused, so that nobody is quietly left out of what
+/// is sealed.
+fn roster(user: u64, group: bool, mut members: Vec<String>) -> Result<Snapshot> {
+    members.sort_unstable();
+    let snapshot = Snapshot {
+        kind: if group { Kind::GroupDm } else { Kind::Dm },
+        participant_user_ids: members,
+    };
+    if snapshot.valid(&user.to_string()) { Ok(snapshot) } else { Err(NO_MEMBERS) }
 }
 
 /// What a message row's envelope is to the account.
@@ -2394,6 +2423,31 @@ mod inline_tests {
     }
 
     #[test]
+    fn another_accounts_list_of_members_is_refused() {
+        let (alice, bob): (u64, u64) = (ALICE.parse().unwrap(), BOB.parse().unwrap());
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        // Alice and Bob, both signed in here, are in a group with Mallory.
+        let to_alice = roster(alice, true, ids(&[MALLORY, BOB])).unwrap();
+        assert!(to_alice.participant_user_ids.contains(&BOB.to_owned()), "her other account is a member too");
+        assert!(roster(bob, true, ids(&[MALLORY, ALICE])).unwrap().participant_user_ids.contains(&ALICE.to_owned()));
+        // The list Discord gives Alice leaves her out: sealed with it, Bob's
+        // message would be one she cannot read.
+        assert!(roster(bob, true, ids(&[MALLORY, BOB])).is_err());
+        assert!(roster(alice, false, ids(&[BOB])).is_ok());
+        assert!(roster(alice, false, ids(&[ALICE])).is_err());
+    }
+
+    #[test]
+    fn a_row_no_account_can_open_says_whose_view_it_is() {
+        let row: serde_json::Value =
+            serde_json::from_str(&viewed_by(closed_row(state::Closed::NotForYou), 7)).unwrap();
+        assert_eq!((row["account"].as_str(), row["row_only"].as_bool()), (Some("7"), Some(true)));
+        assert!(row["text"].as_str().unwrap().contains("not for you"));
+        let opened: serde_json::Value = serde_json::from_str(&row_json("hi", Some("hi"), None, 0)).unwrap();
+        assert!(opened.get("account").is_none(), "what a message says reads the same to every account");
+    }
+
+    #[test]
     fn a_row_opens_with_whichever_signed_in_account_it_was_sealed_for() {
         const CAROL: &str = "1100000000000000004";
         let now = pcem::now();
@@ -2800,6 +2854,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.12",
+    version: "0.4.13",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

@@ -105,6 +105,9 @@ pub mod host {
     pub const MESSAGING_DISCARD_OPENED: u16 = 93;
     pub const MESSAGING_REPROJECT: u16 = 94;
     pub const MESSAGING_SET_NOTIFICATION_PREVIEW: u16 = 95;
+    pub const MESSAGING_RECIPIENTS_AS: u16 = 96;
+    pub const MESSAGING_CHANNEL_INFO_AS: u16 = 97;
+    pub const MESSAGING_POST_AS: u16 = 98;
 
     pub const QUESTS_HIDE_BAR: u16 = 100;
     pub const QUESTS_ACCOUNT: u16 = 101;

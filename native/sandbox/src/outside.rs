@@ -753,12 +753,19 @@ impl Inner {
                 });
                 reply.i32(status).u64(account);
             }
-            host::MESSAGING_RECIPIENTS => {
+            host::MESSAGING_RECIPIENTS | host::MESSAGING_RECIPIENTS_AS => {
+                let account = if method == host::MESSAGING_RECIPIENTS_AS { Some(call.u64()?) } else { None };
                 let (channel, capacity) = (call.u64()?, (call.u64()? as usize).min(LARGEST_COUNT));
                 let (mut group, mut required) = (0u8, 0usize);
                 let mut ids = vec![0u64; capacity];
                 let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
-                    (table.recipients)(table.context, channel, &mut group, ids.as_mut_ptr(), capacity, &mut required)
+                    let (context, ids) = (table.context, ids.as_mut_ptr());
+                    match account {
+                        Some(account) => {
+                            (table.recipients_as)(context, account, channel, &mut group, ids, capacity, &mut required)
+                        }
+                        None => (table.recipients)(context, channel, &mut group, ids, capacity, &mut required),
+                    }
                 });
                 let known = if status == OK { required.min(capacity) } else { 0 };
                 reply.i32(status).u8(group).u64(required as u64).u32(known as u32);
@@ -837,6 +844,21 @@ impl Inner {
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
                     (table.post)(table.context, channel, PcStr::from_borrowed(message))
                 }));
+            }
+            host::MESSAGING_POST_AS => {
+                let (account, channel, message) = (call.u64()?, call.u64()?, call.str()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.post_as)(table.context, account, channel, PcStr::from_borrowed(message))
+                }));
+            }
+            host::MESSAGING_CHANNEL_INFO_AS => {
+                let (account, channel) = (call.u64()?, call.u64()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.channel_info_as)(table.context, account, channel, &sink)
+                });
+                reply.i32(status).str(&output.0);
             }
             host::MESSAGING_FETCH | host::MESSAGING_CHANNEL_INFO => {
                 let channel = call.u64()?;

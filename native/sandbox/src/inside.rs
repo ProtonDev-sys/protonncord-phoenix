@@ -655,10 +655,43 @@ unsafe extern "C" fn messaging_recipients(
     capacity: usize,
     required: *mut usize,
 ) -> Status {
+    // SAFETY: the plugin's own pointers, as the call takes them.
+    unsafe { members(None, channel, group, ids, capacity, required) }
+}
+
+unsafe extern "C" fn messaging_recipients_as(
+    _: *mut c_void,
+    account: u64,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    // SAFETY: the plugin's own pointers, as the call takes them.
+    unsafe { members(Some(account), channel, group, ids, capacity, required) }
+}
+
+/// Asks for a conversation's members, as `account` if one is named.
+///
+/// # Safety
+/// Each pointer that is not null is valid for what the call writes there.
+unsafe fn members(
+    account: Option<u64>,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
     if group.is_null() || required.is_null() || (ids.is_null() && capacity != 0) {
         return INVALID_ARGUMENT;
     }
-    let Ok(reply) = ask(host::MESSAGING_RECIPIENTS, |request| {
+    let method = if account.is_some() { host::MESSAGING_RECIPIENTS_AS } else { host::MESSAGING_RECIPIENTS };
+    let Ok(reply) = ask(method, |request| {
+        if let Some(account) = account {
+            request.u64(account);
+        }
         request.u64(channel).u64(capacity as u64);
     }) else {
         return ERROR;
@@ -763,6 +796,14 @@ unsafe extern "C" fn messaging_post(_: *mut c_void, channel: u64, message: PcStr
     })
 }
 
+unsafe extern "C" fn messaging_post_as(_: *mut c_void, account: u64, channel: u64, message: PcStr) -> Status {
+    // SAFETY: the plugin lends the message for this call.
+    let message = check!(unsafe { text(message) });
+    status(host::MESSAGING_POST_AS, |request| {
+        request.u64(account).u64(channel).str(message);
+    })
+}
+
 unsafe extern "C" fn messaging_fetch(_: *mut c_void, channel: u64, after: u64, sink: *const TextSinkV1) -> Status {
     if sink.is_null() {
         return INVALID_ARGUMENT;
@@ -838,6 +879,26 @@ unsafe extern "C" fn messaging_channel_info(_: *mut c_void, channel: u64, sink: 
         written(
             ask(host::MESSAGING_CHANNEL_INFO, |request| {
                 request.u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn messaging_channel_info_as(
+    _: *mut c_void,
+    account: u64,
+    channel: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::MESSAGING_CHANNEL_INFO_AS, |request| {
+                request.u64(account).u64(channel);
             }),
             sink,
         )
@@ -2602,6 +2663,9 @@ static TABLES: Tables = Tables {
         discard_opened: messaging_discard_opened,
         reproject: messaging_reproject,
         set_notification_preview: messaging_set_notification_preview,
+        recipients_as: messaging_recipients_as,
+        channel_info_as: messaging_channel_info_as,
+        post_as: messaging_post_as,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,

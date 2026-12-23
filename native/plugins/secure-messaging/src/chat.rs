@@ -243,8 +243,7 @@ impl State {
 }
 
 impl Shared {
-    pub(super) fn resume_chat(&self, channel: u64, action: &str) -> Result<()> {
-        let user = self.user()?;
+    pub(super) fn resume_chat(&self, user: u64, channel: u64, action: &str) -> Result<()> {
         let snapshot = self.snapshot(user, channel)?;
         if self.user()? != user {
             return Err("The signed-in account changed");
