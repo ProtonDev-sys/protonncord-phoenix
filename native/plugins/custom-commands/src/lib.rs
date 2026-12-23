@@ -29,7 +29,7 @@ const TITLE: &str = "CustomCommands";
 const DESCRIPTION: &str = "Your own slash commands that send saved text.";
 /// Commands were once written in this file, in the plugin's data folder.
 const FILE: &str = "commands.json";
-const OPTIONS: &[Opt] = &[Opt::table("commands", "", &["/command", "Text to send, {word} is asked for", "Description"])];
+const OPTIONS: &[Opt] = &[Opt::table("commands", "", &["/command", "Text, like Hi {name}", "Description"])];
 
 /// A command of the table.
 #[derive(Clone, Debug, PartialEq, Eq)]

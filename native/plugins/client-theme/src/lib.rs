@@ -120,8 +120,8 @@ impl ClientTheme {
     fn apply(&self) {
         let colour = self.options.text("colour");
         let result = layer(&colour).and_then(|layer| {
-            let theme = self.host.theme().map_err(|_| "Phoenix's themes are not available".to_owned())?;
-            theme.set_layer(&layer).map_err(|_| "Phoenix did not take the colour".to_owned())
+            let theme = self.host.theme().map_err(|_| "Discord's themes are not available".to_owned())?;
+            theme.set_layer(&layer).map_err(|_| "Discord did not take the colour".to_owned())
         });
         self.options.set_notice(result.err().as_deref().unwrap_or(""));
     }

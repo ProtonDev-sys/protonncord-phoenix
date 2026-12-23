@@ -142,7 +142,7 @@ const SIGN_IN_TIME: Duration = Duration::from_secs(600);
 /// by any checkout's tests, and counts one more. On 2026-12-23, when the
 /// tests still used the user's own sign-in, Discord ended it after some
 /// twenty starts in a row.
-pub fn wait_to_sign_in() -> Result {
+fn wait_to_sign_in() -> Result {
     let profile = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
     let kept = PathBuf::from(profile).join(".protonncord").join("test-sign-ins");
     loop {

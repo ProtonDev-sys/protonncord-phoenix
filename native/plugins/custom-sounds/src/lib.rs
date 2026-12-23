@@ -64,7 +64,7 @@ const SOUNDS: &[Sound] = &[
 ];
 
 const TITLE: &str = "CustomSounds";
-const DESCRIPTION: &str = "Plays sound files of your own in place of Phoenix's sounds.";
+const DESCRIPTION: &str = "Plays sound files of your own in place of Discord's.";
 /// The folder under the plugin's own, and the file naming what was chosen.
 const FOLDER: &str = "sounds";
 const NAMES: &str = "sounds.json";
@@ -225,7 +225,7 @@ impl CustomSounds {
         // played before still does when either fails.
         if self.give(sound, &chosen.bytes).is_err() {
             self.give_back(sound);
-            self.set_notice("Phoenix did not take that file.");
+            self.set_notice("Discord did not take that file.");
             return;
         }
         if self.keep(sound, kind, &chosen.bytes).is_err() {

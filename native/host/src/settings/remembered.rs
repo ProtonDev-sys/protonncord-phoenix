@@ -2,7 +2,7 @@
 //!
 //! A plugin publishes its page while it runs. Kept here, the page is the
 //! same when the plugin is off, starting or being reloaded: its rows stay
-//! where they were, and its switches and choices can be changed. What was
+//! where they were, and everything it sets can be changed. What was
 //! changed while the plugin was not there to hear of it waits here and is
 //! handed to the plugin when it next publishes its page.
 //!
@@ -15,7 +15,7 @@
 //!
 //! A plugin that has never run has no page here. Its manifest may declare
 //! one, which is shown instead and becomes the remembered page the first
-//! time one of its switches is changed.
+//! time something on it is changed.
 
 use super::{ExtensionPage, Look, PageItem};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,23 @@ struct Remembered {
     /// option chosen.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chosen: BTreeMap<String, u8>,
+    /// What fields were given while the plugin was away, by row ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    typed: BTreeMap<String, String>,
+}
+
+/// What a plugin is told a row was set to while it was away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Due {
+    Value(u8),
+    Text(String),
 }
 
 impl Remembered {
+    fn of(page: ExtensionPage) -> Self {
+        Self { page, pending: BTreeMap::new(), chosen: BTreeMap::new(), typed: BTreeMap::new() }
+    }
+
     /// What of it is written to disk: the settings, without what the page
     /// said of how things stood.
     fn kept(&self) -> Self {
@@ -68,11 +82,11 @@ impl Remembered {
                 other => Some(other.clone()),
             })
             .collect();
-        Self { page: ExtensionPage { items, ..self.page.clone() }, pending: self.pending.clone(), chosen: self.chosen.clone() }
+        Self { page: ExtensionPage { items, ..self.page.clone() }, ..self.clone() }
     }
 
-    /// The page as it is to be shown: what was switched or chosen since is
-    /// switched and chosen.
+    /// The page as it is to be shown: with what was switched, chosen and
+    /// typed since.
     fn shown(&self) -> ExtensionPage {
         let mut page = self.page.clone();
         for item in &mut page.items {
@@ -87,6 +101,11 @@ impl Remembered {
                         *chosen = usize::from(index);
                         // The line under it was about the option it had.
                         subtitle.clear();
+                    }
+                }
+                PageItem::Input { id, value, .. } => {
+                    if let Some(text) = self.typed.get(id) {
+                        value.clone_from(text);
                     }
                 }
                 _ => {}
@@ -131,10 +150,27 @@ impl Remembered {
         true
     }
 
+    /// Notes that the field `item` was given `text`. `false` if the page has
+    /// no such field, or it is a secret, which is never kept.
+    fn write(&mut self, item: &str, text: &str) -> bool {
+        let Some(published) = self.page.items.iter().find_map(|row| match row {
+            PageItem::Input { id, value, secret: false, .. } if id == item => Some(value),
+            _ => None,
+        }) else {
+            return false;
+        };
+        // Back as the plugin has it, there is nothing to tell it.
+        if published == text {
+            self.typed.remove(item);
+        } else {
+            self.typed.insert(item.to_owned(), text.to_owned());
+        }
+        true
+    }
+
     /// What is still to be told to a plugin that has just published `page`:
-    /// the switches and choices that are not yet as they were left, each
-    /// with the value a plugin is told a row was set to.
-    fn due(&self, page: &ExtensionPage) -> Vec<(String, u8)> {
+    /// the rows that are not yet as they were left.
+    fn due(&self, page: &ExtensionPage) -> Vec<(String, Due)> {
         let switches = self
             .pending
             .iter()
@@ -143,7 +179,7 @@ impl Remembered {
                     |row| matches!(row, PageItem::Switch { id, checked, .. } if id == item && *checked != value),
                 )
             })
-            .map(|(item, &value)| (item.clone(), u8::from(value)));
+            .map(|(item, &value)| (item.clone(), Due::Value(u8::from(value))));
         let choices = self
             .chosen
             .iter()
@@ -153,8 +189,15 @@ impl Remembered {
                         if id == item && *chosen != usize::from(index) && usize::from(index) < options.len())
                 })
             })
-            .map(|(item, &index)| (item.clone(), index));
-        switches.chain(choices).collect()
+            .map(|(item, &index)| (item.clone(), Due::Value(index)));
+        let fields = self
+            .typed
+            .iter()
+            .filter(|&(item, text)| {
+                page.items.iter().any(|row| matches!(row, PageItem::Input { id, value, secret: false, .. } if id == item && value != text))
+            })
+            .map(|(item, text)| (item.clone(), Due::Text(text.clone())));
+        switches.chain(choices).chain(fields).collect()
     }
 }
 
@@ -210,13 +253,15 @@ fn update<T>(id: &str, change: impl FnOnce(&mut Option<Remembered>) -> T) -> T {
 }
 
 /// Remembers the `page` that plugin `id` has just published, and returns
-/// the switches and choices to tell it of: the ones changed while it was
-/// away that it does not yet have that way. `heard` is whether the plugin
+/// the rows to tell it of: the ones changed while it was away that it does
+/// not yet have that way. `heard` is whether the plugin
 /// can be told now; until it can, they go on waiting.
-pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(String, u8)> {
+pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(String, Due)> {
     update(id, |entry| {
-        let (pending, chosen) = entry.take().map(|earlier| (earlier.pending, earlier.chosen)).unwrap_or_default();
-        let mut remembered = Remembered { page: page.clone(), pending, chosen };
+        let mut remembered = match entry.take() {
+            Some(earlier) => Remembered { page: page.clone(), ..earlier },
+            None => Remembered::of(page.clone()),
+        };
         // What the plugin already has as it was left waits no longer. A
         // switch the page does not have may yet come: a plugin publishes
         // its page before its rows.
@@ -232,10 +277,14 @@ pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(Str
                 .iter()
                 .any(|row| matches!(row, PageItem::Choice { id, chosen, .. } if id == item && *chosen == usize::from(*index)))
         });
+        remembered.typed.retain(|item, text| {
+            !page.items.iter().any(|row| matches!(row, PageItem::Input { id, value, .. } if id == item && value == text))
+        });
         let due = if heard { remembered.due(page) } else { Vec::new() };
         for (item, _) in &due {
             remembered.pending.remove(item);
             remembered.chosen.remove(item);
+            remembered.typed.remove(item);
         }
         *entry = Some(remembered);
         due
@@ -257,7 +306,7 @@ fn changed(id: &str, declared: Option<&ExtensionPage>, change: impl Fn(&mut Reme
     update(id, |entry| match (entry.as_mut(), declared) {
         (Some(remembered), _) => change(remembered),
         (None, Some(page)) => {
-            let mut remembered = Remembered { page: page.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
+            let mut remembered = Remembered::of(page.clone());
             let known = change(&mut remembered);
             if known {
                 *entry = Some(remembered);
@@ -282,6 +331,13 @@ pub(super) fn chose(id: &str, declared: Option<&ExtensionPage>, item: &str, inde
     changed(id, declared, |remembered| remembered.choose(item, index))
 }
 
+/// Notes that the field `item` of plugin `id`'s remembered page was given
+/// `text` while the plugin was away. `false` if there is no such field, or
+/// it is a secret.
+pub(super) fn wrote(id: &str, declared: Option<&ExtensionPage>, item: &str, text: &str) -> bool {
+    changed(id, declared, |remembered| remembered.write(item, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +358,7 @@ mod tests {
             switch("b", true),
             PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into(), look: Look::default() },
         ]);
-        let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
+        let mut remembered = Remembered::of(published.clone());
         // A switch can be changed; a button, or a row that is not there, cannot.
         assert!(remembered.switch("a", true));
         assert!(!remembered.switch("go", true));
@@ -310,7 +366,7 @@ mod tests {
         assert_eq!(remembered.shown().items[1], switch("a", true));
         assert_eq!(remembered.shown().items[2], switch("b", true));
         // The plugin is told of what it does not have that way.
-        assert_eq!(remembered.due(&published), [("a".to_owned(), 1)]);
+        assert_eq!(remembered.due(&published), [("a".to_owned(), Due::Value(1))]);
         // Once it has it that way, or no longer has the switch, of nothing.
         assert!(remembered.due(&page(vec![switch("a", true), switch("b", true)])).is_empty());
         assert!(remembered.due(&page(vec![switch("b", true)])).is_empty());
@@ -330,28 +386,58 @@ mod tests {
             look: Look::default(),
         };
         let published = page(vec![switch("a", false), choice(0)]);
-        let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
+        let mut remembered = Remembered::of(published.clone());
         // An option the choice has can be chosen; nothing else can.
         assert!(remembered.choose("tone", 2));
         assert!(!remembered.choose("tone", 3));
         assert!(!remembered.choose("a", 1));
         assert!(!remembered.choose("missing", 0));
         assert_eq!(remembered.shown().items[1], choice(2));
-        assert_eq!(remembered.due(&published), [("tone".to_owned(), 2)]);
+        assert_eq!(remembered.due(&published), [("tone".to_owned(), Due::Value(2))]);
         // With a switch waiting too, both are told, each with its value.
         assert!(remembered.switch("a", true));
-        assert_eq!(remembered.due(&published), [("a".to_owned(), 1), ("tone".to_owned(), 2)]);
+        assert_eq!(remembered.due(&published), [("a".to_owned(), Due::Value(1)), ("tone".to_owned(), Due::Value(2))]);
         // It is written and read back with the rest.
         let text = serde_json::to_string(&remembered).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);
         // A plugin that comes back with fewer options is not told of one it does not have.
         let fewer = page(vec![PageItem::Choice { id: "tone".into(), title: "Tone".into(), subtitle: String::new(), options: vec!["Low".into()], chosen: 0, look: Look::default() }]);
         assert!(remembered.due(&fewer).is_empty());
-        let mut shown = Remembered { page: fewer, pending: BTreeMap::new(), chosen: remembered.chosen.clone() }.shown();
+        let mut shown = Remembered { chosen: remembered.chosen.clone(), ..Remembered::of(fewer) }.shown();
         assert!(matches!(shown.items.remove(0), PageItem::Choice { chosen: 0, .. }));
         // Chosen back before the plugin came, there is nothing to tell.
         assert!(remembered.choose("tone", 0));
         assert!(remembered.chosen.is_empty());
+    }
+
+    #[test]
+    fn a_field_filled_in_while_away_shows_its_text_and_is_told_once() {
+        let field = |id: &str, value: &str, secret: bool| PageItem::Input {
+            id: id.into(),
+            title: id.to_uppercase(),
+            subtitle: String::new(),
+            value: value.into(),
+            secret,
+            look: Look::default(),
+        };
+        let published = page(vec![switch("a", false), field("words", "", false), field("key", "", true)]);
+        let mut remembered = Remembered::of(published.clone());
+        assert!(remembered.write("words", "tea, cake"));
+        // A secret is never kept, and only a field takes text.
+        assert!(!remembered.write("key", "hunter2"));
+        assert!(!remembered.write("a", "yes"));
+        assert!(!remembered.write("missing", "yes"));
+        assert_eq!(remembered.shown().items[1], field("words", "tea, cake", false));
+        assert_eq!(remembered.due(&published), [("words".to_owned(), Due::Text("tea, cake".into()))]);
+        // It is written and read back with the rest.
+        let text = serde_json::to_string(&remembered.kept()).unwrap();
+        assert!(!text.contains("hunter2"));
+        assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap().typed, remembered.typed);
+        // The plugin has it already, or has no such field: nothing to tell.
+        assert!(remembered.due(&page(vec![field("words", "tea, cake", false)])).is_empty());
+        assert!(remembered.due(&page(vec![switch("a", false)])).is_empty());
+        assert!(remembered.write("words", ""));
+        assert!(remembered.typed.is_empty());
     }
 
     #[test]
@@ -375,6 +461,7 @@ mod tests {
             ]),
             pending: BTreeMap::from([("a".to_owned(), false)]),
             chosen: BTreeMap::new(),
+            typed: BTreeMap::new(),
         };
         let text = serde_json::to_string(&remembered).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);

@@ -28,7 +28,7 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::slider("volume", "Volume", (0.0, 100.0, 1.0), "%", "50"),
-    Opt::switch("unfocused", "While Phoenix is in the background", "", true),
+    Opt::switch("unfocused", "While Discord is in the background", "", true),
 ];
 
 /// The boom, under Equibored's sounds.

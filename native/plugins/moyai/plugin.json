@@ -21,7 +21,7 @@
     "description": "Plays a 🗿 boom for each 🗿 sent in the conversation you have open.",
     "items": [
       {"kind": "input", "id": "volume", "title": "Volume", "value": "50", "shape": "slider 0 100 1 %"},
-      {"kind": "switch", "id": "unfocused", "title": "While Phoenix is in the background", "checked": true}
+      {"kind": "switch", "id": "unfocused", "title": "While Discord is in the background", "checked": true}
     ]
   }
 }

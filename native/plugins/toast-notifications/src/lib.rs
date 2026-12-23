@@ -414,7 +414,7 @@ impl Plugin for ToastNotifications {
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        shared.options.publish("ToastNotifications", "Shows messages for you in a corner of Phoenix's window.")?;
+        shared.options.publish("ToastNotifications", "Shows messages for you in a corner of Discord.")?;
         shared.options.set_extra(vec![Row::Button {
             id: "example".into(),
             title: "Try it".into(),

@@ -108,18 +108,16 @@ impl With {
     }
 
     /// Starts it, giving the process to stop with [`phoenix::stop`].
-    fn start(self, home: &Path, signed_in: bool) -> Result<u32> {
+    /// To no account: what is measured starts Phoenix many times.
+    fn start(self, home: &Path) -> Result<u32> {
         if self == Self::ProtonnCord {
-            let phoenix = if signed_in { Phoenix::launch(home, &[])? } else { Phoenix::launch_signed_out(home, &[])? };
+            let phoenix = Phoenix::launch_signed_out(home, &[])?;
             let pid = phoenix.pid;
             // The caller stops it, once it has timed or measured it.
             std::mem::forget(phoenix);
             return Ok(pid);
         }
-        let data = if signed_in { phoenix::test_data()? } else { phoenix::signed_out_data()? };
-        if signed_in {
-            phoenix::wait_to_sign_in()?;
-        }
+        let data = phoenix::signed_out_data()?;
         phoenix::fresh_start(&data);
         let child = Command::new(files::phoenix()?)
             .args(phoenix::ARGUMENTS)
@@ -178,8 +176,7 @@ pub fn startup_time(runs: usize) -> Result {
     for run in 0..=runs {
         for (with, times) in &mut results {
             let clock = Instant::now();
-            // To no account: this starts Phoenix many times.
-            let pid = with.start(&home, false)?;
+            let pid = with.start(&home)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             let elapsed = clock.elapsed().as_millis() as u64;
             // The host writes its log once the window is starting.
@@ -297,7 +294,7 @@ pub fn memory(plugins: &[&str]) -> Result {
     for with in With::BOTH {
         let (mut committed, mut resident) = (Vec::new(), Vec::new());
         for run in 1..=RUNS {
-            let pid = with.start(&home, true)?;
+            let pid = with.start(&home)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             thread::sleep(SETTLED);
             let phoenix = private_memory(pid);

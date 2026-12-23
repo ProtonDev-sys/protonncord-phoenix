@@ -2211,6 +2211,7 @@ type Values = &'static [(&'static str, &'static [u8])];
 /// Options a check's plugin starts with, saved in its storage before
 /// Phoenix starts: the folder, the plugin's ID, and the values.
 const SEEDS: &[(&str, &str, Values)] = &[
+    ("signature", "protonncord.signature", &[("name", b"a chronic discord user")]),
     // Sent links are left as typed, so the shown one is the renderer's.
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
     // As earlier versions of these three saved them, so what they take over

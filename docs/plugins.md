@@ -60,7 +60,7 @@ Nobody sees you typing: Phoenix's typing requests never reach Discord. A button 
 
 ## Signature
 
-Ends each message you send with a line of your own, quoted, small or plain. A button beside the message box turns it on and off. Edits keep the signature the message was sent with, and a message with no room for one goes without.
+Ends each message you send with the line you write under **Signature**, quoted, small or plain. A button beside the message box turns it on and off. Edits keep the signature the message was sent with, and a message with no room for one goes without.
 
 ## SilentMessageToggle
 
@@ -212,7 +212,7 @@ A button beside the message box lists Discord's own colours and every theme that
 
 ## FontLoader
 
-Draws Phoenix's text in fonts installed on your PC: **Text**, for headings too unless **Headings in the text font** is off, and **Code**. Each is a dropdown of the fonts Windows has; one that is uninstalled later says so there, and Phoenix's own is used.
+Shows Discord's text in fonts installed on your PC: **Text**, for headings too unless **Headings in the text font** is off, and **Code**. Each is a dropdown of the fonts Windows has; one that is uninstalled later says so there, and Phoenix's own is used.
 
 ## CopyMessageTimestamp
 
@@ -558,7 +558,7 @@ A profile with a GitHub account connected shows the account's most starred repos
 
 ## CustomSounds
 
-Plays sound files of your own in place of Phoenix's sounds. Pick a sound under **Replace a sound** and choose a sound file for it (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB). The page lists each sound that plays a file, with **Reset** to have Phoenix's again; picking the sound once more takes another file. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
+Plays sound files of your own in place of Discord's. Pick a sound under **Replace a sound** and choose a sound file for it (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB). The page lists each sound that plays a file, with **Reset** to have Phoenix's again; picking the sound once more takes another file. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
 
 The sounds: New Message (`message1`), New Message in the channel you are reading (`message3`), Incoming Ring (`call_ringing`), and for voice and video Deafen, Undeafen, Mute, Unmute, Camera On, Camera Off, Voice Disconnected, PTT Activate, PTT Deactivate, User Join, User Leave, User Moved, Outgoing Ring, Stream Started, Stream Stopped, Viewer Join, Viewer Leave, Activity Start, Activity End, Activity User Join, Activity User Leave and Invited to Speak.
 
@@ -592,7 +592,7 @@ The button beside the message box asks for a hidden message and the message ever
 
 ## Moyai
 
-Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count; those of bots and people you blocked do not. With **While Phoenix is in the background** off, it booms only while Phoenix is the window in front. The boom is Equicord's, downloaded once from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
+Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count; those of bots and people you blocked do not. With **While Discord is in the background** off, it booms only while Phoenix is the window in front. The boom is Equicord's, downloaded once from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
 
 ## Animalese
 

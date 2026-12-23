@@ -36,7 +36,7 @@
       {"kind": "choice", "id": "a0.discord", "title": "In Discord", "subtitle": "Your servers, channels, DMs, messages, members and profiles, anywhere you are", "options": ["Nothing", "Read", "Read and write", "Read, write and organise", "All of it"], "chosen": 1},
       {"kind": "button", "id": "a0.remove", "title": "Remove @claude", "label": "Remove"},
       {"kind": "section", "title": "Answers"},
-      {"kind": "input", "id": "limit", "title": "Longest message", "value": "280", "shape": "slider 50 2000 10 letters"},
+      {"kind": "input", "id": "limit", "title": "Longest message (letters)", "value": "280", "shape": "slider 50 2000 10"},
       {"kind": "input", "id": "history", "title": "Recent messages it reads", "value": "30", "shape": "slider 5 50 1"},
       {"kind": "switch", "id": "web", "title": "Search the web", "checked": true},
       {"kind": "switch", "id": "ping", "title": "Ping who you reply to", "checked": false},

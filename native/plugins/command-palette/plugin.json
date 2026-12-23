@@ -12,12 +12,12 @@
     "discord": ["interface"],
     "desktop": ["clipboard"]
   },
-  "description": "Search and run actions from a palette over Phoenix's window.",
+  "description": "Search and run actions from a palette over Discord.",
   "authors": ["ProtonnCord"],
   "tags": ["Shortcuts", "Utility"],
   "settings": {
     "title": "CommandPalette",
-    "description": "Search and run actions from a palette over Phoenix's window.",
+    "description": "Search and run actions from a palette over Discord.",
     "items": [
       {"kind": "input", "id": "keys", "title": "Shortcut", "value": "Ctrl+Shift+P"}
     ]

@@ -336,6 +336,34 @@ pub(crate) fn learn_names() {
 /// account's lists.
 const SESSION_WAIT: Duration = Duration::from_secs(120);
 
+/// How long to wait before a list Discord did not give is asked for again,
+/// in seconds. It limits these, and without them no plugin knows a name
+/// until Discord is started again: few tries, far apart.
+const LIST_WAITS: &[u64] = &[10, 30, 60, 120, 300];
+
+/// The body `ask` gives, asked again after each of `waits` while Discord
+/// says it was asked too often, is at fault itself or cannot be reached. A
+/// refusal of the session is final: asking again would only be refused again.
+fn until_given(
+    waits: &[u64],
+    sleep: impl Fn(Duration),
+    ask: impl Fn() -> Result<(u32, Vec<u8>), String>,
+) -> Result<Vec<u8>, String> {
+    let mut waits = waits.iter();
+    loop {
+        let (error, passing) = match ask() {
+            Ok((200..=299, body)) => return Ok(body),
+            Ok((status, _)) => (format!("HTTP {status}"), status == 429 || status >= 500),
+            Err(error) => (error, true),
+        };
+        let Some(&wait) = waits.next().filter(|_| passing) else {
+            return Err(error);
+        };
+        crate::log("events", "INFO", &format!("asking for one of the account's lists again in {wait} s: {error}"));
+        sleep(Duration::from_secs(wait));
+    }
+}
+
 /// Reads the account's relationships, servers and private conversations
 /// from Discord's API, as `READY` tells Phoenix, and queues them as a
 /// `READY` of the host's own: Phoenix applies its `READY` outside the
@@ -354,7 +382,8 @@ fn read_lists() {
         std::thread::sleep(Duration::from_millis(500));
     };
     let get = |path: &str| -> Result<Value, String> {
-        let body = crate::session::json("GET", path, None)?;
+        let body = until_given(LIST_WAITS, std::thread::sleep, || crate::session::api("GET", path, None))
+            .map_err(|error| format!("{path}: {error}"))?;
         serde_json::from_slice(&body).map_err(|error| format!("{path}: {error}"))
     };
     let lists = (|| {
@@ -1544,6 +1573,32 @@ fn play(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_discord_refuses_is_asked_for_again_a_few_times() {
+        let (asked, waited) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        let ask = |given_on: usize, refusal: u32| {
+            asked.set(0);
+            waited.borrow_mut().clear();
+            until_given(
+                &[10, 30],
+                |wait| waited.borrow_mut().push(wait.as_secs()),
+                || {
+                    asked.set(asked.get() + 1);
+                    Ok(if asked.get() == given_on { (200, b"lists".to_vec()) } else { (refusal, Vec::new()) })
+                },
+            )
+        };
+        assert_eq!(ask(1, 429), Ok(b"lists".to_vec()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (1, vec![]));
+        assert_eq!(ask(3, 429), Ok(b"lists".to_vec()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (3, vec![10, 30]));
+        assert_eq!(ask(0, 503), Err("HTTP 503".to_owned()));
+        assert_eq!(asked.get(), 3);
+        // The session is not taken: asked once, never again.
+        assert_eq!(ask(0, 401), Err("HTTP 401".to_owned()));
+        assert_eq!((asked.get(), waited.borrow().clone()), (1, vec![]));
+    }
 
     #[test]
     fn asking_whether_a_plugin_may_notify_counts_nothing() {

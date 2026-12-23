@@ -10,8 +10,8 @@ use protonncord_plugin_kit::serde_json::{Value, json};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::font("text", "Text", "Phoenix's own"),
-    Opt::font("code", "Code", "Phoenix's own"),
+    Opt::font("text", "Text", "Discord's own"),
+    Opt::font("code", "Code", "Discord's own"),
     Opt::switch("headings", "Headings in the text font", "", true),
 ];
 
@@ -31,7 +31,7 @@ impl FontLoader {
     fn apply(&self) {
         let layer = layer(&self.options.text("text"), &self.options.text("code"), self.options.on("headings"));
         let taken = self.host.theme().and_then(|theme| theme.set_layer(&layer));
-        self.options.set_notice(if taken.is_ok() { "" } else { "Phoenix did not take these fonts." });
+        self.options.set_notice(if taken.is_ok() { "" } else { "Discord did not take these fonts." });
     }
 }
 
@@ -41,7 +41,7 @@ impl Plugin for FontLoader {
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish("FontLoader", "Draws Phoenix's text in fonts installed on your PC.")?;
+        self.options.publish("FontLoader", "Shows Discord's text in fonts installed on your PC.")?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

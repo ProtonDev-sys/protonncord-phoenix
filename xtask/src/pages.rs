@@ -15,12 +15,15 @@ use std::{
 };
 
 /// Installed and left off: they play sounds on this PC, or show the
-/// account on a device it is not on. A page is the same while its plugin is
-/// off, but for its buttons.
+/// account on a device it is not on.
 pub(crate) const LEFT_OFF: &[&str] = &["animalese", "jumpscare", "keyboard-sounds", "moyai", "platform-spoofer"];
 
 /// Its page is about the account's key: with no account there is none to set.
 const NEEDS_ACCOUNT: &str = "secure-messaging";
+
+/// The few that are on while their pages are captured, none of which asks
+/// Discord for anything: every plugin on at once would, on the account.
+const ON: &[&str] = &["text-replace", "unit-converter", "custom-commands", "clear-urls", "write-upper-case", "tone-indicators"];
 
 /// How wide a page is, with a little of what is beside it.
 const PAGE: i32 = 740;
@@ -170,11 +173,11 @@ fn at_rest(ui: &Ui<'_>, left: i32) -> Result<Capture> {
     Ok(last)
 }
 
-/// Checks that the plugins in `only`, or every one, first show the page
-/// their manifest declares, and captures those pages, each with all it
-/// holds: `<folder>.bmp`, and `<folder>-2.bmp` and on for the rest
-/// of one longer than the window. `manifests` only compares them, for every
-/// plugin, which needs no account.
+/// Captures the pages of the plugins in `only`, or of every one, each with
+/// all it holds: `<folder>.bmp`, and `<folder>-2.bmp` and on for the rest
+/// of one longer than the window. `manifests` checks instead that every
+/// plugin first shows the page its manifest declares, which needs no
+/// account.
 pub fn run(only: &[&str]) -> Result {
     files::build()?;
     let home = files::test_home("pages")?;
@@ -188,7 +191,8 @@ pub fn run(only: &[&str]) -> Result {
     let plugins: Vec<_> = plugins.into_iter().filter(|(folder, ..)| only.is_empty() || only.contains(&folder.as_str())).collect();
     for (folder, ..) in &plugins {
         catalogue::install_approved(&home, folder)?;
-        if LEFT_OFF.contains(&folder.as_str()) {
+        let on = if captured { ON.contains(&folder.as_str()) } else { !LEFT_OFF.contains(&folder.as_str()) };
+        if !on {
             let source = files::root().join("native").join("plugins").join(folder);
             phoenix::set_enabled(&crate::install::install_plugin(&source, &home.join("plugins"))?, false)?;
         }
@@ -218,14 +222,13 @@ pub fn run(only: &[&str]) -> Result {
     thread::sleep(Duration::from_secs(10));
     let (_, lines) = ui.read("at-plugins")?;
     let left = lines.iter().filter(|line| loose(&line.text) == "piugins" && line.y < 420).map(|line| line.x).max().ok_or("no page title")? - 20;
-    let mut missed: Vec<String> = plugins.iter().filter_map(|plugin| drift(&home, plugin)).collect();
-    let drifted = missed.len();
+    let mut missed: Vec<String> = Vec::new();
     for (folder, _, name) in &plugins {
         if let Err(error) = one(&ui, &ui.captures, left, search.center(), folder, name) {
             missed.push(format!("{name}: {error}"));
         }
     }
-    println!("{} pages in {}", plugins.len() + drifted - missed.len(), ui.captures.display());
+    println!("{} pages in {}", plugins.len() - missed.len(), ui.captures.display());
     if missed.is_empty() { Ok(()) } else { Err(missed.join("\n")) }
 }
 
@@ -251,6 +254,9 @@ fn one(ui: &Ui<'_>, captures: &Path, left: i32, search: (i32, i32), folder: &str
             break;
         }
         thread::sleep(Duration::from_millis(300));
+    }
+    if ON.contains(&folder) {
+        cut(&screen::capture(ui.window)?, left).save(&captures.join(format!("{folder}-tile.bmp")));
     }
     let Some((x, y)) = tile else { return Err(format!("its tile was not found; see at-search.bmp in {}", captures.display())) };
     screen::click(ui.window, x, y);

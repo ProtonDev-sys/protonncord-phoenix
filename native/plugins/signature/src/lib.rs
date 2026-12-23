@@ -17,15 +17,13 @@ const SMALL: &str = "Small";
 const PLAIN: &str = "Plain";
 
 const OPTIONS: &[Opt] = &[
-    Opt::text("name", "Signature", "", USUAL_NAME),
+    Opt::field("name", "Signature", "Your own line", ""),
     Opt::choice("style", "Style", "", &[QUOTED, SMALL, PLAIN], QUOTED),
     Opt::switch("button", "Button beside the message box", "", true),
     // The button turns it on and off where there is one.
     Opt::only("button", "off"),
     Opt::switch("on", "Add a signature", "", true),
 ];
-
-const USUAL_NAME: &str = "a chronic discord user";
 
 /// The style in place of what was a text before the signature: Discord's
 /// marks for a quote and small text are styles now, and any other text is
@@ -36,8 +34,8 @@ fn styled_before(saved: &Saved) -> Vec<(&'static str, String)> {
         Some("-#") => SMALL,
         Some("") => PLAIN,
         Some(header) => {
-            let name = saved.text("name").unwrap_or(USUAL_NAME);
-            return vec![("style", PLAIN.to_owned()), ("name", format!("{header} {name}"))];
+            let name = saved.text("name").unwrap_or_default();
+            return vec![("style", PLAIN.to_owned()), ("name", format!("{header} {name}").trim_end().to_owned())];
         }
     };
     vec![("style", style.to_owned())]

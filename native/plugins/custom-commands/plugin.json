@@ -15,7 +15,7 @@
     "title": "CustomCommands",
     "description": "Your own slash commands that send saved text.",
     "items": [
-      {"kind": "input", "id": "commands", "title": "", "value": "", "shape": "table /command|Text to send, {word} is asked for|Description"}
+      {"kind": "input", "id": "commands", "title": "", "value": "", "shape": "table /command|Text, like Hi {name}|Description"}
     ]
   }
 }

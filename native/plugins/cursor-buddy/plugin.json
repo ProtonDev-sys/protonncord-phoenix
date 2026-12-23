@@ -11,12 +11,12 @@
     "discord": ["interface"],
     "net": ["raw.githubusercontent.com"]
   },
-  "description": "A pet that follows your mouse over Phoenix's window.",
+  "description": "A pet that follows your mouse over Discord.",
   "authors": ["ProtonnCord"],
   "tags": ["Fun", "Appearance"],
   "settings": {
     "title": "CursorBuddy",
-    "description": "A pet that follows your mouse over Phoenix's window.",
+    "description": "A pet that follows your mouse over Discord.",
     "items": [
       {"kind": "choice", "id": "horse", "title": "Pet", "options": ["Oneko", "Fatass Horse"], "chosen": 0},
       {"kind": "input", "id": "speed", "title": "Speed", "value": "10", "shape": "slider 1 40 1"},

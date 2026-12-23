@@ -161,17 +161,3 @@ fn list(ui: &Builders, key: &'static str, channel: u64, who: Who, words: Div) ->
     Some(ui.child(block, ui.chip_lines(chips, page_width(channel))))
 }
 
-/// What a field set by hand holds, in words: for a plugin that is not
-/// running, whose fields cannot be set.
-pub(super) fn said(value: &str, look: &super::super::Look) -> String {
-    match &look.shape {
-        Shape::Slider { step, unit, .. } => value.trim().parse().map_or_else(|_| value.to_owned(), |number| shaped::with_unit(number, *step, unit)),
-        Shape::Who(who) => shaped::listed(*who, value).into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(", "),
-        Shape::Table(columns) => match shaped::rows(value, columns.len()).iter().filter(|cells| cells.iter().any(|cell| !cell.is_empty())).count() {
-            0 => String::new(),
-            1 => "1 row".to_owned(),
-            count => format!("{count} rows"),
-        },
-        _ => value.to_owned(),
-    }
-}

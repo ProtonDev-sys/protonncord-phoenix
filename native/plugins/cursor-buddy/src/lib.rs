@@ -21,7 +21,7 @@ use std::{
 };
 
 const TITLE: &str = "CursorBuddy";
-const DESCRIPTION: &str = "A pet that follows your mouse over Phoenix's window.";
+const DESCRIPTION: &str = "A pet that follows your mouse over Discord.";
 const ONEKO_NAME: &str = "Oneko";
 const HORSE_NAME: &str = "Fatass Horse";
 /// How long a step of the pet takes.

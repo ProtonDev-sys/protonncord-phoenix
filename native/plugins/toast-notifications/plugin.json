@@ -13,12 +13,12 @@
     "discord": ["interface"],
     "net": ["cdn.discordapp.com"]
   },
-  "description": "Shows messages for you in a corner of Phoenix's window.",
+  "description": "Shows messages for you in a corner of Discord.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications", "Chat"],
   "settings": {
     "title": "ToastNotifications",
-    "description": "Shows messages for you in a corner of Phoenix's window.",
+    "description": "Shows messages for you in a corner of Discord.",
     "items": [
       {"kind": "switch", "id": "mentions", "title": "Mentions of you", "checked": true},
       {"kind": "switch", "id": "dms", "title": "Direct messages", "checked": true},

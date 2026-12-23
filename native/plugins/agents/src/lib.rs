@@ -52,7 +52,7 @@ const DESCRIPTION: &str = "Start a message with a keyword and a request: the ans
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
-    Opt::slider("limit", "Longest message", (50.0, 2000.0, 10.0), "letters", "280"),
+    Opt::slider("limit", "Longest message (letters)", (50.0, 2000.0, 10.0), "", "280"),
     Opt::slider("history", "Recent messages it reads", (5.0, 50.0, 1.0), "", "30"),
     Opt::switch("web", "Search the web", "", true),
     Opt::switch("ping", "Ping who you reply to", "", false),

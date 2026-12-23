@@ -21,7 +21,7 @@ impl PlatformSpoofer {
         let platform = self.options.text("platform").trim().to_ascii_lowercase();
         let result = self.client.set(TWEAK_PLATFORM, &platform);
         match result {
-            Err(INVALID_ARGUMENT) => self.options.set_notice("This Phoenix build does not know that platform."),
+            Err(INVALID_ARGUMENT) => self.options.set_notice("This version of Discord does not know that platform."),
             Err(_) => self.options.set_notice("Could not change the platform."),
             Ok(()) => self.options.set_notice(""),
         }

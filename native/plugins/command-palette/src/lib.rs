@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "CommandPalette";
-const DESCRIPTION: &str = "Search and run actions from a palette over Phoenix's window.";
+const DESCRIPTION: &str = "Search and run actions from a palette over Discord.";
 const OPTIONS: &[Opt] = &[
     Opt::text("keys", "Shortcut", "", "Ctrl+Shift+P"),
 ];

@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["audio", "settings", "desktop"],
   "permissions": {"discord": ["notifications"], "desktop": ["dialogs"]},
-  "description": "Plays sound files of your own in place of Phoenix's sounds.",
+  "description": "Plays sound files of your own in place of Discord's.",
   "authors": ["ProtonnCord"],
   "tags": ["Customisation", "Media"],
   "settings": {
     "title": "CustomSounds",
-    "description": "Plays sound files of your own in place of Phoenix's sounds.",
+    "description": "Plays sound files of your own in place of Discord's.",
     "items": [
       {"kind": "choice", "id": "replace", "title": "Replace a sound", "chosen": 0, "options": ["Choose a sound", "New Message", "New Message in the channel I'm reading", "Incoming Ring", "Deafen", "Undeafen", "Mute", "Unmute", "Camera On", "Camera Off", "Voice Disconnected", "PTT Activate", "PTT Deactivate", "User Join", "User Leave", "User Moved", "Outgoing Ring", "Stream Started", "Stream Stopped", "Viewer Join", "Viewer Leave", "Activity Start", "Activity End", "Activity User Join", "Activity User Leave", "Invited to Speak"]}
     ]

@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["header", "settings"],
   "permissions": { "messages": ["read", "display"] },
-  "description": "Draws author names in their top role's colour wherever Phoenix draws them plain.",
+  "description": "Shows names in their top role's colour wherever Discord leaves them plain.",
   "tags": ["Appearance", "Roles"],
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "RoleColorEverywhere",
-    "description": "Draws author names in their top role's colour wherever Phoenix draws them plain.",
+    "description": "Shows names in their top role's colour wherever Discord leaves them plain.",
     "items": []
   }
 }
