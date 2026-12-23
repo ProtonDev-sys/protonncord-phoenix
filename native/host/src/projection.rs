@@ -13,7 +13,7 @@
 //! same projection for the length of that one call.
 
 use crate::{code, log, media, settings, sites::Site, unfurl, window};
-use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Detour, Image, Pattern, hook::Function};
 use serde::Deserialize;
 use serde_json::Value;
@@ -583,28 +583,48 @@ fn moves_pointer(op: &Instruction, dest: Register, src: Register) -> bool {
     op.code() == Code::Mov_rm64_r64 && op.op0_register() == dest && op.op1_register() == src
 }
 
-/// 2.0.101652 moves a boxed PreparedMessage via memcpy, then releases
-/// exactly the same pointer with the same length and 8-byte alignment.
-/// The destination is r15 there and r14 in 2.0.101989, which also shrank
-/// the PreparedMessage from 0x8b8 bytes to 0x700.
+/// Since 2.0.101652 a boxed `PreparedMessage` is moved out with memcpy, and
+/// the next call releases exactly the same pointer, with the same length and
+/// 8-byte alignment. Gives the length, the register holding the box and the
+/// function releasing it.
+///
+/// What each call is given is read from the last write of its argument
+/// registers in the straight run of code before it, not from a fixed run of
+/// instructions: the destination is r15 in 2.0.101652 and r14 in 2.0.101989,
+/// both set earlier, and a frame buffer whose address 2.0.102180 takes
+/// between the length and the copy.
 fn boxed_copy(body: &[Instruction], copy: usize) -> Option<(usize, Register, usize)> {
-    let window = body.get(copy.checked_sub(3)?..copy + 5)?;
-    let size = &window[0];
-    if size.code() != Code::Mov_r32_imm32 || size.op0_register() != Register::R8D {
+    is_call(body.get(copy)?)?;
+    let leaves = |op: &Instruction| op.flow_control() != FlowControl::Next;
+    let start = body[..copy].iter().rposition(leaves).map_or(0, |at| at + 1);
+    let release = copy + 1 + body[copy + 1..].iter().position(leaves)?;
+    let free = is_call(&body[release])?;
+    let given = |from: usize, call: usize, register: Register| {
+        let run = &body[from..call];
+        code::last_write(run, run.len(), register).map(|at| &run[at])
+    };
+    let length = given(start, copy, Register::R8)?;
+    if length.code() != Code::Mov_r32_imm32 {
         return None;
     }
-    let size = size.immediate(1) as usize;
-    let source = Register::RDI;
-    let free = is_call(&window[7])?;
-    let destination = window[1].op1_register();
-    (destination.is_gpr64()
-        && destination != source
-        && moves_pointer(&window[1], Register::RCX, destination)
-        && moves_pointer(&window[2], Register::RDX, source)
-        && is_call(&window[3]).is_some()
-        && sets_size(&window[4], Register::EDX, size)
-        && sets_size(&window[5], Register::R8D, 8)
-        && moves_pointer(&window[6], Register::RCX, source))
+    let size = length.immediate(1) as usize;
+    let from = given(start, copy, Register::RDX)?;
+    let source = from.op1_register();
+    let destination = given(start, copy, Register::RCX)?;
+    let apart = match destination.code() {
+        Code::Mov_rm64_r64 => destination.op1_register() != source,
+        Code::Lea_r64_m => destination.memory_base() == Register::RBP,
+        _ => false,
+    };
+    (apart
+        && moves_pointer(from, Register::RDX, source)
+        && !matches!(source, Register::RSP | Register::RBP)
+        // The box stays in its register over the copy. A call counts as a
+        // write of the volatile registers, so it is one of the others.
+        && code::last_write(body, release, source).is_none_or(|write| write < start)
+        && sets_size(given(copy + 1, release, Register::RDX)?, Register::EDX, size)
+        && sets_size(given(copy + 1, release, Register::R8)?, Register::R8D, 8)
+        && moves_pointer(given(copy + 1, release, Register::RCX)?, Register::RCX, source))
         .then_some((size, source, free))
 }
 
@@ -3522,6 +3542,50 @@ mod tests {
         let mut onto_source = bytes;
         onto_source[6..9].copy_from_slice(&[0x48, 0x89, 0xf9]);
         assert_eq!(check(&onto_source), None);
+    }
+
+    #[test]
+    fn boxed_copy_reads_arguments_not_a_fixed_run_of_instructions() {
+        const LENGTH: &[u8] = &[0x41, 0xb8, 0, 7, 0, 0]; // mov r8d, 0x700
+        const SOURCE: &[u8] = &[0x48, 0x89, 0xfa]; // mov rdx, rdi
+        const CALL: &[u8] = &[0xe8, 0, 0, 0, 0];
+        const RELEASE: &[u8] = &[
+            0xba, 0, 7, 0, 0, // mov edx, 0x700
+            0x41, 0xb8, 8, 0, 0, 0, // mov r8d, 8
+            0x48, 0x89, 0xf9, // mov rcx, rdi
+        ];
+        const BUFFER: &[u8] = &[0x4c, 0x8d, 0xad, 0x80, 0x2b, 0, 0]; // lea r13, [rbp + 0x2b80]
+        const TO_BUFFER: &[u8] = &[0x4c, 0x89, 0xe9]; // mov rcx, r13
+        // The copy is the second call: the first is `post_prepare_media`.
+        let check = |setup: &[&[u8]], after: &[&[u8]]| {
+            let bytes = [CALL, &[0x90], &setup.concat(), CALL, &after.concat()].concat();
+            let body: Vec<_> = code::instructions(&bytes, 0).collect();
+            let copy = body.iter().enumerate().filter(|(_, op)| is_call(op).is_some()).nth(1).unwrap().0;
+            boxed_copy(&body, copy).map(|(size, source, _)| (size, source))
+        };
+        let found = Some((0x700, Register::RDI));
+        // 2.0.102180, as it is compiled there.
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE], &[RELEASE, CALL]), found);
+        // The address straight into rcx, another order, and a drop flag set
+        // between: `mov byte ptr [rbp + 0x10], 1`.
+        let direct: &[u8] = &[0x48, 0x8d, 0x8d, 0x80, 0x2b, 0, 0]; // lea rcx, [rbp + 0x2b80]
+        let flag: &[u8] = &[0xc6, 0x45, 0x10, 1];
+        assert_eq!(check(&[SOURCE, direct, flag, LENGTH], &[flag, RELEASE, CALL]), found);
+        // An argument the code before the copy does not set.
+        assert_eq!(check(&[BUFFER, TO_BUFFER, SOURCE], &[RELEASE, CALL]), None);
+        assert_eq!(check(&[LENGTH, BUFFER, SOURCE], &[RELEASE, CALL]), None);
+        // A length replaced before the call, and a destination from the box.
+        let other: &[u8] = &[0x41, 0xb8, 0, 8, 0, 0]; // mov r8d, 0x800
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE, other], &[RELEASE, CALL]), None);
+        let inside: &[u8] = &[0x48, 0x8d, 0x4f, 8]; // lea rcx, [rdi + 8]
+        assert_eq!(check(&[LENGTH, inside, SOURCE], &[RELEASE, CALL]), None);
+        // The box's register given another value on the way to the release.
+        let replaced: &[u8] = &[0x48, 0x89, 0xc7]; // mov rdi, rax
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE, replaced], &[RELEASE, CALL]), None);
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE], &[replaced, RELEASE, CALL]), None);
+        // The release is the next call, with no branch before it.
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE], &[CALL, RELEASE, CALL]), None);
+        assert_eq!(check(&[LENGTH, BUFFER, TO_BUFFER, SOURCE], &[&[0x74, 0], RELEASE, CALL]), None);
     }
 
     #[test]
