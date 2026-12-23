@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["menus", "chat", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["read"] },
-  "description": "Jump to the start or the end of a conversation from its menu.",
+  "description": "Jump to a conversation's first or last message from a message's menu.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
   "settings": {
     "title": "JumpTo",
-    "description": "Jump to the start or the end of a conversation from its menu.",
+    "description": "Jump to a conversation's first or last message from a message's menu.",
     "items": []
   }
 }

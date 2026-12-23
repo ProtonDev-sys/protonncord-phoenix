@@ -1,5 +1,6 @@
 //! CopyFileContents: a message with a text file gets Copy File Contents,
-//! which downloads the file from Discord's CDN and copies its text.
+//! which downloads the file from Discord's CDN and copies its text. With
+//! more than one, each goes under its name.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_COPY, MENU_ITEM_NEEDS_ATTACHMENT, MENU_MESSAGE, MenuClick, MenuItem, Menus, Plugin,
@@ -8,37 +9,80 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::{Attachment, clicked_attachments, clicked_message, id_field};
 
 const ITEM: &str = "copy-file-contents";
-/// The largest file copied, as Discord shows a text file whole only up to
-/// a size like it.
+/// The most text copied, which is also the most the host puts on the
+/// clipboard.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// What Windows-1252 has where Unicode has control characters: 0x80 on.
+const WINDOWS_1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
 
-/// The first text file of a message's attachments.
-fn text_file(attachments: &[Attachment]) -> Option<&Attachment> {
-    attachments.iter().find(|attachment| attachment.is_text())
+/// The file's text: UTF-8, UTF-16 with its byte order mark, as Windows
+/// PowerShell writes logs, or else Windows' old Western encoding. `None`
+/// for what is no text. A byte order mark is left out.
+fn text(bytes: &[u8]) -> Option<String> {
+    let units = |read: fn([u8; 2]) -> u16| {
+        let units = bytes[2..].as_chunks::<2>().0.iter().map(|&pair| read(pair));
+        char::decode_utf16(units).collect::<Result<String, _>>().ok()
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => units(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => units(u16::from_be_bytes),
+        _ if bytes.contains(&0) => None,
+        _ => Some(match std::str::from_utf8(bytes) {
+            Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text).to_owned(),
+            Err(_) => bytes
+                .iter()
+                .map(|&byte| match byte {
+                    0x80..=0x9f => WINDOWS_1252.chars().nth(usize::from(byte - 0x80)).unwrap_or('\u{fffd}'),
+                    _ => char::from(byte),
+                })
+                .collect(),
+        }),
+    }
 }
 
-/// The file's text, if it is UTF-8. A byte order mark is left out.
-fn text(bytes: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+/// What is copied of the files, by name: the text of one, or each text
+/// under its name.
+fn joined(files: Vec<(&str, String)>) -> String {
+    match <[_; 1]>::try_from(files) {
+        Ok([(_, text)]) => text,
+        Err(files) => {
+            let files: Vec<String> = files.iter().map(|(name, text)| format!("{name}\n\n{}\n", text.trim_end())).collect();
+            files.join("\n")
+        }
+    }
 }
 
 fn copy(host: Host, target: &str) -> Result<String, String> {
     let channel = clicked_message(target).and_then(|message| id_field(&message, "channel_id")).ok_or("no message")?;
     let attachments = clicked_attachments(target);
-    let file = text_file(&attachments).ok_or("that message has no text file")?;
-    if file.size > MAX_BYTES {
-        return Err(format!("{} is larger than 1 MB", file.filename));
+    let wanted: Vec<&Attachment> = attachments.iter().filter(|attachment| attachment.is_text()).collect();
+    if wanted.is_empty() {
+        return Err("that message has no text file".into());
     }
-    let bytes = host
-        .messaging()
-        .and_then(|messaging| messaging.download_attachment(channel, file.id, &file.url, MAX_BYTES as usize))
-        .map_err(|status| format!("could not download {}: {status}", file.filename))?;
-    let text = text(&bytes).ok_or_else(|| format!("{} is not UTF-8 text", file.filename))?;
+    if wanted.iter().fold(0u64, |all, file| all.saturating_add(file.size)) > MAX_BYTES {
+        return Err("that message's text files are larger than 1 MB".into());
+    }
+    let messaging = host.messaging().map_err(|status| format!("cannot download: {status}"))?;
+    let mut files = Vec::new();
+    for file in wanted {
+        match messaging.download_attachment(channel, file.id, &file.url, MAX_BYTES as usize) {
+            Ok(bytes) => match text(&bytes) {
+                Some(text) => files.push((file.filename.as_str(), text)),
+                None => host.log(LogLevel::WARN, "one of the files is not text"),
+            },
+            Err(status) => host.log(LogLevel::WARN, &format!("could not download one of the files: {status}")),
+        }
+    }
+    let count = files.len();
+    if count == 0 {
+        return Err("copied nothing: none of the text files could be read".into());
+    }
+    let text = joined(files);
     host.desktop()
-        .and_then(|desktop| desktop.set_clipboard_text(text))
-        .map_err(|status| format!("could not copy {}: {status}", file.filename))?;
-    Ok(format!("copied the contents of a file, {} bytes", bytes.len()))
+        .and_then(|desktop| desktop.set_clipboard_text(&text))
+        .map_err(|status| format!("could not copy the text: {status}"))?;
+    let of = if count == 1 { "a file".to_owned() } else { format!("{count} files") };
+    Ok(format!("copied the contents of {of}, {} bytes", text.len()))
 }
 
 fn clicked(host: Host, click: &MenuClick<'_>) {
@@ -89,18 +133,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_text_file_is_copied() {
-        let file = |id, filename: &str, content_type: Option<&str>| Attachment {
-            id,
-            filename: filename.into(),
-            url: format!("https://cdn.discordapp.com/{filename}"),
-            content_type: content_type.map(str::to_owned),
-            size: 1,
-        };
-        let attachments = [file(1, "cat.png", Some("image/png")), file(2, "notes.txt", Some("text/plain")), file(3, "b.txt", None)];
-        assert_eq!(text_file(&attachments).map(|file| file.id), Some(2));
-        assert_eq!(text_file(&attachments[..1]), None);
-        assert_eq!(text(b"\xef\xbb\xbfhello"), Some("hello"));
-        assert_eq!(text(b"\xff"), None);
+    fn text_is_read_however_windows_wrote_it() {
+        assert_eq!(text("héllo".as_bytes()).as_deref(), Some("héllo"));
+        assert_eq!(text(b"\xef\xbb\xbfhello").as_deref(), Some("hello"));
+        assert_eq!(text(b"\xff\xfeh\0i\0").as_deref(), Some("hi"));
+        assert_eq!(text(b"\xfe\xff\0h\0i").as_deref(), Some("hi"));
+        assert_eq!(text(b"caf\xe9 \x80 \x92").as_deref(), Some("café € ’"));
+        assert_eq!(WINDOWS_1252.chars().count(), 32);
+        assert_eq!(text(b"MZ\0\x90"), None);
+        assert_eq!(text(b"").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn one_file_is_copied_as_it_is_and_more_under_their_names() {
+        assert_eq!(joined(vec![("a.txt", "one\n".into())]), "one\n");
+        assert_eq!(joined(vec![("a.txt", "one\n".into()), ("b.txt", "two".into())]), "a.txt\n\none\n\nb.txt\n\ntwo\n");
     }
 }

@@ -1,13 +1,14 @@
 //! GuildPickerDumper: Equicord's plugin of the same name for Phoenix. A
 //! server's menu gets Download Emojis and Stickers. It downloads the
-//! server's own emojis and stickers from Discord's CDN and asks where to
-//! save them, in one ZIP archive with `emojis` and `stickers` folders.
+//! server's own emojis and stickers from Discord's CDN, a few at a time, and
+//! asks where to save them, in one ZIP archive with `emojis` and `stickers`
+//! folders. What could not be downloaded is listed there, with its link.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_GUILD, MENU_ICON_NONE, MenuClick, MenuItem, Menus, Plugin, Request, Status,
     export_plugin,
 };
-use protonncord_plugin_kit::{clicked_id, zip};
+use protonncord_plugin_kit::{clicked_id, fetch, snowflake, zip::Archive};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -15,6 +16,11 @@ const DESCRIPTION: &str = "Save a server's own emojis and stickers, from its men
 const ITEM: &str = "download-expressions";
 /// The most bytes of one emoji or sticker.
 const MAX_ONE: usize = 8 << 20;
+/// The most the host saves at once.
+const MAX_SAVE: u64 = 192 << 20;
+/// What names those that are not in the archive, and the room kept for it.
+const LEFT_OUT: &str = "Not downloaded.txt";
+const LEFT_OUT_ROOM: u64 = 1 << 20;
 
 /// What to download, and its name in the archive without the extension.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +36,7 @@ struct Download {
 /// out.
 fn downloads(json: &str) -> Vec<Download> {
     let Ok(server) = serde_json::from_str::<Value>(json) else { return Vec::new() };
-    let id = |item: &Value| item["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).map(str::to_owned);
+    let id = |item: &Value| Some(snowflake(&item["id"])).filter(|&id| id != 0);
     let name = |item: &Value| item["name"].as_str().unwrap_or_default().to_owned();
     let emojis = server["emojis"].as_array().into_iter().flatten().filter_map(|emoji| {
         let id = id(emoji)?;
@@ -49,9 +55,18 @@ fn downloads(json: &str) -> Vec<Download> {
     emojis.chain(stickers).collect()
 }
 
+impl Download {
+    /// The same picture where the CDN gives no GIF of it: emojis animated in
+    /// WebP or AVIF have none.
+    fn as_webp(&self) -> Option<Self> {
+        let picture = self.url.strip_suffix(".gif").filter(|_| self.folder == "emojis")?;
+        Some(Self { folder: self.folder, name: self.name.clone(), url: format!("{picture}.webp?animated=true"), extension: "webp" })
+    }
+}
+
 /// `folder/name.extension`, cleaned of what Windows does not allow and
 /// made unique, ignoring case.
-fn file_name(download: &Download, used: &mut HashSet<String>) -> String {
+fn file_name(download: &Download, extension: &str, used: &mut HashSet<String>) -> String {
     let clean: String = download
         .name
         .chars()
@@ -59,7 +74,7 @@ fn file_name(download: &Download, used: &mut HashSet<String>) -> String {
         .take(64)
         .collect();
     let base = if clean.trim_matches(['.', ' ']).is_empty() { "unnamed".to_owned() } else { clean };
-    let (folder, extension) = (download.folder, download.extension);
+    let folder = download.folder;
     let mut name = format!("{folder}/{base}.{extension}");
     let mut again = 1;
     while !used.insert(name.to_lowercase()) {
@@ -77,21 +92,46 @@ fn dump(host: Host, guild: u64) -> Result<String, String> {
         return Ok("that server has no emojis or stickers of its own to save".into());
     }
     let net = host.net().map_err(|status| format!("cannot download: {status}"))?;
-    let (mut files, mut used) = (Vec::new(), HashSet::new());
-    for download in &list {
-        let request = Request { max_response: MAX_ONE, ..Request::get(&download.url) };
-        match net.request(&request) {
-            Ok((200, bytes)) => files.push((file_name(download, &mut used), bytes)),
-            Ok((code, _)) => host.log(LogLevel::WARN, &format!("one of the server's {} answered HTTP {code}", download.folder)),
-            Err(status) => host.log(LogLevel::WARN, &format!("could not download one of the server's {}: {status}", download.folder)),
+    let one = |download: &Download| match net.request(&Request { max_response: MAX_ONE, ..Request::get(&download.url) }) {
+        Ok((200, bytes)) => Ok(bytes),
+        Ok((code, _)) => Err(format!("one of the server's {} answered HTTP {code}", download.folder)),
+        Err(status) => Err(format!("could not download one of the server's {}: {status}", download.folder)),
+    };
+    let get = |download: &Download| {
+        one(download).map(|bytes| (download.extension, bytes)).or_else(|why| {
+            let webp = download.as_webp().ok_or(why.clone())?;
+            one(&webp).map(|bytes| (webp.extension, bytes)).map_err(|_| why)
+        })
+    };
+    let (mut archive, mut used, mut left) = (Archive::default(), HashSet::new(), String::new());
+    let (mut emojis, mut stickers) = (0, 0);
+    fetch::in_order(&list, get, |at, got| {
+        let download = &list[at];
+        let saved = match got {
+            Some(Ok((extension, bytes))) => {
+                let name = file_name(download, extension, &mut used);
+                archive.size_with(&name, bytes.len() as u64) <= MAX_SAVE - LEFT_OUT_ROOM && archive.add(&name, &bytes)
+            }
+            Some(Err(why)) => {
+                host.log(LogLevel::WARN, &why);
+                false
+            }
+            None => false,
+        };
+        match download.folder {
+            _ if !saved => left.push_str(&format!("{}\r\n{}\r\n\r\n", download.name, download.url)),
+            "emojis" => emojis += 1,
+            _ => stickers += 1,
         }
-    }
-    if files.is_empty() {
+        true
+    });
+    if archive.files() == 0 {
         return Err("could not download any of the server's emojis or stickers".into());
     }
-    let count = |folder: &str| files.iter().filter(|(name, _)| name.starts_with(folder)).count();
-    let (emojis, stickers) = (count("emojis/"), count("stickers/"));
-    let archive = zip::stored(&files).ok_or("too much for one ZIP archive")?;
+    if !left.is_empty() {
+        archive.add(LEFT_OUT, left.as_bytes());
+    }
+    let archive = archive.finish().ok_or("too much for one ZIP archive")?;
     let desktop = host.desktop().map_err(|status| format!("could not save: {status}"))?;
     if !desktop.save_file(&format!("server-{guild}-emojis.zip"), &archive).map_err(|status| format!("could not save: {status}"))? {
         return Ok("saved nothing: no place was chosen".into());
@@ -163,6 +203,8 @@ mod tests {
                 "https://media.discordapp.net/stickers/22.gif",
             ]
         );
+        assert_eq!(list[1].as_webp().unwrap().url, "https://cdn.discordapp.com/emojis/12.webp?animated=true");
+        assert!(list[0].as_webp().is_none() && list[3].as_webp().is_none());
         assert!(downloads("{}").is_empty());
         assert!(downloads("nope").is_empty());
     }
@@ -171,7 +213,7 @@ mod tests {
     fn names_are_unique_and_windows_can_use_them() {
         let mut used = HashSet::new();
         let emoji = |name: &str| Download { folder: "emojis", name: name.into(), url: String::new(), extension: "png" };
-        let names: Vec<String> = ["wave", "Wave", "a:b", ""].iter().map(|name| file_name(&emoji(name), &mut used)).collect();
+        let names: Vec<String> = ["wave", "Wave", "a:b", ""].iter().map(|name| file_name(&emoji(name), "png", &mut used)).collect();
         assert_eq!(names, ["emojis/wave.png", "emojis/Wave_1.png", "emojis/a_b.png", "emojis/unnamed.png"]);
     }
 

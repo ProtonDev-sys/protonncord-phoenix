@@ -15,7 +15,7 @@
     "title": "ExportMessages",
     "description": "Save a message to a file.",
     "items": [
-      {"kind": "switch", "id": "json", "title": "As JSON", "checked": false}
+      {"kind": "choice", "id": "json", "title": "Format", "options": ["Text", "JSON"], "chosen": 0}
     ]
   }
 }

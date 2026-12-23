@@ -52,7 +52,7 @@ fn avatar(id: u64, profile: Option<&Value>, user: Option<&Value>) -> Found {
             (hash, discriminator, user_name(&profile["user"]))
         }
         (None, Some(user)) => (cdn::hash(&user["avatar"]), None, user["name"].as_str()),
-        (None, None) => return Found::None("Avatar", "Phoenix has not been told about this user yet. Open their profile first.".into()),
+        (None, None) => return Found::None("Avatar", "Open their profile first.".into()),
     };
     Found::Image(Shown {
         title: "Avatar",
@@ -63,7 +63,7 @@ fn avatar(id: u64, profile: Option<&Value>, user: Option<&Value>) -> Found {
 }
 
 fn banner(id: u64, profile: Option<&Value>) -> Found {
-    let Some(profile) = profile else { return Found::None("Banner", "Open their profile first, so Phoenix has it.".into()) };
+    let Some(profile) = profile else { return Found::None("Banner", "Open their profile first.".into()) };
     let name = user_name(&profile["user"]).unwrap_or("This user").to_owned();
     match cdn::profile_images(profile).1 {
         Some(hash) => Found::Image(Shown {
@@ -78,7 +78,7 @@ fn banner(id: u64, profile: Option<&Value>) -> Found {
 
 fn server_image(id: u64, guild: Option<&Value>, icon: bool) -> Found {
     let title = if icon { "Server icon" } else { "Server banner" };
-    let Some(guild) = guild else { return Found::None(title, "Phoenix has not been told about this server yet.".into()) };
+    let Some(guild) = guild else { return Found::None(title, "Discord has not loaded this server yet.".into()) };
     let name = guild["name"].as_str().unwrap_or("This server").to_owned();
     let hash = cdn::hash(&guild[if icon { "icon" } else { "banner" }]);
     match hash {
@@ -102,7 +102,8 @@ fn server_image(id: u64, guild: Option<&Value>, icon: bool) -> Found {
 struct Shared {
     host: Host,
     events: Events,
-    profiles: Profiles,
+    /// Where a build has no profiles, banners are not known, and the rest is.
+    profiles: Option<Profiles>,
 }
 
 fn json(text: Result<String, Status>) -> Option<Value> {
@@ -114,7 +115,7 @@ impl Shared {
         Some(match click.item {
             AVATAR | BANNER => {
                 let id = clicked_id(click.target, "user")?;
-                let profile = json(self.profiles.get(id));
+                let profile = self.profiles.and_then(|profiles| json(profiles.get(id)));
                 if click.item == AVATAR {
                     avatar(id, profile.as_ref(), json(self.events.lookup(NAMED_USER, id)).as_ref())
                 } else {
@@ -163,7 +164,7 @@ impl Shared {
         if image.is_some() {
             self.host.log(LogLevel::INFO, &format!("showing an image: {}", shown.title.to_lowercase()));
         }
-        let buttons = ["Open in browser", "Copy link"];
+        let buttons = ["Open in Browser", "Copy Link"];
         let dialog = Dialog { title: shown.title, body: &body, markdown: false, buttons: &buttons, image: image.as_deref(), active: None };
         let outcome = match desktop.show(&dialog) {
             Ok(outcome) => outcome,
@@ -197,7 +198,7 @@ struct ViewIcons {
 
 impl Plugin for ViewIcons {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared { host, events: host.events()?, profiles: host.profiles()? };
+        let shared = Shared { host, events: host.events()?, profiles: host.profiles().ok() };
         Ok(Self { shared, menus: host.menus()? })
     }
 

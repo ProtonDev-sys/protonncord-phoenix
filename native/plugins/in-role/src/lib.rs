@@ -11,19 +11,19 @@ use protonncord_plugin_kit::{ClickedRole, clicked_role, serde_json::Value, snowf
 const ITEM: &str = "view-members-in-role";
 
 /// The names of the members in `members` (the actions interface's JSON)
-/// who have `role`, sorted; a member without a known name by their ID.
+/// who have `role`, sorted; those without a known name last, by their ID.
 fn in_role(members: &str, role: u64) -> Vec<String> {
     let Ok(Value::Array(members)) = protonncord_plugin_kit::serde_json::from_str::<Value>(members) else { return Vec::new() };
-    let mut names: Vec<String> = members
+    let mut names: Vec<(bool, String)> = members
         .iter()
         .filter(|member| member["roles"].as_array().is_some_and(|roles| roles.iter().any(|id| snowflake(id) == role)))
         .filter_map(|member| match member["name"].as_str() {
-            Some(name) if !name.is_empty() => Some(name.to_owned()),
-            _ => Some(format!("ID {}", member["id"].as_str()?)),
+            Some(name) if !name.is_empty() => Some((false, name.to_owned())),
+            _ => Some((true, format!("ID {}", member["id"].as_str()?))),
         })
         .collect();
-    names.sort_by_cached_key(|name| name.to_lowercase());
-    names
+    names.sort_by_cached_key(|(unnamed, name)| (*unnamed, name.to_lowercase()));
+    names.into_iter().map(|(_, name)| name).collect()
 }
 
 /// The window's title and text.
@@ -32,9 +32,10 @@ fn window(role: &ClickedRole, names: &[String]) -> (String, String) {
         Some(name) => format!("Members in {name}"),
         None => "Members in the role".to_owned(),
     };
-    let known = "Phoenix knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. One whose name ProtonnCord has not seen is shown by ID.";
+    // The host's list has everyone but the account itself.
+    let known = "Only members Discord has loaded are listed, and not you. Opening the server's channels loads more.";
     let body = match names.len() {
-        0 => format!("No one Phoenix knows of has this role.\n\n{known}"),
+        0 => format!("No one has this role.\n\n{known}"),
         1 => format!("1 member has this role.\n\n{}\n\n{known}", names[0]),
         count => format!("{count} members have this role.\n\n{}\n\n{known}", names.join("\n")),
     };
@@ -48,13 +49,21 @@ fn view(host: Host, click: &MenuClick<'_>) -> Result<(), Status> {
     let Some(role) = clicked_role(click.target) else { return Ok(()) };
     let (title, body) = match role.guild_id {
         Some(guild) => {
-            let names = in_role(&host.actions()?.members(guild)?, role.id);
-            host.log(LogLevel::INFO, &format!("listed {} members in a role", names.len()));
-            window(&role, &names)
+            match host.actions().and_then(|actions| actions.members(guild)) {
+                Ok(members) => {
+                    let names = in_role(&members, role.id);
+                    host.log(LogLevel::INFO, &format!("listed {} members in a role", names.len()));
+                    window(&role, &names)
+                }
+                Err(status) => {
+                    host.log(LogLevel::WARN, &format!("could not read the server's members: {status}"));
+                    ("Members in the role".into(), "The server's members could not be read.".into())
+                }
+            }
         }
         None => {
             host.log(LogLevel::WARN, "the role's server is not loaded");
-            ("Members in role".into(), "Phoenix has not loaded this role's server.".into())
+            ("Members in the role".into(), "Discord has not loaded this role's server.".into())
         }
     };
     host.desktop()?.show(&Dialog { title: &title, body: &body, markdown: false, buttons: &[], image: None, active: None })?;
@@ -103,9 +112,10 @@ mod tests {
             {"id": "2", "name": "Ann", "bot": false, "roles": ["5"]},
             {"id": "3", "name": "cy", "bot": true, "roles": []},
             {"id": "4", "name": "dee", "bot": false},
-            {"id": "9", "name": "", "bot": true, "roles": ["5"]}
+            {"id": "9", "name": "", "bot": true, "roles": ["5"]},
+            {"id": "8", "name": "zoe", "bot": false, "roles": ["5"]}
         ]"#;
-        assert_eq!(in_role(members, 5), ["Ann", "bob", "ID 9"]);
+        assert_eq!(in_role(members, 5), ["Ann", "bob", "zoe", "ID 9"]);
         assert_eq!(in_role(members, 6), ["bob"]);
         assert!(in_role(members, 7).is_empty());
         assert!(in_role("not json", 5).is_empty());
@@ -119,6 +129,6 @@ mod tests {
         assert!(body.starts_with("2 members have this role.\n\nAnn\nbob\n\n"));
         let (title, body) = window(&ClickedRole { name: None, ..role }, &[]);
         assert_eq!(title, "Members in the role");
-        assert!(body.starts_with("No one Phoenix knows of has this role."));
+        assert!(body.starts_with("No one has this role.\n\n"));
     }
 }

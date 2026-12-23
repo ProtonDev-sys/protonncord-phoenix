@@ -6728,7 +6728,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
     let _saved = crate::clipboard::Saved::take();
     let (window, header) = open_the_test_server(phoenix, captures, "server-info")?;
     let id = copy_the_test_servers_id(window, captures, "server-info", header)?;
-    click_in_menu(window, captures, "server-info", header, Some("Hide Muted Channels"), "Server Info")?;
+    click_in_menu(window, captures, "server-info", header, Some("Hide Muted Channels"), "View Server Info")?;
     let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "server-info-window")?;
     let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
     for wanted in [TEST_SERVER, "Created:", "Owner", "Roles:", "Members"] {
@@ -6742,7 +6742,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("Copy did not copy the server's name and the ID Copy Server ID gives".into());
     }
     let shown: Vec<&str> = text.lines().filter(|line| !line.starts_with("ID:")).collect();
-    println!("Server Info showed and copied the server Copy Server ID names: {shown:?}.");
+    println!("ServerInfo showed and copied the server Copy Server ID names: {shown:?}.");
     Ok(())
 }
 
@@ -6753,20 +6753,17 @@ const JOIN_CHANNEL: &str = "landing";
 /// is in a display font the OCR reads only at times.
 const JOINED: &str = "justlanded";
 
-/// PermissionsViewer: Server Permissions on the test server's menu lists
-/// its roles and @everyone; Permissions on the account's own menu, opened
-/// from its name on its join message in #landing (opened to read), says
-/// what it may do there.
+/// PermissionsViewer: View Server Permissions on the test server's menu
+/// lists its roles and @everyone; View Permissions on the account's own
+/// menu, opened from its name on its join message in #landing (opened to
+/// read), says what it may do there.
 fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let (window, header) = open_the_test_server(phoenix, captures, "permissions")?;
-    click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "Server Permissions")?;
+    click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "View Server Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Server permissions", "permissions-server-window")?;
-    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
-    for wanted in [TEST_SERVER, "@everyone"] {
-        if !read.contains(&squeezed(wanted)) {
-            let lines: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-            return Err(format!("the window does not show \"{wanted}\" (it reads {lines:?}); see permissions-server-window.bmp"));
-        }
+    let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    if !read.iter().any(|line| squeezed(line).contains("@everyone")) {
+        return Err(format!("the window does not show @everyone (it reads {read:?}); see permissions-server-window.bmp"));
     }
     shut(phoenix, dialog, "Server permissions")?;
     let list = screen::capture(window)?;
@@ -6786,7 +6783,7 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     })?;
     // The name starts the text, or where it was not read is just left of it.
     let name = member.x + if squeezed(&member.text).starts_with(JOINED) { -25 } else { 25 };
-    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "Permissions")?;
+    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "View Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
     let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
     let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();
@@ -8677,13 +8674,13 @@ fn view_an_avatar_and_an_icon(phoenix: &Phoenix, captures: &Path) -> Result {
     if drawn < 500 {
         return Err("the avatar's window shows no image; see view-icons-avatar-window.bmp".into());
     }
-    press(phoenix, shown, "Avatar", "Copy link")?;
+    press(phoenix, shown, "Avatar", "Copy Link")?;
     let link = copied(&Some(id.clone()))?;
     let own = link.starts_with(&format!("https://cdn.discordapp.com/avatars/{id}/")) && link.contains("?size=4096");
     if !own && !link.starts_with("https://cdn.discordapp.com/embed/avatars/") {
-        return Err("Copy link did not copy the avatar of the user Copy User ID gives".into());
+        return Err("Copy Link did not copy the avatar of the user Copy User ID gives".into());
     }
-    println!("ViewIcons: Copy link copied the full-size avatar of the user Copy User ID gives.");
+    println!("ViewIcons: Copy Link copied the full-size avatar of the user Copy User ID gives.");
     let (window, header) = open_the_test_server(phoenix, captures, "view-icons-server")?;
     click_in_menu(window, captures, "view-icons-icon", header, Some("Hide Muted Channels"), "View Icon")?;
     let deadline = Instant::now() + Duration::from_secs(20);

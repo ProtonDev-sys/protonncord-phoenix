@@ -5,6 +5,7 @@ pub use serde_json;
 pub mod cdn;
 pub mod authors;
 pub mod commands;
+pub mod fetch;
 pub mod render;
 pub mod header;
 pub mod member_list;
@@ -103,21 +104,21 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    /// Whether it is text to read: a `text/` type, or a name with a
-    /// source or text file's extension where Discord gave no type.
+    /// Whether it is text to read: a `text/` type, one Discord read a
+    /// character set for, or a name with a source or text file's extension,
+    /// whose type may be a guess (`.ts` is `video/mp2t`).
     pub fn is_text(&self) -> bool {
         const EXTENSIONS: &[&str] = &[
             "txt", "md", "log", "json", "csv", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs", "py", "js", "ts",
             "tsx", "jsx", "c", "h", "cpp", "hpp", "cs", "java", "kt", "go", "lua", "sh", "ps1", "bat", "html", "css", "sql",
         ];
         let kind = self.content_type.as_deref().unwrap_or_default();
-        let kind = kind.split(';').next().unwrap_or_default().trim();
-        if kind.starts_with("text/") || matches!(kind, "application/json" | "application/xml" | "application/x-sh") {
+        let (kind, charset) = kind.split_once(';').map_or((kind, false), |(kind, rest)| (kind, rest.contains("charset=")));
+        if charset || kind.starts_with("text/") || matches!(kind.trim(), "application/json" | "application/xml" | "application/x-sh") {
             return true;
         }
         let extension = self.filename.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
-        (kind.is_empty() || kind == "application/octet-stream")
-            && extension.is_some_and(|extension| EXTENSIONS.contains(&extension.as_str()))
+        extension.is_some_and(|extension| EXTENSIONS.contains(&extension.as_str()))
     }
 }
 
@@ -474,6 +475,14 @@ mod tests {
         assert_eq!((attachments[0].id, attachments[0].size), (5, 12));
         let text: Vec<bool> = attachments.iter().map(Attachment::is_text).collect();
         assert_eq!(text, [true, true, false]);
+        let typed = |filename: &str, kind: &str| Attachment {
+            filename: filename.into(),
+            content_type: Some(kind.into()),
+            ..Attachment::default()
+        };
+        assert!(typed("index.ts", "video/mp2t").is_text());
+        assert!(typed("site.webmanifest", "application/manifest+json; charset=utf-8").is_text());
+        assert!(!typed("clip.mp4", "video/mp4").is_text());
         assert!(clicked_attachments(r#"{"message":{"id":"1"}}"#).is_empty());
     }
 
