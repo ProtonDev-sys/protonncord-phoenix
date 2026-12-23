@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::CloseHandle,
@@ -21,27 +21,37 @@ pub struct Phoenix {
 }
 
 impl Phoenix {
-    /// Starts Phoenix with ProtonnCord, keeping everything in `home`.
+    /// Starts Phoenix with ProtonnCord, keeping everything in `home`, signed
+    /// in to the tests' own Discord.
     pub fn launch(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
-        let launcher = files::release().join("protoncord.exe");
         let data = test_data()?;
+        wait_to_sign_in()?;
+        Self::start(home, environment, &data, true)
+    }
+
+    /// The same, signed in to no account: for a check that needs none.
+    pub fn launch_signed_out(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
+        Self::start(home, environment, &signed_out_data()?, true)
+    }
+
+    /// `tested`: by a check, whose posted mouse input counts as the mouse's own.
+    fn start(home: &Path, environment: &[(&str, &str)], data: &Path, tested: bool) -> Result<Self> {
+        let launcher = files::release().join("protoncord.exe");
         // A check may give Phoenix a data folder of its own.
         let used = environment
             .iter()
             .find(|(name, _)| *name == DATA_DIR)
-            .map_or_else(|| data.clone(), |(_, folder)| PathBuf::from(folder));
+            .map_or_else(|| data.to_owned(), |(_, folder)| PathBuf::from(folder));
         fresh_start(&used);
-        let output = Command::new(&launcher)
-            .args([
-                "--home",
-                &home.to_string_lossy(),
-                "--",
-                "--multi-instance",
-                "--no-tray",
-            ])
-            // Posted mouse input counts as the mouse's own.
-            .env("PROTONCORD_TEST_INPUT", "1")
-            .env(DATA_DIR, &data)
+        let mut command = Command::new(&launcher);
+        if tested {
+            command.env("PROTONCORD_TEST_INPUT", "1");
+        }
+        let output = command
+            .args(["--home", &home.to_string_lossy(), "--"])
+            .args(ARGUMENTS)
+            .env(DATA_DIR, data)
+            .env(OLD_CLIENT_DIR, no_old_client()?)
             .envs(environment.iter().copied())
             .output()
             .map_err(|error| format!("cannot run {}: {error}", launcher.display()))?;
@@ -84,14 +94,25 @@ impl Phoenix {
 /// Phoenix's own variable for where it keeps its data.
 pub const DATA_DIR: &str = "LIBDISCORD_DATA_DIR";
 
-/// A data folder of the test Phoenix's own, under `target`. Phoenix opens an
-/// account's store in one process only ("account … is open in another
-/// process"), so a test Phoenix sharing the user's folder never gets past
-/// loading while their Discord runs. The sign-in itself is in the system's
-/// keychain, not in the folder: the list of accounts, and which of them is
-/// the active one, is all a new folder needs to come up signed in. The
-/// folder is kept between tests, as a cache.
-///
+/// What every test Phoenix is started with. Its sign-in is in a file in its
+/// data folder, sealed to the Windows user, and never in the keychain: that
+/// is where the user's own Discord has theirs.
+pub const ARGUMENTS: [&str; 4] = ["--multi-instance", "--no-tray", "--secrets", "file"];
+pub const SECRETS: &str = "secrets.dpapi";
+
+/// Phoenix's variable for where Discord's older client keeps its data.
+pub const OLD_CLIENT_DIR: &str = "DISCORD_USER_DATA_DIR";
+
+/// An empty folder in place of the older client's. In a new data folder, and
+/// whenever the older client has been used since, Phoenix takes over that
+/// client's settings and signs in to every account in it: a test Phoenix
+/// that was to have no account had two (2026-12-23).
+pub fn no_old_client() -> Result<PathBuf> {
+    let folder = files::root().join("target").join("protoncord-test").join("no-old-client");
+    fs::create_dir_all(&folder).map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+    Ok(folder)
+}
+
 /// Phoenix counts the starts of a build that never became stable and,
 /// from the third, starts the Electron client through Discord's launcher
 /// in its place: no test Phoenix, and the user's own Discord poked. Tests
@@ -101,65 +122,120 @@ pub fn fresh_start(data: &Path) {
     let _ = fs::remove_file(data.join("boot-state"));
 }
 
-/// `LIBDISCORD_DATA_DIR`, when already set, is used as it is.
+/// A data folder with no account in it: Phoenix comes up on its login page.
+/// It is an error if a Phoenix before this one signed in to an account there.
+pub fn signed_out_data() -> Result<PathBuf> {
+    let data = files::root().join("target").join("protoncord-test").join("no-account");
+    fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
+    if fs::read_dir(data.join("accounts")).is_ok_and(|mut accounts| accounts.next().is_some()) {
+        return Err(format!("a test Phoenix that was to have no account signed in to one: see {}", data.display()));
+    }
+    files::replace(&data.join("accounts.json"), b"[]").map_err(|error| error.to_string())?;
+    Ok(data)
+}
+
+/// The most times the tests sign the account in within [`SIGN_IN_TIME`].
+const MOST_SIGN_INS: usize = 6;
+const SIGN_IN_TIME: Duration = Duration::from_secs(600);
+
+/// Waits until the tests' account has not been signed in too often of late,
+/// by any checkout's tests, and counts one more. On 2026-12-23, when the
+/// tests still used the user's own sign-in, Discord ended it after some
+/// twenty starts in a row.
+pub fn wait_to_sign_in() -> Result {
+    let profile = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
+    let kept = PathBuf::from(profile).join(".protonncord").join("test-sign-ins");
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let of_late: Vec<u64> = fs::read_to_string(&kept)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .filter(|at| now.saturating_sub(*at) < SIGN_IN_TIME.as_secs())
+            .collect();
+        if of_late.len() < MOST_SIGN_INS {
+            let lines: Vec<String> = of_late.iter().chain(Some(&now)).map(u64::to_string).collect();
+            return fs::create_dir_all(kept.parent().unwrap_or(&kept))
+                .and_then(|()| fs::write(&kept, lines.join("\n")))
+                .map_err(|error| format!("cannot write {}: {error}", kept.display()));
+        }
+        let wait = (SIGN_IN_TIME.as_secs() + 1).saturating_sub(now.saturating_sub(of_late[0]));
+        println!("the test account has signed in {} times in ten minutes: waiting {wait} s", of_late.len());
+        thread::sleep(Duration::from_secs(wait));
+    }
+}
+
+/// The data folder of the tests' own Discord, for every checkout, with a
+/// sign-in of its own. Nothing of the user's Discord is read for it, neither
+/// its accounts nor its session: whatever becomes of a test's sign-in, the
+/// user stays signed in. Phoenix also opens an account's store in one
+/// process only, so sharing the user's folder would not get past loading
+/// while their Discord runs.
+fn own_discord() -> Result<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
+    let data = PathBuf::from(profile).join(".protonncord").join("test-discord");
+    fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
+    Ok(data)
+}
+
+/// The account `data` opens on, if it is signed in to one there.
+fn signed_in(data: &Path) -> Option<String> {
+    let read = |name: &str| serde_json::from_slice::<Value>(&fs::read(data.join(name)).ok()?).ok();
+    let active = read("session.json")?["user_id"].as_str()?.to_owned();
+    let listed = read("accounts.json")?.as_array()?.iter().any(|account| account["id"] == active.as_str());
+    (listed && data.join(SECRETS).is_file() && !ended(&own_log(data))).then_some(active)
+}
+
+/// What the Phoenix using `data` says of itself.
+fn own_log(data: &Path) -> String {
+    fs::read(data.join("logs").join("libdiscord.log")).map(|log| String::from_utf8_lossy(&log).into_owned()).unwrap_or_default()
+}
+
+/// Whether `log` has Discord ending the sign-in, and nobody in since: no
+/// check starts Phoenix again then, however many are still to come.
+fn ended(log: &str) -> bool {
+    log.rfind("copy of the ended token") > log.rfind(READY)
+}
+
+const READY: &str = "signed in: READY";
+
+/// `test-sign-in`: shows the tests' Discord until somebody has signed in to
+/// it. Any account will do, but for the checks that write: those need one
+/// in the test conversation.
+pub fn sign_in() -> Result {
+    let data = own_discord()?;
+    if signed_in(&data).is_some() {
+        println!("The tests' Discord is signed in.");
+        return Ok(());
+    }
+    files::build()?;
+    let home = files::test_home("sign-in")?;
+    let before = own_log(&data).matches(READY).count();
+    // Not as a test's: this one is used with the user's own mouse.
+    let _phoenix = Phoenix::start(&home, &[], &data, false)?;
+    println!("Sign in to the Discord that has opened. It is the tests' own, and closes when you have.");
+    let deadline = Instant::now() + Duration::from_secs(900);
+    while signed_in(&data).is_none() || own_log(&data).matches(READY).count() <= before {
+        if Instant::now() > deadline {
+            return Err("nobody signed in within 15 minutes".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    // It writes what it has just been given.
+    thread::sleep(Duration::from_secs(5));
+    println!("Signed in. The checks use this from now on.");
+    Ok(())
+}
+
+/// The tests' Discord, signed in. `LIBDISCORD_DATA_DIR`, when already set,
+/// is used as it is.
 pub fn test_data() -> Result<PathBuf> {
     if let Some(given) = std::env::var_os(DATA_DIR) {
         return Ok(given.into());
     }
-    let data = files::root().join("target").join("protoncord-test").join("phoenix-data");
-    fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
-    // The installed Phoenix's list of accounts: beside its `app` folder in
-    // a Phoenix of its own (`<data>\app\<executable>`), and in the roaming
-    // `discord\phoenix` folder in Discord's install, whose other data is in
-    // the local one.
-    let beside = files::phoenix()?
-        .ancestors()
-        .nth(2)
-        .ok_or("the installed Phoenix has no data folder")?
-        .join("accounts.json");
-    let roaming = std::env::var_os("APPDATA")
-        .map(|roaming| PathBuf::from(roaming).join("discord").join("phoenix").join("accounts.json"));
-    let installed = std::iter::once(beside.clone()).chain(roaming).find(|path| path.is_file()).unwrap_or(beside);
-    let accounts = data.join("accounts.json");
-    // The account the installed Phoenix opens on, which the checks act as.
-    let opened = fs::read(installed.with_file_name("session.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|session| session["user_id"].as_str().map(str::to_owned));
-    // Copied each time: the user may have signed in to another account.
-    // Only that account is listed: since 2.0.101989 Phoenix signs every
-    // listed account in at the start, and the first session the host finds
-    // may then be another account's, which cannot open the test DM.
-    match fs::read(&installed) {
-        Ok(bytes) => {
-            let only = serde_json::from_slice::<Vec<Value>>(&bytes).ok().and_then(|listed| {
-                let one: Vec<&Value> =
-                    listed.iter().filter(|account| account["id"].as_str() == opened.as_deref()).take(1).collect();
-                (!one.is_empty()).then(|| serde_json::to_vec(&one).ok()).flatten()
-            });
-            files::replace(&accounts, only.as_deref().unwrap_or(&bytes))
-                .map_err(|error| format!("cannot write {}: {error}", accounts.display()))?
-        }
-        Err(error) if accounts.is_file() => {
-            eprintln!("keeping the test Phoenix's accounts: cannot read {}: {error}", installed.display());
-        }
-        Err(error) => {
-            return Err(format!(
-                "Phoenix has no signed-in account to test with: cannot read {}: {error}",
-                installed.display()
-            ));
-        }
-    }
-    // Which of the accounts the window opens on: without it Phoenix signs
-    // the account in in the background and shows "Choose an account".
-    let active = opened.or_else(|| {
-        let listed: Value = serde_json::from_slice(&fs::read(&accounts).ok()?).ok()?;
-        listed[0]["id"].as_str().map(str::to_owned)
-    });
-    if let Some(active) = active {
-        let session = data.join("session.json");
-        let bytes = serde_json::to_vec(&serde_json::json!({ "user_id": active })).map_err(|error| error.to_string())?;
-        files::replace(&session, &bytes).map_err(|error| format!("cannot write {}: {error}", session.display()))?;
+    let data = own_discord()?;
+    if signed_in(&data).is_none() {
+        return Err("nobody is signed in to the tests' Discord, which never uses yours: run `cargo xtask test-sign-in` once".into());
     }
     // A window as large as the screen, as the checks were written for: a
     // new folder's is small, and less of each page fits in it.
@@ -290,6 +366,14 @@ pub fn install_diagnostics(home: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_discord_ended_is_none_until_the_next() {
+        assert!(!ended(""));
+        assert!(!ended("signed in: READY"));
+        assert!(ended("signed in: READY\naccounts: deleted the switcher's copy of the ended token"));
+        assert!(!ended("deleted the switcher's copy of the ended token\nsigned in: READY"));
+    }
 
     #[test]
     #[ignore = "requires the bundled release plugin DLLs"]

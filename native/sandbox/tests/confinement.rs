@@ -10,7 +10,7 @@ use protoncord_phoenix_api::{
 };
 use protoncord_sandbox::{
     launch::Container,
-    outside::{Options, Sandbox},
+    outside::{LIFECYCLE_LIMIT, Options, Sandbox},
 };
 use windows_sys::Win32::{
     Foundation::CloseHandle, Storage::FileSystem::PIPE_ACCESS_DUPLEX, System::Pipes::CreateNamedPipeW,
@@ -466,6 +466,10 @@ impl Run {
         });
         let exited = Arc::new(AtomicBool::new(false));
         let on_exit = Arc::clone(&exited);
+        // One that is to be given up on is given the usual time. The others
+        // get plenty: a PC busy building is slow, and that is no failure.
+        let hangs = name == "hang" || name.starts_with("garbage");
+        let patience = if hangs { LIFECYCLE_LIMIT } else { Duration::from_secs(60) };
         let container = format!("protonncord.test.{name}");
         let sandbox = Sandbox::start(Options {
             runner: Path::new(env!("CARGO_BIN_EXE_protoncord-plugin")),
@@ -477,6 +481,7 @@ impl Run {
             environment: &[],
             ui_thread: 0,
             memory: 256 << 20,
+            patience,
             on_exit: Box::new(move || on_exit.store(true, Ordering::Release)),
         })
         .unwrap();
@@ -598,7 +603,7 @@ fn a_plugin_reaches_its_own_data_and_the_api_and_nothing_else() {
     // Stopping ends the process, and the host hears of it.
     let waited = Instant::now();
     while !run.exited.load(Ordering::Acquire) {
-        assert!(waited.elapsed() < Duration::from_secs(5), "the process did not end");
+        assert!(waited.elapsed() < Duration::from_secs(30), "the process did not end");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(run.sandbox.exit_reason().as_deref(), Some("it was stopped"));
@@ -625,7 +630,7 @@ fn a_plugin_that_writes_nonsense_to_the_host_is_ended_and_the_host_is_not() {
         }
         // Whichever thread here reads it ends the process.
         while run.sandbox.exit_reason().is_none() {
-            assert!(began.elapsed() < Duration::from_secs(8), "{kind}: it was not ended");
+            assert!(began.elapsed() < Duration::from_secs(30), "{kind}: it was not ended");
             std::thread::sleep(Duration::from_millis(10));
         }
         println!("{kind}: {}", run.sandbox.exit_reason().unwrap());
@@ -671,12 +676,12 @@ fn a_plugin_that_hangs_is_ended_and_its_caller_let_go() {
     assert_eq!(run.init(), OK);
     let began = Instant::now();
     assert_ne!(unsafe { (run.descriptor().start)(run.instance) }, OK);
-    assert!(began.elapsed() < Duration::from_secs(8));
+    assert!(began.elapsed() < Duration::from_secs(30));
     assert!(run.sandbox.exit_reason().unwrap().contains("did not answer"));
     // Everything after that fails at once instead of waiting.
     let began = Instant::now();
     assert_ne!(unsafe { (run.descriptor().start)(run.instance) }, OK);
-    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(began.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

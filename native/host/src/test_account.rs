@@ -1,6 +1,6 @@
 //! What a test keeps between the account and the Phoenix it starts. A test
-//! Phoenix is signed in as the account the user's own Phoenix is, and two
-//! things about that account get in a test's way: the client theme it has,
+//! Phoenix has a sign-in of its own, but to a real account, and two things
+//! about that account get in a test's way: the client theme it has,
 //! and that starting a call from a test would be a real call. Each is
 //! switched by a variable the test sets, and neither reaches Discord.
 //!

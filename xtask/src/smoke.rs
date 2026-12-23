@@ -108,19 +108,23 @@ impl With {
     }
 
     /// Starts it, giving the process to stop with [`phoenix::stop`].
-    fn start(self, home: &Path) -> Result<u32> {
+    fn start(self, home: &Path, signed_in: bool) -> Result<u32> {
         if self == Self::ProtonnCord {
-            let phoenix = Phoenix::launch(home, &[])?;
+            let phoenix = if signed_in { Phoenix::launch(home, &[])? } else { Phoenix::launch_signed_out(home, &[])? };
             let pid = phoenix.pid;
             // The caller stops it, once it has timed or measured it.
             std::mem::forget(phoenix);
             return Ok(pid);
         }
-        let data = phoenix::test_data()?;
+        let data = if signed_in { phoenix::test_data()? } else { phoenix::signed_out_data()? };
+        if signed_in {
+            phoenix::wait_to_sign_in()?;
+        }
         phoenix::fresh_start(&data);
         let child = Command::new(files::phoenix()?)
-            .args(["--multi-instance", "--no-tray"])
+            .args(phoenix::ARGUMENTS)
             .env(phoenix::DATA_DIR, data)
+            .env(phoenix::OLD_CLIENT_DIR, phoenix::no_old_client()?)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -174,7 +178,8 @@ pub fn startup_time(runs: usize) -> Result {
     for run in 0..=runs {
         for (with, times) in &mut results {
             let clock = Instant::now();
-            let pid = with.start(&home)?;
+            // To no account: this starts Phoenix many times.
+            let pid = with.start(&home, false)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             let elapsed = clock.elapsed().as_millis() as u64;
             // The host writes its log once the window is starting.
@@ -231,7 +236,7 @@ pub fn memory(plugins: &[&str]) -> Result {
     for with in With::BOTH {
         let (mut committed, mut resident) = (Vec::new(), Vec::new());
         for run in 1..=RUNS {
-            let pid = with.start(&home)?;
+            let pid = with.start(&home, true)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             thread::sleep(SETTLED);
             let phoenix = private_memory(pid);
