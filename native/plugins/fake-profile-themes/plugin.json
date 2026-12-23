@@ -8,18 +8,16 @@
   "enabled": false,
   "capabilities": ["profiles", "settings", "storage", "desktop"],
   "permissions": { "account": ["profiles"], "discord": ["interface"], "desktop": ["clipboard"] },
-  "description": "Profile theme colours without Nitro, hidden in the bio as invisible 3y3 text.",
+  "description": "Gives profiles theme colours without Nitro, kept as invisible text in the bio.",
   "authors": ["ProtonnCord"],
   "tags": ["Appearance", "Customisation"],
   "settings": {
     "title": "FakeProfileThemes",
-    "description": "Profile theme colours without Nitro, hidden in the bio as invisible 3y3 text.",
+    "description": "Gives profiles theme colours without Nitro, kept as invisible text in the bio.",
     "items": [
-      {"kind": "section", "title": "Profiles"},
-      {"kind": "switch", "id": "nitro_first", "title": "Nitro colours first", "checked": true},
-      {"kind": "section", "title": "Your colours"},
-      {"kind": "input", "id": "colours", "title": "Primary and accent", "hint": "#5865f2, #eb459e", "value": "#5865f2, #eb459e"},
-      {"kind": "button", "id": "copy", "title": "Colours for your bio", "label": "Copy"}
+      {"kind": "input", "id": "primary", "title": "Primary", "value": "#5865f2", "shape": "colour"},
+      {"kind": "input", "id": "accent", "title": "Accent", "value": "#eb459e", "shape": "colour"},
+      {"kind": "button", "id": "copy", "title": "Colours for your bio", "subtitle": "Shown to people with this plugin or Vencord, not to you", "label": "Copy"}
     ]
   }
 }

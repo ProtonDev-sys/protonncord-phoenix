@@ -1006,7 +1006,6 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "protoncord-phoenix-api",
- "protonncord-plugin-kit",
  "serde_json",
 ]
 
@@ -1248,7 +1247,7 @@ name = "protonncord-fake-profile-themes-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
- "serde_json",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1294,7 +1293,7 @@ name = "protonncord-friend-codes-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
- "serde_json",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1344,7 +1343,7 @@ name = "protonncord-github-repos-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
- "serde_json",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

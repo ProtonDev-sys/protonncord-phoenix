@@ -10,7 +10,7 @@ use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::number("lightness", "Lightness (%)", 10.0, 90.0, "70"),
+    Opt::slider("lightness", "Lightness", (10.0, 90.0, 5.0), "%", "70"),
     Opt::switch("over_roles", "Over role colours", "", false),
 ];
 
@@ -64,8 +64,7 @@ impl Plugin for IrcColors {
         let options = Arc::clone(&self.options);
         self.host.header()?.set(move |line| {
             let line = headed(line.json)?;
-            let lightness = options.text("lightness").trim().trim_end_matches('%').parse().unwrap_or(70);
-            Decoration::color(colour(&line, lightness, options.on("over_roles"))?).answer()
+            Decoration::color(colour(&line, options.number("lightness") as u32, options.on("over_roles"))?).answer()
         })?;
         Ok(())
     }
