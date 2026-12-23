@@ -124,6 +124,7 @@ impl With {
         let child = Command::new(files::phoenix()?)
             .args(["--multi-instance", "--no-tray"])
             .env(phoenix::DATA_DIR, data)
+            .env(phoenix::OLD_CLIENT_DIR, phoenix::no_old_client()?)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

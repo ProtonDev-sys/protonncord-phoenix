@@ -53,6 +53,7 @@ impl Phoenix {
             // Posted mouse input counts as the mouse's own.
             .env("PROTONCORD_TEST_INPUT", "1")
             .env(DATA_DIR, data)
+            .env(OLD_CLIENT_DIR, no_old_client()?)
             .envs(environment.iter().copied())
             .output()
             .map_err(|error| format!("cannot run {}: {error}", launcher.display()))?;
@@ -95,6 +96,19 @@ impl Phoenix {
 /// Phoenix's own variable for where it keeps its data.
 pub const DATA_DIR: &str = "LIBDISCORD_DATA_DIR";
 
+/// Phoenix's variable for where Discord's older client keeps its data.
+pub const OLD_CLIENT_DIR: &str = "DISCORD_USER_DATA_DIR";
+
+/// An empty folder in place of the older client's. In a new data folder, and
+/// whenever the older client has been used since, Phoenix takes over that
+/// client's settings and signs in to every account in it: a test Phoenix
+/// that was to have no account had two (2026-12-23).
+pub fn no_old_client() -> Result<PathBuf> {
+    let folder = files::root().join("target").join("protoncord-test").join("no-old-client");
+    fs::create_dir_all(&folder).map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+    Ok(folder)
+}
+
 /// A data folder of the test Phoenix's own, under `target`. Phoenix opens an
 /// account's store in one process only ("account … is open in another
 /// process"), so a test Phoenix sharing the user's folder never gets past
@@ -113,9 +127,13 @@ pub fn fresh_start(data: &Path) {
 }
 
 /// A data folder with no account in it: Phoenix comes up on its login page.
+/// It is an error if a Phoenix before this one signed in to an account there.
 pub fn signed_out_data() -> Result<PathBuf> {
-    let data = files::root().join("target").join("protoncord-test").join("phoenix-data-signed-out");
+    let data = files::root().join("target").join("protoncord-test").join("no-account");
     fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
+    if fs::read_dir(data.join("accounts")).is_ok_and(|mut accounts| accounts.next().is_some()) {
+        return Err(format!("a test Phoenix that was to have no account signed in to one: see {}", data.display()));
+    }
     files::replace(&data.join("accounts.json"), b"[]").map_err(|error| error.to_string())?;
     Ok(data)
 }

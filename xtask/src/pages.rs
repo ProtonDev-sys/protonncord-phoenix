@@ -19,6 +19,9 @@ use std::{
 /// off, but for its buttons.
 pub(crate) const LEFT_OFF: &[&str] = &["animalese", "jumpscare", "keyboard-sounds", "moyai", "platform-spoofer"];
 
+/// Its page is about the account's key: with no account there is none to set.
+const NEEDS_ACCOUNT: &str = "secure-messaging";
+
 /// How wide a page is, with a little of what is beside it.
 const PAGE: i32 = 740;
 
@@ -197,8 +200,9 @@ pub fn run(only: &[&str]) -> Result {
             phoenix.wait_for_log(&format!("[{id}] active v"), 1, Duration::from_secs(90))?;
         }
         thread::sleep(Duration::from_secs(5));
-        let drifted: Vec<String> = plugins.iter().filter_map(|plugin| drift(&home, plugin)).collect();
-        println!("{} of {} pages are their manifests'", plugins.len() - drifted.len(), plugins.len());
+        let compared = plugins.iter().filter(|(folder, ..)| folder != NEEDS_ACCOUNT);
+        let drifted: Vec<String> = compared.filter_map(|plugin| drift(&home, plugin)).collect();
+        println!("{} of {} pages are not their manifests'", drifted.len(), plugins.len() - 1);
         return if drifted.is_empty() { Ok(()) } else { Err(drifted.join("\n")) };
     }
     let phoenix = Phoenix::launch(&home, &[])?;
