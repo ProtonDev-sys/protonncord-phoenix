@@ -35,9 +35,9 @@ fn check_selected_history_page_read_only() {
     let mut opened_files = 0;
     for row in &accepted {
         let record = row.incoming(&channel).unwrap();
-        let envelope = pcem::Envelope::parse(&row.content, &channel, &row.author.id).unwrap();
+        let envelope = state.parse(&row.content, &channel, &row.author.id).unwrap();
         assert!(state.current_record(&record, &envelope));
-        let plain = Zeroizing::new(state.open_message(&account, &record, &envelope).unwrap());
+        let plain = state.open_message(&account, &record, &envelope).unwrap();
         if let Ok(content) = attachment::parse(&plain) {
             renderable += 1;
             bundles += usize::from(content.bundle.is_some());

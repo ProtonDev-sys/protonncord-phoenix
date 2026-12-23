@@ -54,7 +54,7 @@ impl Keys {
             return None;
         }
         let (envelope, plain) = open_exact_row(&state, &user.to_string(), channel, &author.to_string(), message, wire)?;
-        if state.live_conflict(message, &envelope, wire) {
+        if state.live_conflict(message, &envelope) {
             return None;
         }
         let content = pcem::attachment::parse(&plain).ok()?;
@@ -159,7 +159,7 @@ mod tests {
         }
         let own = pcem::encrypt(&alice.identity, ALICE, CHANNEL, &[], "mine", &[], now, 2).unwrap();
         assert_eq!(keys.notification_preview(user, channel, message, user, &own), None);
-        let envelope = pcem::Envelope::parse(&wire, CHANNEL, BOB).unwrap();
+        let envelope = parsed::Parsed::parse(&wire, CHANNEL, BOB).unwrap();
         let row = Incoming {
             channel: CHANNEL,
             author: BOB,

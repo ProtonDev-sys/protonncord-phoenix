@@ -3,7 +3,6 @@
 use super::*;
 use pcem::attachment::{self, Bundle, OpenFile};
 use std::collections::BTreeSet;
-use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod tests;
@@ -61,14 +60,10 @@ pub(super) fn accept_history(
     }
     messages.retain(|message| {
         let input = message.incoming(channel).unwrap();
-        let Ok(envelope) = pcem::Envelope::parse(input.content, channel, input.author) else {
+        let Ok(envelope) = state.parse(input.content, channel, input.author) else {
             return false;
         };
-        if state
-            .open_message(local, &input, &envelope)
-            .map(Zeroizing::new)
-            .is_err()
-        {
+        if state.open_message(local, &input, &envelope).is_err() {
             return false;
         }
         let Ok(recorded) = state.record(&input, &envelope) else {

@@ -9,8 +9,12 @@ mod keycard;
 mod menu;
 mod onekey;
 mod page;
+mod parsed;
 mod previews;
 mod reader;
+mod replay;
+#[cfg(test)]
+mod speed;
 mod state;
 mod vault;
 mod webauthn;
@@ -433,9 +437,8 @@ impl Account {
             stored.send_counter = counter.saturating_add(ahead).min(pcem::MAX_COUNTER);
             self.persist(&stored)?;
         }
-        let mut next = self.state.clone();
-        next.send_counter = counter;
-        self.publish_state(next);
+        self.state.send_counter = counter;
+        self.keys.set(self.user, Arc::new(self.state.clone()));
         Ok(())
     }
 
@@ -511,15 +514,13 @@ impl Account {
             return Err("Only your own encrypted messages can be edited");
         }
         let mut input = original.incoming(channel).ok_or(UNREADABLE)?;
-        let envelope = pcem::Envelope::parse(&original.content, channel, &local).map_err(|_| UNREADABLE)?;
-        if self.state.live_conflict(original.id.parse().map_err(|_| UNREADABLE)?, &envelope, &original.content)
+        let envelope = self.state.parse(&original.content, channel, &local).map_err(|_| UNREADABLE)?;
+        if self.state.live_conflict(original.id.parse().map_err(|_| UNREADABLE)?, &envelope)
             || !self.state.check_row(&mut input, &envelope)
         {
             return Err(UNREADABLE);
         }
-        let plain = zeroize::Zeroizing::new(
-            self.state.open_message(&local, &input, &envelope).map_err(|_| UNREADABLE)?,
-        );
+        let plain = self.state.open_message(&local, &input, &envelope).map_err(|_| UNREADABLE)?;
         if envelope.counter() >= MOBILE_COUNTERS {
             return Err("Messages sent from ProtonnCord Mobile cannot be edited on desktop");
         }
@@ -1827,7 +1828,7 @@ fn already_readable(state: &State, channel: &str, envelope: &pcem::Envelope) -> 
 /// and stickers are drawn with. None for a message `Account::seal_edit` would
 /// refuse to change, so the editor never offers text that cannot be saved.
 fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: &str) -> Option<String> {
-    let envelope = pcem::Envelope::parse(wire, channel, local).ok()?;
+    let envelope = state.parse(wire, channel, local).ok()?;
     if envelope.counter() >= MOBILE_COUNTERS || state.next_counter().ok()? <= envelope.counter() {
         return None;
     }
@@ -1840,10 +1841,10 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
         created: (message >> 22) + 1_420_070_400_000,
         edited: None,
     };
-    if state.live_conflict(message, &envelope, wire) || !state.check_row(&mut input, &envelope) {
+    if state.live_conflict(message, &envelope) || !state.check_row(&mut input, &envelope) {
         return None;
     }
-    let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
+    let plain = state.open_message(local, &input, &envelope).ok()?;
     let content = pcem::attachment::parse(&plain).ok()?;
     content.detached.is_none().then_some(content.text)
 }
@@ -2023,7 +2024,7 @@ fn open_as_any(
 /// if the account cannot open it as anything.
 fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64, wire: &str) -> Option<Row> {
     match open_exact_row(state, local, channel, author, message, wire) {
-        Some((envelope, plain)) if state.claim_row(message, &envelope, wire) => Some(Row::Opened(plain)),
+        Some((envelope, plain)) if state.claim_row(message, &envelope) => Some(Row::Opened(plain)),
         Some(_) => Some(Row::Misplaced),
         None => opens_elsewhere(state, local, channel, wire).then_some(Row::Misplaced),
     }
@@ -2038,10 +2039,10 @@ fn open_exact_row(
     author: &str,
     message: u64,
     wire: &str,
-) -> Option<(pcem::Envelope, zeroize::Zeroizing<String>)> {
+) -> Option<(Arc<parsed::Parsed>, zeroize::Zeroizing<String>)> {
     let cid = channel.to_string();
     let id = message.to_string();
-    let envelope = pcem::Envelope::parse(wire, &cid, author).ok()?;
+    let envelope = state.parse(wire, &cid, author).ok()?;
     let posted = (message >> 22) + 1_420_070_400_000;
     let mut input = Incoming {
         channel: &cid,
@@ -2054,7 +2055,7 @@ fn open_exact_row(
     if !state.check_row(&mut input, &envelope) {
         return None;
     }
-    let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
+    let plain = state.open_message(local, &input, &envelope).ok()?;
     Some((envelope, plain))
 }
 
@@ -2064,28 +2065,33 @@ fn opens_elsewhere(state: &State, local: &str, hint: u64, text: &str) -> bool {
     if !pcem::is_wire(text) || text.starts_with(pcem::ANNOUNCEMENT) { return false; }
     let hint = hint.to_string();
     // Legacy messages name their original context. Compact messages omit
-    // it, but we only need to look up the signing fingerprint once.
-    let legacy = text.strip_prefix("PCEM1:");
-    let (senders, original) = if let Some(json) = legacy {
+    // it, but the key that signed them says who could have sent them.
+    let (probe, senders, original) = if let Some(json) = text.strip_prefix("PCEM1:") {
         #[derive(Deserialize)]
         struct Context { c: String, s: String }
         let Ok(ctx) = serde_json::from_str::<Context>(json) else { return false };
         if ctx.c != hint && !state.conversations.contains_key(&ctx.c) { return false; }
-        (vec![ctx.s], Some(ctx.c))
+        let Ok(probe) = state.parse(text, &ctx.c, &ctx.s) else { return false };
+        (probe, vec![ctx.s], Some(ctx.c))
     } else {
-        let Ok(probe) = pcem::Envelope::parse(text, &hint, local) else { return false };
+        let Ok(probe) = state.parse(text, &hint, local) else { return false };
         let senders = state.senders(local, probe.fingerprint());
-        if senders.is_empty() {
-            return false;
-        }
-        (senders, None)
+        (probe, senders, None)
     };
+    let senders: Vec<_> = senders
+        .into_iter()
+        .filter_map(|author| state.key_of(local, &author, probe.fingerprint()).map(|key| (author, key)))
+        .collect();
     let channels = std::iter::once(&hint).chain(state.conversations.keys().filter(|c| **c != hint));
     for channel in channels.filter(|c| original.as_ref().is_none_or(|id| id == *c)) {
-        for author in &senders {
-            let Ok(envelope) = pcem::Envelope::parse(text, channel, author) else {
+        for (author, key) in &senders {
+            if !probe.signed_in(channel, author, key) {
                 continue;
-            };
+            }
+            // It was written here, and so nowhere else: a message sealed
+            // for others is known by its own place, without a look at every
+            // other conversation.
+            let Ok(envelope) = state.parse(text, channel, author) else { return false };
             let input = Incoming {
                 channel,
                 author,
@@ -2094,10 +2100,7 @@ fn opens_elsewhere(state: &State, local: &str, hint: u64, text: &str) -> bool {
                 created: envelope.timestamp(),
                 edited: None,
             };
-            if let Ok(plain) = state.open_message(local, &input, &envelope) {
-                drop(zeroize::Zeroizing::new(plain));
-                return true;
-            }
+            return state.open_message(local, &input, &envelope).is_ok();
         }
     }
     false
