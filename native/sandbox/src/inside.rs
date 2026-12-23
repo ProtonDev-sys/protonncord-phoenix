@@ -784,6 +784,10 @@ unsafe extern "C" fn messaging_set_file_preparer(
     })
 }
 
+unsafe extern "C" fn messaging_set_edit_sealer(_: *mut c_void, seal: Option<SealEditFn>, user: *mut c_void) -> Status {
+    register(host::MESSAGING_SET_EDIT_SEALER, seal.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn messaging_set_forwarder(_: *mut c_void, forward: Option<ForwardFn>, user: *mut c_void) -> Status {
     register(host::MESSAGING_SET_FORWARDER, forward.map(|call| call as usize), user)
 }
@@ -2702,6 +2706,7 @@ static TABLES: Tables = Tables {
         post_as: messaging_post_as,
         attachments: messaging_attachments,
         set_file_preparer: messaging_set_file_preparer,
+        set_edit_sealer: messaging_set_edit_sealer,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,
@@ -3432,6 +3437,27 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                     account,
                     destination,
                     PcStr::from_borrowed(source),
+                    &name_sink,
+                    &blob_sink,
+                )
+            };
+            reply.u8(done);
+            names.reply(reply);
+            blobs.reply(reply);
+        }
+        plugin::SEAL_EDIT => {
+            let (seal, user) = (call.u64()?, call.u64()?);
+            let (account, channel, message, text) = (call.u64()?, call.u64()?, call.u64()?, call.str()?);
+            let (mut names, mut blobs) = (Written::default(), Written::default());
+            let (name_sink, blob_sink) = (names.text_sink(), blobs.bytes_sink());
+            // SAFETY: as for a task; everything lent lives for the call.
+            let done = unsafe {
+                transmute::<usize, SealEditFn>(seal as usize)(
+                    user as *mut c_void,
+                    account,
+                    channel,
+                    message,
+                    PcStr::from_borrowed(text),
                     &name_sink,
                     &blob_sink,
                 )

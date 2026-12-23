@@ -10,7 +10,7 @@ use crate::{
 };
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DecryptFn, ERROR, EditFn,
-    EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, NOT_FOUND, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
+    EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, NOT_FOUND, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealEditFn, SealFilesFn, Status, TIMEOUT,
     NotificationPreviewFn, TextSinkV1, UNSUPPORTED,
 };
 use protonncord_pcem::upload;
@@ -966,6 +966,7 @@ pub(super) unsafe extern "C" fn set_file_sealer(
         };
         let seal: send::SealFiles = Box::new(move |account, channel, text, files| {
             let _guard = generation.try_enter()?;
+            // How many files it may write is checked where they are used.
             let (envelope, files) = sealed_by(files, |raw, names, bytes| {
                 // SAFETY: the plugin registered `function` with `user`; the
                 // text, files and sinks outlive the call.
@@ -995,8 +996,8 @@ pub(super) unsafe extern "C" fn set_file_sealer(
 }
 
 /// What a plugin's sealing call writes: a first text, then each encrypted
-/// file's name and bytes, if it sealed exactly `count` files. `call` is
-/// given the files as the plugin takes them, and both sinks.
+/// file's name and bytes. `call` is given the files as the plugin takes
+/// them, and both sinks.
 fn sealed_by(
     files: &[send::File],
     call: impl FnOnce(&[PcFileV1], &TextSinkV1, &BytesSinkV1) -> u8,
@@ -1023,8 +1024,7 @@ fn sealed_by(
     let mut texts = texts.into_iter();
     let first = texts.next()?;
     let names: Vec<String> = texts.collect();
-    (sealed == 1 && names.len() == blobs.len() && names.len() == files.len())
-        .then(|| (first, names.into_iter().zip(blobs).collect()))
+    (sealed == 1 && names.len() == blobs.len()).then(|| (first, names.into_iter().zip(blobs).collect()))
 }
 
 pub(super) unsafe extern "C" fn set_file_preparer(
@@ -1123,36 +1123,67 @@ pub(super) unsafe extern "C" fn set_forwarder(
         };
         let forward: send::Forward = Box::new(move |account, destination, source| {
             let _guard = generation.try_enter()?;
-            let (mut texts, mut blobs) = (Vec::<String>::new(), Vec::<Vec<u8>>::new());
-            let names = TextSinkV1 {
-                context: (&raw mut texts).cast(),
-                write: collect_text,
-            };
-            let bytes = BytesSinkV1 {
-                context: (&raw mut blobs).cast(),
-                write: collect_bytes,
-            };
-            // SAFETY: the plugin registered `function` with `user`; the
-            // message and sinks outlive the call.
-            let sealed = unsafe {
-                (forwarder.function)(
-                    forwarder.user as *mut c_void,
-                    account,
-                    destination,
-                    PcStr::from_borrowed(source),
-                    &names,
-                    &bytes,
-                )
-            };
-            let mut texts = texts.into_iter();
-            let envelope = texts.next()?;
-            let names: Vec<String> = texts.collect();
-            (sealed == 1 && names.len() == blobs.len()).then(|| send::Sealed {
-                envelope,
-                files: names.into_iter().zip(blobs).collect(),
-            })
+            let (envelope, files) = sealed_by(&[], |_, names, bytes| {
+                // SAFETY: the plugin registered `function` with `user`; the
+                // message and sinks outlive the call.
+                unsafe {
+                    (forwarder.function)(
+                        forwarder.user as *mut c_void,
+                        account,
+                        destination,
+                        PcStr::from_borrowed(source),
+                        names,
+                        bytes,
+                    )
+                }
+            })?;
+            Some(send::Sealed { envelope, files })
         });
         match send::set_forwarder(context.generation.id(), forward) {
+            Ok(()) => OK,
+            Err(error) => {
+                context.logger.line("messaging", "ERROR", &error);
+                UNSUPPORTED
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn set_edit_sealer(
+    context: *mut c_void,
+    function: Option<SealEditFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let Ok((context, _guard)) = enter(context, &["messages:read", "messages:rewrite", "messages:files"]) else {
+            return DENIED;
+        };
+        let generation = context.generation.clone();
+        let Some(function) = function else {
+            send::clear_edit_sealer(generation.id());
+            return OK;
+        };
+        let user = user as usize;
+        let seal: send::SealEdit = Box::new(move |account, channel, message, text| {
+            let _guard = generation.try_enter()?;
+            let (envelope, files) = sealed_by(&[], |_, names, bytes| {
+                // SAFETY: the plugin registered `function` with `user`; the
+                // text and sinks outlive the call.
+                unsafe {
+                    function(
+                        user as *mut c_void,
+                        account,
+                        channel,
+                        message,
+                        PcStr::from_borrowed(text),
+                        names,
+                        bytes,
+                    )
+                }
+            })?;
+            Some(send::Sealed { envelope, files })
+        });
+        match send::set_edit_sealer(context.generation.id(), seal) {
             Ok(()) => OK,
             Err(error) => {
                 context.logger.line("messaging", "ERROR", &error);

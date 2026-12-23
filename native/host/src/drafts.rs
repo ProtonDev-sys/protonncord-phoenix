@@ -391,8 +391,9 @@ pub(crate) fn arrived(sink: &str) {
 }
 
 /// Called with the routes of a request Phoenix makes. One about an uploaded
-/// file by its name is Phoenix taking back a draft the user removed: its
-/// file goes at once, and is not sealed with the others.
+/// file by its name is taken for a draft the user removed: its file goes at
+/// once, and is not sealed with the others. Without such a request the
+/// message finds other files sealed than its own, and is sealed whole.
 pub(crate) fn removed(paths: &[String]) {
     let gone = paths.iter().filter_map(|path| path.strip_prefix("/attachments/")).find_map(|name| {
         let name = unescaped(name.split('?').next()?)?;

@@ -61,6 +61,9 @@ const PAUSE: Duration = Duration::from_millis(1);
 /// The longest a message waits for plugins. One that takes longer is waited
 /// for in the poll, where the sandbox ends one that does not answer.
 const LONGEST: Duration = Duration::from_secs(8);
+/// The longest a message waits to be sealed: a text too long for its
+/// envelope is uploaded as a file on the way.
+const LONGEST_SEALING: Duration = Duration::from_secs(60);
 /// The longest a message waits for its encrypted files to be uploaded, which
 /// takes as long as the line does.
 const LONGEST_UPLOAD: Duration = Duration::from_secs(60 * 60);
@@ -69,14 +72,16 @@ const LONGEST_UPLOAD: Duration = Duration::from_secs(60 * 60);
 const LOOKED_AT: Duration = Duration::from_millis(500);
 /// How long a text the body gate noted is some request's to find.
 const TYPED_FOR: Duration = Duration::from_secs(30);
-/// How long an envelope made ahead is the send's to take.
-const SEALED_FOR: Duration = Duration::from_secs(60);
+/// How long a message sealed ahead is the send's to take: longer than it may
+/// wait for the upload of its text.
+const SEALED_FOR: Duration = Duration::from_secs(120);
 /// How many pending answers of the executor must have agreed with what
 /// its caller's code says pending is, before the gate gives that answer
 /// itself.
 const AGREED: u32 = 2;
-/// The longest text looked for in a future.
-const MAX_TEXT: usize = 8000;
+/// The longest text looked for in a future: 4,000 characters of three bytes
+/// each, and some of four.
+const MAX_TEXT: usize = 16_000;
 /// How many blocks of memory are read at most to find a text in a future,
 /// how much of each the future points at, and how many pointers deep.
 const MAX_BLOCKS: usize = 4096;
@@ -120,8 +125,9 @@ struct Waiting {
 /// What a message waits for before its request starts.
 struct Work {
     run: Box<dyn FnOnce() + Send>,
-    /// The envelope of a message whose files are being uploaded.
-    uploads: Option<String>,
+    longest: Duration,
+    /// The text of a message that may wait long.
+    text: Option<String>,
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
@@ -135,13 +141,12 @@ struct Typed {
 
 static TYPED: Mutex<VecDeque<Typed>> = Mutex::new(VecDeque::new());
 
-/// An envelope made ahead of its send.
+/// A message sealed ahead of its send.
 struct Sealed {
     account: u64,
     channel: u64,
     text: String,
-    generation: u64,
-    envelope: String,
+    sending: send::Sending,
     at: Instant,
 }
 
@@ -334,7 +339,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
             *seen = Instant::now();
         }
         let (done, waited) = (this.done.load(Ordering::Acquire), this.since.elapsed());
-        let (longest, uploads) = (this.longest, this.text.is_some());
+        let longest = this.longest;
         if !done && waited < longest {
             drop(waiting);
             if put_off(out, context, layout) {
@@ -345,7 +350,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
         }
         waiting.swap_remove(index);
         drop(waiting);
-        note_waited(waited, done, longest, uploads);
+        note_waited(waited, done, longest);
         return false;
     }
     waiting.retain(|waiting| waiting.since.elapsed() < waiting.longest * 4);
@@ -363,7 +368,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     if memory::read(future + layout.state, 1).is_none_or(|state| state[0] != 0) {
         return false;
     }
-    let Some(Work { run, uploads }) = work(future, layout) else { return false };
+    let Some(Work { run, longest, text }) = work(future, layout) else { return false };
     if waker(context).is_none() {
         note_once(&NO_WAKER, "the task of a request cannot be woken; plugins work on messages on Discord's thread");
         return false;
@@ -379,8 +384,7 @@ pub(crate) fn before_poll(out: usize, future: usize, context: usize) -> bool {
     }
     trace(|| "the request waits for its plugins".to_owned());
     let since = Instant::now();
-    let longest = if uploads.is_some() { LONGEST_UPLOAD } else { LONGEST };
-    lock(&WAITING).push(Waiting { future, since, longest, text: uploads.map(|text| (text, since)), done });
+    lock(&WAITING).push(Waiting { future, since, longest, text: text.map(|text| (text, since)), done });
     if put_off(out, context, layout) {
         return true;
     }
@@ -408,7 +412,8 @@ fn note_once(said: &AtomicBool, what: &str) {
 }
 
 /// Says, a few times, how long a message waited.
-fn note_waited(waited: Duration, done: bool, longest: Duration, uploads: bool) {
+fn note_waited(waited: Duration, done: bool, longest: Duration) {
+    let uploads = longest == LONGEST_UPLOAD;
     if !done {
         let what = if uploads { "the upload of its files" } else { "plugins" };
         return log("send", "WARN", &format!("{what} kept a message for over {} s; it goes on without waiting", longest.as_secs()));
@@ -466,7 +471,7 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
             // How it ended is looked at when the message leaves.
             let _ = transfer.wait();
         });
-        return Some(Work { run, uploads: Some(text) });
+        return Some(Work { run, longest: LONGEST_UPLOAD, text: Some(text) });
     }
     // While the list is not known every conversation is protected and
     // nothing can be told apart.
@@ -497,17 +502,26 @@ fn work(future: usize, layout: Layout) -> Option<Work> {
     if sealed && !send::has_preparer() {
         return None;
     }
+    if !sealed {
+        let run = Box::new(move || send::ask_ahead(account, channel, &text));
+        return Some(Work { run, longest: LONGEST, text: None });
+    }
+    let held = text.clone();
     let run = Box::new(move || {
-        if !sealed {
-            return send::ask_ahead(account, channel, &text);
-        }
-        if let Some((generation, envelope)) = send::prepare(account, channel, &text) {
+        // One that is refused is asked for again where it is sent, and
+        // refused there.
+        let Ok(sending) = send::seal_message(account, channel, &text) else { return };
+        let transfer = sending.transfer.clone();
+        {
             let mut made = lock(&SEALED);
             made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
-            made.push(Sealed { account, channel, text, generation, envelope, at: Instant::now() });
+            made.push(Sealed { account, channel, text, sending, at: Instant::now() });
+        }
+        if let Some(transfer) = transfer {
+            let _ = transfer.wait();
         }
     });
-    Some(Work { run, uploads: None })
+    Some(Work { run, longest: LONGEST_SEALING, text: Some(held) })
 }
 
 /// Which of `ids` the future at `future`, `size` bytes of it, holds as a
@@ -544,14 +558,12 @@ fn ids_held(future: usize, size: usize, ids: &[u64]) -> Vec<u64> {
     found
 }
 
-/// The envelope made ahead for `text` in `channel`, with the generation of
-/// the plugin that made it. Each is taken once.
-pub(crate) fn sealed(account: u64, channel: u64, text: &str) -> Option<(u64, String)> {
+/// What was sealed ahead for `text` in `channel`. Each is taken once.
+pub(crate) fn sealed(account: u64, channel: u64, text: &str) -> Option<send::Sending> {
     let mut made = lock(&SEALED);
     made.retain(|sealed| sealed.at.elapsed() < SEALED_FOR);
     let index = made.iter().position(|sealed| sealed.account == account && sealed.channel == channel && sealed.text == text)?;
-    let sealed = made.swap_remove(index);
-    Some((sealed.generation, sealed.envelope))
+    Some(made.swap_remove(index).sending)
 }
 
 /// Which of `texts` the future at `future`, `size` bytes of it, holds: as

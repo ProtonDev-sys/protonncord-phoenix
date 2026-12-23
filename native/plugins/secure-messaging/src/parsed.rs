@@ -49,6 +49,7 @@ impl Deref for Parsed {
 }
 
 impl Parsed {
+    #[cfg(test)]
     pub fn parse(wire: &str, channel: &str, author: &str) -> Result<Self, Error> {
         Self::digested(wire, Sha256::digest(wire.as_bytes()).into(), channel, author)
     }

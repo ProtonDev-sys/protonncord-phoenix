@@ -35,8 +35,8 @@ fn plain_text(body: &Value) -> Zeroizing<String> {
 /// The text of a message sent as a file. Only the file the Electron client
 /// writes for it is read as text, as its row reads it (`files.rs`): a copy
 /// never shows as the message's text a file the row refuses.
-fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
-    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
+pub(super) fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
+    if file.name != pcem::attachment::DETACHED_NAME || file.mime != pcem::attachment::DETACHED_MIME {
         return None;
     }
     std::str::from_utf8(&file.data).ok()
@@ -174,14 +174,17 @@ impl Shared {
         };
         let copy = Zeroizing::new(forward::compose(&original.label, original.timestamp_ms(), &text, &embeds, &resolve));
         if files.is_empty() {
-            let envelope = self.seal(target, &copy)?;
-            return Ok(SealedFiles { envelope, files: Vec::new() });
+            match self.seal(&target, &copy) {
+                // Sent as a file, below.
+                Err(TOO_LONG) => {}
+                sealed => return sealed.map(|envelope| SealedFiles { envelope, files: Vec::new() }),
+            }
         }
         let files: Vec<FileToSeal> = files
             .iter()
             .map(|file| FileToSeal { name: &file.name, mime: &file.mime, data: &file.data, spoiler: file.spoiler })
             .collect();
-        self.seal_files(target, &copy, &files)
+        self.seal_files(&target, &copy, &files)
     }
 
     /// The text and files of an encrypted message, opened as what its author

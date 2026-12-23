@@ -571,8 +571,12 @@ pub struct PcFileV1 {
 /// Seals a message the user sends with attachments: given the account,
 /// channel, text and files, writes the PCEM envelope and then each encrypted
 /// file's name to `names`, and each encrypted file to `blobs`, in order, and
-/// returns 1; or returns 0 to refuse the message. Runs on the thread sending
-/// the message and must not call back into the host's messaging interface.
+/// returns 1; or returns 0 to refuse the message. It may write one file more
+/// than it was given, last: the text, where it does not fit in the envelope.
+/// It is also asked, with no files, for a message that the [`EncryptFn`]
+/// returned 0 for, and then writes exactly that one. Runs on the thread
+/// sending the message, or one of the host's while the message waits, and
+/// must not call back into the host's messaging interface.
 pub type SealFilesFn = unsafe extern "C" fn(
     *mut c_void,
     u64,
@@ -593,6 +597,16 @@ pub type SealFilesFn = unsafe extern "C" fn(
 /// files through the host's messaging interface.
 pub type ForwardFn =
     unsafe extern "C" fn(*mut c_void, u64, u64, PcStr, *const TextSinkV1, *const BytesSinkV1) -> u8;
+/// Seals an edit that changes the files of the message as well as its text:
+/// one whose new text does not fit in the envelope and goes as an encrypted
+/// file, or fits again and does not. Given the account, channel, message and
+/// new text, writes the PCEM envelope and then each encrypted file's name to
+/// `names`, and each encrypted file to `blobs`, in order, and returns 1: the
+/// message then has those files, or none, and not the ones it had. Returns 0
+/// to refuse the edit. Asked for an edit that the sealing [`EditFn`] returned
+/// 0 for, and runs where that does.
+pub type SealEditFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, u64, PcStr, *const TextSinkV1, *const BytesSinkV1) -> u8;
 pub type MessagingAccountFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> Status;
 pub type MessagingRecipientsFn =
     unsafe extern "C" fn(*mut c_void, u64, *mut u8, *mut u64, usize, *mut usize) -> Status;
@@ -689,6 +703,10 @@ pub type MessagingAttachmentsFn = unsafe extern "C" fn(*mut c_void, u64, u64, *c
 pub type MessagingSetFilePreparerFn =
     unsafe extern "C" fn(*mut c_void, Option<SealFilesFn>, Option<EditFn>, *mut c_void) -> Status;
 
+/// Registers what seals edits that change a message's files.
+pub type MessagingSetEditSealerFn =
+    unsafe extern "C" fn(*mut c_void, Option<SealEditFn>, *mut c_void) -> Status;
+
 /// Messaging table with the original v1 C layout. The SDK checks the
 /// advertised session contract version before exposing any callback.
 #[repr(C)]
@@ -730,6 +748,7 @@ pub struct MessagingApiV1 {
     /// Appended after `post_as`: check `struct_size` first.
     pub attachments: MessagingAttachmentsFn,
     pub set_file_preparer: MessagingSetFilePreparerFn,
+    pub set_edit_sealer: MessagingSetEditSealerFn,
 }
 
 #[repr(C)]
@@ -2423,6 +2442,7 @@ pub struct PreparedFiles {
     pub files: Vec<(String, Vec<u8>)>,
 }
 type Forwarder = Box<dyn Fn(u64, u64, &str) -> Option<SealedFiles> + Send + Sync>;
+type EditSealer = Box<dyn Fn(u64, u64, u64, &str) -> Option<SealedFiles> + Send + Sync>;
 
 /// A file the user attached to a message being sent.
 pub struct FileToSeal<'a> {
@@ -2433,7 +2453,8 @@ pub struct FileToSeal<'a> {
 }
 
 /// A message with attachments, sealed: the envelope to send as its text and
-/// each encrypted file's name and bytes, in the order of the files given.
+/// each encrypted file's name and bytes, in the order of the files given,
+/// and last the text's, if it is in a file of its own.
 pub struct SealedFiles {
     pub envelope: String,
     pub files: Vec<(String, Vec<u8>)>,
@@ -2517,17 +2538,57 @@ unsafe extern "C" fn forward_trampoline(
         let forwarder = unsafe { &*user.cast::<Forwarder>() };
         let Ok(source) = (unsafe { source.as_str() }) else { return 0 };
         let Some(sealed) = forwarder(account, destination, source) else { return 0 };
-        let (names, blobs) = unsafe { (&*names, &*blobs) };
-        unsafe { (names.write)(names.context, PcStr::from_borrowed(&sealed.envelope)) };
-        for (name, blob) in &sealed.files {
-            unsafe {
-                (names.write)(names.context, PcStr::from_borrowed(name));
-                (blobs.write)(blobs.context, PcBytes::from_borrowed(blob));
-            }
+        // SAFETY: as above.
+        unsafe { write_sealed(&sealed.envelope, &sealed.files, names, blobs) };
+        1
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn edit_sealer_trampoline(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    text: PcStr,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    catch_boundary(|| {
+        if names.is_null() || blobs.is_null() {
+            return 0;
+        }
+        // SAFETY: `user` is the boxed sealer registered below; the host keeps
+        // the text and sinks alive for this call.
+        unsafe {
+            let sealer = &*user.cast::<EditSealer>();
+            let Ok(text) = text.as_str() else { return 0 };
+            let Some(sealed) = sealer(account, channel, message, text) else { return 0 };
+            write_sealed(&sealed.envelope, &sealed.files, names, blobs);
         }
         1
     })
     .unwrap_or(0)
+}
+
+/// Writes a sealed message: `first`, then each file's name and bytes.
+///
+/// # Safety
+/// Both sinks must be live for the call.
+unsafe fn write_sealed(
+    first: &str,
+    files: &[(String, Vec<u8>)],
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        ((*names).write)((*names).context, PcStr::from_borrowed(first));
+        for (name, blob) in files {
+            ((*names).write)((*names).context, PcStr::from_borrowed(name));
+            ((*blobs).write)((*blobs).context, PcBytes::from_borrowed(blob));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2558,14 +2619,7 @@ unsafe fn seal_lent(
         files.push(FileToSeal { name, mime, data, spoiler: file.spoiler != 0 });
     }
     let Some((first, sealed)) = seal(&files) else { return 0 };
-    let (names, blobs) = unsafe { (&*names, &*blobs) };
-    unsafe { (names.write)(names.context, PcStr::from_borrowed(&first)) };
-    for (name, blob) in &sealed {
-        unsafe {
-            (names.write)(names.context, PcStr::from_borrowed(name));
-            (blobs.write)(blobs.context, PcBytes::from_borrowed(blob));
-        }
-    }
+    unsafe { write_sealed(&first, &sealed, names, blobs) };
     1
 }
 
@@ -2957,7 +3011,10 @@ impl Messaging {
 
     /// Registers the sealer for messages the user sends with attachments
     /// in a protected conversation: the files the user added in Phoenix's
-    /// composer, with the message text, become one encrypted message.
+    /// composer, with the message text, become one encrypted message. A text
+    /// that does not fit in the envelope can be one more file, last. A
+    /// message the encryptor returns `None` for is asked about here too,
+    /// with no files: this either seals its text as a file or refuses it.
     pub fn set_file_sealer(
         self,
         sealer: impl Fn(u64, u64, &str, &[FileToSeal]) -> Option<SealedFiles> + Send + Sync + 'static,
@@ -3023,6 +3080,29 @@ impl Messaging {
             let table = &*self.table;
             status_result((table.set_forwarder)(table.context, Some(forward_trampoline), user))
         }
+    }
+
+    /// Registers what seals an edit that changes the files of the message:
+    /// given the account, channel, message and new text, the message then
+    /// has exactly the files returned, or none. It is asked for an edit that
+    /// the editor's `seal` returned `None` for, so that a text too long for
+    /// an envelope can go as a file, and one that fits again need not.
+    /// `UNSUPPORTED` on hosts without it, and for a plugin without the
+    /// editor.
+    pub fn set_edit_sealer(
+        self,
+        sealer: impl Fn(u64, u64, u64, &str) -> Option<SealedFiles> + Send + Sync + 'static,
+    ) -> Result<(), Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, set_edit_sealer) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        let boxed: Box<EditSealer> = Box::new(Box::new(sealer));
+        let user = Box::into_raw(boxed).cast::<c_void>();
+        // SAFETY: the table holds the field; the trampoline matches its type
+        // and `user` stays valid.
+        status_result(unsafe {
+            (self.table().set_edit_sealer)(self.table().context, Some(edit_sealer_trampoline), user)
+        })
     }
 
     /// Whether the host's table reaches `field`'s end.
@@ -3377,6 +3457,7 @@ mod tests {
         assert_eq!(messaging.post_as(1, 2, "PCEK1:x"), Err(UNSUPPORTED));
         assert_eq!(messaging.attachments(1, 2), Err(UNSUPPORTED));
         assert_eq!(messaging.set_file_preparer(|_, _, _| None, |_, _, _, _| None), Err(UNSUPPORTED));
+        assert_eq!(messaging.set_edit_sealer(|_, _, _, _| None), Err(UNSUPPORTED));
     }
 
     #[test]
@@ -3473,7 +3554,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MessagingApiV1, post_as), 216);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, attachments), 224);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_file_preparer), 232);
-        assert_eq!(size_of::<MessagingApiV1>(), 240);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, set_edit_sealer), 240);
+        assert_eq!(size_of::<MessagingApiV1>(), 248);
         assert_eq!(size_of::<TranslationApiV1>(), 40);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, hide_bar), 16);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, account), 24);

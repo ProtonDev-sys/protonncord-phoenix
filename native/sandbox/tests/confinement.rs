@@ -6,7 +6,7 @@ use protoncord_phoenix_api::{
     DEVICES_INTERFACE_NAME,
     DIALOG_BUTTON, DesktopActiveFn, DesktopApiV1, DesktopDialogV1, DevicesApiV1, EditFn, HostApiV1, LogLevel,
     MESSAGING_INTERFACE_NAME, MESSAGING_INTERFACE_VERSION, MessagingApiV1, NET_INTERFACE_NAME, NOT_FOUND, NetApiV1,
-    NetRequestV1, OK, RunRequestV1, PcBytes, PcFileV1, PcHandle, PcStr, PluginDescriptorV1, SealFilesFn,
+    NetRequestV1, OK, RunRequestV1, PcBytes, PcFileV1, PcHandle, PcStr, PluginDescriptorV1, SealEditFn, SealFilesFn,
     SecurityKeyRequestV1, SecurityKeyResultV1, Status, TextSinkV1, UNSUPPORTED, UsbDeviceV1, UsbEndpointV1,
     UsbInterfaceV1,
 };
@@ -415,6 +415,19 @@ unsafe extern "C" fn set_file_preparer(
     OK
 }
 
+/// What it registered to seal files, and to seal an edit with others.
+static SEALERS: Mutex<(Option<(SealFilesFn, usize)>, Option<(SealEditFn, usize)>)> = Mutex::new((None, None));
+
+unsafe extern "C" fn set_file_sealer(_: *mut c_void, seal: Option<SealFilesFn>, user: *mut c_void) -> Status {
+    SEALERS.lock().unwrap().0 = seal.map(|seal| (seal, user as usize));
+    OK
+}
+
+unsafe extern "C" fn set_edit_sealer(_: *mut c_void, seal: Option<SealEditFn>, user: *mut c_void) -> Status {
+    SEALERS.lock().unwrap().1 = seal.map(|seal| (seal, user as usize));
+    OK
+}
+
 /// The messaging interface with the functions above and none of the others.
 fn messaging() -> *const MessagingApiV1 {
     unsafe extern "C" fn missing() -> Status {
@@ -425,13 +438,15 @@ fn messaging() -> *const MessagingApiV1 {
         const WORDS: usize = size_of::<MessagingApiV1>() / 8;
         let table = Box::leak(Box::new([missing as *const () as usize; WORDS])).as_mut_ptr().cast::<MessagingApiV1>();
         // SAFETY: the table is a header and function pointers, each a word;
-        // the plugin calls only the two that are written here.
+        // the plugin calls only those that are written here.
         unsafe {
             (&raw mut (*table).struct_size).write(size_of::<MessagingApiV1>() as u32);
             (&raw mut (*table).version).write(MESSAGING_INTERFACE_VERSION);
             (&raw mut (*table).context).write(std::ptr::null_mut());
             (&raw mut (*table).attachments).write(attachments);
             (&raw mut (*table).set_file_preparer).write(set_file_preparer);
+            (&raw mut (*table).set_file_sealer).write(set_file_sealer);
+            (&raw mut (*table).set_edit_sealer).write(set_edit_sealer);
         }
         table as usize
     }) as *const MessagingApiV1
@@ -830,6 +845,34 @@ fn files_are_sealed_ahead_and_finished_across_the_sandbox() {
         let done = unsafe { finish(user as *mut c_void, 7, 8, number, PcStr::from_borrowed("hi"), &sink) };
         assert_eq!((done, written.first().map(String::as_str)), (u8::from(answer.is_some()), answer));
     }
+    // A text as a file of its own: beside others, alone, and in an edit.
+    let ((seal, user), (seal_edit, edit_user)) = {
+        let mut sealers = SEALERS.lock().unwrap();
+        (sealers.0.take().expect("the plugin seals files"), sealers.1.take().expect("the plugin seals edits"))
+    };
+    let answer = |call: &dyn Fn(&TextSinkV1, &BytesSinkV1) -> u8| {
+        let (mut named, mut sealed) = (Vec::<String>::new(), Vec::<Vec<u8>>::new());
+        let names = TextSinkV1 { context: (&raw mut named).cast(), write: texts };
+        let bytes = BytesSinkV1 { context: (&raw mut sealed).cast(), write: blobs };
+        let done = call(&names, &bytes);
+        (done, named, sealed)
+    };
+    let hi = PcStr::from_borrowed("hi");
+    // SAFETY: as above, for these calls.
+    let sealed = |lent: &[PcFileV1]| {
+        answer(&|names, bytes| unsafe {
+            seal(user as *mut c_void, 7, 8, hi, lent.as_ptr(), lent.len(), names, bytes)
+        })
+    };
+    let named = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+    assert_eq!(sealed(&files), (1, named(&["7 8", "a", "b", "text"]), vec![vec![1, 2, 3], vec![4], b"hi".to_vec()]));
+    assert_eq!(sealed(&[]), (1, named(&["7 8", "text"]), vec![b"hi".to_vec()]));
+    let edited = |message, text| {
+        answer(&|names, bytes| unsafe { seal_edit(edit_user as *mut c_void, 7, 8, message, text, names, bytes) })
+    };
+    assert_eq!(edited(9, hi), (1, named(&["7 8 9", "text"]), vec![b"hi".to_vec()]));
+    assert_eq!(edited(9, PcStr::from_borrowed("")), (1, named(&["7 8 9"]), Vec::new()));
+    assert_eq!(edited(0, hi).0, 0);
     assert!(run.sandbox.exit_reason().is_none());
 }
 

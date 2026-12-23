@@ -10,7 +10,8 @@
 //! given.
 
 use protoncord_phoenix_api::{
-    Dialog, Host, LogLevel, Plugin, PreparedFiles, Request, SecurityKeyRequest, Status, UsbDevice, export_plugin,
+    Dialog, Host, LogLevel, Plugin, PreparedFiles, Request, SealedFiles, SecurityKeyRequest, Status,
+    UsbDevice, export_plugin,
 };
 use std::{
     cell::Cell,
@@ -471,6 +472,17 @@ impl Plugin for Escape {
                     (number == 41).then(|| format!("{account} {channel} {number} {text}"))
                 },
             )?;
+            // A text goes as a file beside those there are, if any.
+            messaging.set_file_sealer(|account, channel, text, files| {
+                let mut sealed: Vec<(String, Vec<u8>)> =
+                    files.iter().map(|file| (file.name.to_owned(), file.data.to_vec())).collect();
+                sealed.push(("text".into(), text.as_bytes().to_vec()));
+                Some(SealedFiles { envelope: format!("{account} {channel}"), files: sealed })
+            })?;
+            messaging.set_edit_sealer(|account, channel, message, text| {
+                let files = if text.is_empty() { Vec::new() } else { vec![("text".to_owned(), text.as_bytes().to_vec())] };
+                (message != 0).then(|| SealedFiles { envelope: format!("{account} {channel} {message}"), files })
+            })?;
             return Ok(());
         }
         if target("ways") == "timed" {

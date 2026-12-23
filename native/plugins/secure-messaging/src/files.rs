@@ -495,7 +495,7 @@ impl Shared {
                 let body = file.prefix.get(start..)?;
                 if job.detached == Some(index) {
                     let _ = self.messaging.discard_opened(file.handle);
-                    if info.name != "message.txt" || info.mime != pcem::attachment::DETACHED_MIME {
+                    if info.name != pcem::attachment::DETACHED_NAME || info.mime != pcem::attachment::DETACHED_MIME {
                         altered = true;
                         return None;
                     }
@@ -511,6 +511,13 @@ impl Shared {
                             return None;
                         }
                     };
+                    if whole && files.len() == 1 && self.user().is_ok_and(|user| user.to_string() == job.author) {
+                        // For its editor, which cannot wait for the file.
+                        self.long_texts
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .put(job.bundle.root_hash(), zeroize::Zeroizing::new(readable.to_owned()));
+                    }
                     let mut shown = shown_text(readable);
                     if !whole && !shown.ends_with("[First 48 KiB shown]") {
                         shown.push_str("\n[First 48 KiB shown]");

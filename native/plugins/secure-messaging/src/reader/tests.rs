@@ -358,6 +358,50 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     assert_eq!(open(&account.state, 1250000000000000012, &rich).as_deref(), Some("hi"));
     assert_eq!(open(&account.state, 1250000000000000012, &wire).as_deref(), Some(""));
 
+    // A text that does not fit in an envelope says so, spends no counter and
+    // goes as the bundle's file. Its edit is one or the other.
+    let long = "long \u{1f512} ".repeat(300);
+    let counter = account.state.send_counter;
+    assert_eq!(account.seal_text(channel, &long).err(), Some(crate::TOO_LONG));
+    assert_eq!(account.seal_edit(channel, &original, &long, dm).err(), Some(crate::TOO_LONG));
+    let nearly = "x".repeat(1900);
+    assert_eq!(account.seal_text(channel, &nearly).err(), Some(crate::TOO_LONG), "its envelope is what is too long");
+    assert_eq!(account.state.send_counter, counter);
+    let (bundle, files) = attachment::seal_detached(channel, user, &long, &[]).unwrap();
+    let sent_long = account.seal_body(channel, &bundle, &[]).unwrap();
+    let original_long = row("1250000000000000018", user, &sent_long, 1);
+    let opened = |wire: &str, blobs: &[Vec<u8>]| {
+        let content = attachment::parse(&read(wire).1).unwrap();
+        assert_eq!(content.detached, Some(0));
+        let files = content.bundle.unwrap().open(channel, user, blobs).unwrap();
+        String::from_utf8(files[0].data.to_vec()).unwrap()
+    };
+    assert_eq!(opened(&sent_long, &files), long);
+    // Its editor's text is not in the envelope: it is looked up by the bundle.
+    assert_eq!(open(&account.state, 1250000000000000018, &sent_long), None);
+    let editable = crate::editable_content(&account.state, user, channel, 1250000000000000018, &sent_long).unwrap();
+    assert_eq!(editable.bundle.unwrap().root_hash(), attachment::parse(&bundle).unwrap().bundle.unwrap().root_hash());
+    // Keeping its file, it cannot be changed; sealed whole, it can.
+    assert_eq!(account.seal_edit(channel, &original_long, "short", dm).err(), Some(crate::LONG_TEXT));
+    let short = account.reseal_edit(channel, &original_long, "short", "short", dm).unwrap();
+    assert_eq!(read(&short).1, "short");
+    assert!(read(&short).0.counter() > read(&sent_long).0.counter());
+    let (again, blobs) = attachment::seal_detached(channel, user, &nearly, &[]).unwrap();
+    for before in [&original, &original_long] {
+        let wire = account.reseal_edit(channel, before, &nearly, &again, dm).unwrap();
+        assert_eq!(opened(&wire, &blobs), nearly);
+    }
+    // The files of a message with files are not given up for it, and a
+    // message is not emptied.
+    let file = attachment::File { name: "a.txt", mime: "text/plain", data: b"x", spoiler: false };
+    let (beside, _) = attachment::seal_detached(channel, user, &long, &[file]).unwrap();
+    let beside = row("1250000000000000019", user, &account.seal_body(channel, &beside, &[]).unwrap(), 2);
+    let counter = account.state.send_counter;
+    for (before, text) in [(&original_file, "text"), (&beside, "text"), (&original_long, ""), (&original, "")] {
+        assert!(account.reseal_edit(channel, before, text, &again, dm).is_err(), "{text}");
+    }
+    assert_eq!(account.state.send_counter, counter);
+
     // Refused edits spend no counter.
     let counter = account.state.send_counter;
     let detached = account

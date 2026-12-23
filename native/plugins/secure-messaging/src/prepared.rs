@@ -19,12 +19,32 @@ pub(crate) struct Bundle {
     root: [u8; 32],
     /// Copies for the sender's own row, unless they are too large to keep.
     sent: Option<Vec<SentFile>>,
+    /// The message's text, if it is the bundle's only file.
+    text: Option<Zeroizing<String>>,
 }
 
 impl Bundle {
     /// Seals `files` for a message of `user` in `channel` with the text
     /// `caption`.
     pub(crate) fn seal(user: u64, channel: u64, caption: &str, files: &[FileToSeal]) -> Result<(Self, Files)> {
+        Self::seal_as(files, None, |plain| {
+            pcem::attachment::seal(&channel.to_string(), &user.to_string(), caption, plain)
+        })
+    }
+
+    /// As [`Bundle::seal`], for a text too long for the envelope: it is one
+    /// more file, after `files`.
+    pub(crate) fn seal_detached(user: u64, channel: u64, text: &str, files: &[FileToSeal]) -> Result<(Self, Files)> {
+        Self::seal_as(files, Some(text), |plain| {
+            pcem::attachment::seal_detached(&channel.to_string(), &user.to_string(), text, plain)
+        })
+    }
+
+    fn seal_as(
+        files: &[FileToSeal],
+        detached: Option<&str>,
+        seal: impl FnOnce(&[pcem::attachment::File]) -> std::result::Result<(Zeroizing<String>, Vec<Vec<u8>>), pcem::Error>,
+    ) -> Result<(Self, Files)> {
         if files.iter().any(|file| !pcem::attachment::safe_filename(file.name)) {
             return Err("A file name cannot be sent. Rename the file and try again");
         }
@@ -34,7 +54,7 @@ impl Bundle {
             .zip(&mimes)
             .map(|(file, mime)| pcem::attachment::File { name: file.name, mime, data: file.data, spoiler: file.spoiler })
             .collect();
-        let (body, blobs) = pcem::attachment::seal(&channel.to_string(), &user.to_string(), caption, &plain)
+        let (body, blobs) = seal(&plain)
             .map_err(|error| match error {
                 pcem::Error::TooLong => "Encrypted files must total less than 500 MiB",
                 _ => "Cannot encrypt these files",
@@ -42,10 +62,19 @@ impl Bundle {
         let parsed = pcem::attachment::parse(&body).map_err(|_| "Cannot encrypt these files")?;
         let bundle = parsed.bundle.ok_or("Cannot encrypt these files")?;
         // Skip the plaintext copy entirely when the cache would reject it.
-        let sent = RecentSentBundles::fits(files.iter().map(|file| file.data.len()))
-            .then(|| files.iter().zip(mimes).map(|(file, mime)| SentFile::of(file, mime)).collect());
+        let own = detached.map(|text| FileToSeal {
+            name: pcem::attachment::DETACHED_NAME,
+            mime: pcem::attachment::DETACHED_MIME,
+            data: text.as_bytes(),
+            spoiler: false,
+        });
+        let sent = RecentSentBundles::fits(files.iter().chain(&own).map(|file| file.data.len())).then(|| {
+            let own = own.iter().map(|text| SentFile::of(text, text.mime.to_owned()));
+            files.iter().zip(mimes).map(|(file, mime)| SentFile::of(file, mime)).chain(own).collect()
+        });
         let sealed = blobs.into_iter().enumerate().map(|(index, blob)| (bundle.filename(index), blob)).collect();
-        Ok((Self { body, id: bundle.id(), root: bundle.root_hash(), sent }, sealed))
+        let text = detached.filter(|_| files.is_empty()).map(|text| Zeroizing::new(text.to_owned()));
+        Ok((Self { body, id: bundle.id(), root: bundle.root_hash(), sent, text }, sealed))
     }
 
     /// The same files with the text `caption`. None if it cannot be sent.
@@ -131,14 +160,14 @@ impl Shared {
     /// cannot be sent: the host then has it sealed whole.
     pub(crate) fn finish_files(&self, user: u64, channel: u64, number: u64, text: &str) -> Option<String> {
         let bundle = self.shelf().take(user, channel, number)?.with_text(text)?;
-        let envelope = self.check_destination(user, channel).and_then(|target| self.seal_bundle(target, text, bundle)).ok()?;
+        let envelope = self.check_destination(user, channel).and_then(|target| self.seal_bundle(&target, text, bundle)).ok()?;
         // Why it could not be sent is said by the sealer asked next.
         self.sent(user, channel, Ok(envelope))
     }
 
     /// Seals the body of a message whose text is `text` and whose files are
     /// `bundle`, and keeps the copies for its row.
-    pub(crate) fn seal_bundle(&self, destination: Destination, text: &str, bundle: Bundle) -> Result<String> {
+    pub(crate) fn seal_bundle(&self, destination: &Destination, text: &str, bundle: Bundle) -> Result<String> {
         let channel = destination.channel;
         let (local, id) = (destination.user.to_string(), channel.to_string());
         let envelope = self.finish_send(destination, |account, members| {
@@ -150,13 +179,54 @@ impl Shared {
                 .unwrap_or_default();
             account.seal_body(&id, &bundle.body, &mentioned)
         })?;
+        self.keep_sent(channel, bundle);
+        Ok(envelope)
+    }
+
+    /// Keeps what the sender's own row and its editor show of a message just
+    /// sealed for `channel`.
+    pub(crate) fn keep_sent(&self, channel: u64, bundle: Bundle) {
         if let Some(sent) = bundle.sent {
             self.recent_sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(channel, bundle.id, bundle.root, sent);
         }
-        Ok(envelope)
+        if let Some(text) = bundle.text {
+            self.long_texts.lock().unwrap_or_else(PoisonError::into_inner).put(bundle.root, text);
+        }
+    }
+}
+
+/// The most texts sent as files that are kept.
+const MOST_TEXTS: usize = 64;
+
+/// The texts of the account's own messages that were sent as files, by their
+/// bundle's commitment. A message's editor opens at once, with what its
+/// envelope holds or this.
+#[derive(Default)]
+pub(crate) struct LongTexts(VecDeque<([u8; 32], Zeroizing<String>)>);
+
+impl LongTexts {
+    /// Keeps `text`, unless a row would not show all of it: its editor would
+    /// not either.
+    pub(crate) fn put(&mut self, root: [u8; 32], text: Zeroizing<String>) {
+        self.0.retain(|(kept, _)| *kept != root);
+        if text.len() > MAX_SHOWN_TEXT {
+            return;
+        }
+        while self.0.len() >= MOST_TEXTS {
+            self.0.pop_front();
+        }
+        self.0.push_back((root, text));
+    }
+
+    pub(crate) fn get(&self, root: [u8; 32]) -> Option<String> {
+        self.0.iter().find(|(kept, _)| *kept == root).map(|(_, text)| text.to_string())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -195,6 +265,37 @@ mod tests {
         }
         let long = "x".repeat(pcem::MAX_TEXT + 1);
         assert!(seal("").0.with_text(&long).is_none());
+    }
+
+    #[test]
+    fn a_long_text_is_kept_for_its_row_and_its_editor() {
+        let file = FileToSeal { name: "a.txt", mime: "text/plain", data: b"hello", spoiler: false };
+        let (alone, files) = Bundle::seal_detached(USER, CHANNEL, "a long text", &[]).unwrap();
+        assert_eq!((files.len(), alone.text.as_ref().unwrap().as_str()), (1, "a long text"));
+        let (beside, files) = Bundle::seal_detached(USER, CHANNEL, "a long text", &[file]).unwrap();
+        assert!(beside.text.is_none(), "it cannot be edited");
+        let content = pcem::attachment::parse(&beside.body).unwrap();
+        assert_eq!((content.detached, files[1].0.clone()), (Some(1), content.bundle.unwrap().filename(1)));
+        let sent = beside.sent.unwrap();
+        assert_eq!(sent.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["a.txt", "message.txt"]);
+        let mut cache = RecentSentBundles::default();
+        cache.insert(CHANNEL, beside.id, beside.root, sent);
+        let kept = cache.get(CHANNEL, beside.id, beside.root).unwrap();
+        assert_eq!(forward::detached_text(&kept[1]), Some("a long text"));
+        assert_eq!(forward::detached_text(&kept[0]), None);
+        let mut texts = LongTexts::default();
+        texts.put(alone.root, alone.text.unwrap());
+        assert_eq!(texts.get(alone.root).as_deref(), Some("a long text"));
+        assert_eq!(texts.get(beside.root), None);
+        // One a row cuts would lose its end in an edit.
+        texts.put([1; 32], Zeroizing::new("x".repeat(MAX_SHOWN_TEXT + 1)));
+        assert_eq!(texts.get([1; 32]), None);
+        for index in 0..MOST_TEXTS {
+            texts.put([index as u8 + 2; 32], Zeroizing::new(String::new()));
+        }
+        assert_eq!((texts.0.len(), texts.get(alone.root)), (MOST_TEXTS, None));
+        texts.clear();
+        assert!(texts.0.is_empty());
     }
 
     #[test]

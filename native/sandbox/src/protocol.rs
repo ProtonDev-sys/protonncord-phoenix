@@ -25,6 +25,8 @@ pub mod plugin {
     pub const FORWARD: u16 = 19;
     /// A notification's account, channel, message, author and envelope.
     pub const NOTIFICATION_PREVIEW: u16 = 20;
+    /// Sealing an edit that changes its message's files.
+    pub const SEAL_EDIT: u16 = 21;
     pub const TRANSLATE: u16 = 17;
     /// Whether the thread that is waiting on a dialog still wants it.
     pub const ACTIVE: u16 = 18;
@@ -110,6 +112,7 @@ pub mod host {
     pub const MESSAGING_POST_AS: u16 = 98;
     pub const MESSAGING_ATTACHMENTS: u16 = 99;
     pub const MESSAGING_SET_FILE_PREPARER: u16 = 106;
+    pub const MESSAGING_SET_EDIT_SEALER: u16 = 107;
 
     pub const QUESTS_HIDE_BAR: u16 = 100;
     pub const QUESTS_ACCOUNT: u16 = 101;

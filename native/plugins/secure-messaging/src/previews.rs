@@ -59,7 +59,8 @@ impl Keys {
         }
         let content = pcem::attachment::parse(&plain).ok()?;
         if content.detached.is_some() {
-            return None;
+            // Its text is in a file nobody waits for here.
+            return Some("Encrypted message".into());
         }
         let text = zeroize::Zeroizing::new(files::with_stickers(content.text, &content.stickers));
         if text.trim().is_empty() && content.bundle.is_some() {
@@ -213,7 +214,7 @@ mod tests {
         assert_eq!(preview(&bare).as_deref(), Some("Encrypted attachment"));
         let parts: serde_json::Value = serde_json::from_str(&descriptor[6..]).unwrap();
         let detached = format!("PCET1:{}", serde_json::json!([parts[1], 0]));
-        assert_eq!(preview(&detached), None);
+        assert_eq!(preview(&detached).as_deref(), Some("Encrypted message"));
         assert_eq!(preview("PCEA2:broken"), None);
         assert_eq!(preview("Please hide ||this spoiler||"), None);
     }

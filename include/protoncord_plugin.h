@@ -501,6 +501,14 @@ typedef struct pc_messaging_api_v1 {
      * sealer whole. Only the plugin that holds the file sealer may. Pass
      * NULL for both to clear. */
     pc_status (PC_CALL *set_file_preparer)(void *context, void *prepare, void *finish, void *user);
+    /* Registers what seals an edit that changes the files of its message
+     * (SealEditFn in the Rust SDK): asked for an edit that the editor's
+     * sealing hook returned 0 for. It is given the account, channel, message
+     * and new text and answers as a file sealer does, and the message then
+     * has exactly those files, or none. A text too long for an envelope can
+     * so become a file, and one that fits again none. Only the plugin that
+     * holds the editor may. Pass NULL to clear. */
+    pc_status (PC_CALL *set_edit_sealer)(void *context, void *seal, void *user);
 } pc_messaging_api_v1;
 
 #define PC_MAX_OPENED_PREFIX (1u << 20)
@@ -1792,7 +1800,8 @@ static_assert(offsetof(pc_messaging_api_v1, open_sealed) == 160, "unexpected mes
 static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 240, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
@@ -1859,7 +1868,8 @@ _Static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layo
 _Static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
 _Static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
 _Static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
-_Static_assert(sizeof(pc_messaging_api_v1) == 240, "unexpected pc_messaging_api_v1 layout");
+_Static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+_Static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 _Static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 _Static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 _Static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

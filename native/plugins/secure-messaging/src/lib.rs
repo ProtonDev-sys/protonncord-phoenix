@@ -500,7 +500,7 @@ impl Account {
         }
         let envelope = pcem::encrypt(&self.state.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter)
             .map_err(|error| if error == pcem::Error::TooLong {
-                "Encrypted message exceeds Discord's 2,000-character limit. Shorten the text or select fewer recipients"
+                TOO_LONG
             } else {
                 "Secure Messaging could not encrypt this message"
             })?;
@@ -516,6 +516,30 @@ impl Account {
         channel: &str,
         original: &DiscordMessage,
         text: &str,
+        group_membership: impl FnOnce() -> Result<Snapshot>,
+    ) -> Result<String> {
+        self.seal_edit_as(channel, original, text, None, group_membership)
+    }
+
+    /// As `seal_edit`, for a message that is nothing but its text: `body`
+    /// becomes all of it, whichever of the two holds the text in a file.
+    fn reseal_edit(
+        &mut self,
+        channel: &str,
+        original: &DiscordMessage,
+        text: &str,
+        body: &str,
+        group_membership: impl FnOnce() -> Result<Snapshot>,
+    ) -> Result<String> {
+        self.seal_edit_as(channel, original, text, Some(body), group_membership)
+    }
+
+    fn seal_edit_as(
+        &mut self,
+        channel: &str,
+        original: &DiscordMessage,
+        text: &str,
+        whole: Option<&str>,
         group_membership: impl FnOnce() -> Result<Snapshot>,
     ) -> Result<String> {
         const UNREADABLE: &str = "This message could not be authenticated, so it cannot be edited";
@@ -535,22 +559,24 @@ impl Account {
             return Err("Messages sent from ProtonnCord Mobile cannot be edited on desktop");
         }
         let content = pcem::attachment::parse(&plain).map_err(|_| UNREADABLE)?;
-        if content.detached.is_some() {
-            return Err("Long encrypted messages cannot be edited");
+        let only_text = content.stickers.is_empty()
+            && content.bundle.as_ref().is_none_or(|bundle| content.detached.is_some() && bundle.count() == 1);
+        match whole {
+            None if content.detached.is_some() => return Err(LONG_TEXT),
+            Some(_) if !only_text => return Err("Text this long cannot be edited in a message with files"),
+            _ => {}
         }
         if content.bundle.as_ref().map_or(0, |bundle| bundle.count()) != original.attachments.len() {
             return Err("The encrypted attachments of this message changed, so it cannot be edited");
         }
-        if text.is_empty() && content.bundle.is_none() && content.stickers.is_empty() {
+        if text.is_empty() && only_text {
             return Err("An encrypted message cannot be edited to be empty");
         }
-        let body = pcem::attachment::retext(&plain, text).map_err(|error| {
-            if error == pcem::Error::TooLong {
-                "Edited message exceeds Discord's 2,000-character limit"
-            } else {
-                UNREADABLE
-            }
-        })?;
+        let body = match whole {
+            Some(body) => zeroize::Zeroizing::new(body.to_owned()),
+            None => pcem::attachment::retext(&plain, text)
+                .map_err(|error| if error == pcem::Error::TooLong { TOO_LONG } else { UNREADABLE })?,
+        };
         self.check_membership(channel, group_membership)?;
         if !already_readable(&self.state, channel, &envelope) {
             return Err("Not everyone here could read this message before. Send a new one instead");
@@ -567,6 +593,15 @@ impl Account {
 /// Counters from here up belong to ProtonnCord Mobile, which shares the
 /// account's identity; the Electron client refuses to edit over them too.
 const MOBILE_COUNTERS: u64 = 1 << 52;
+
+/// Said when an envelope does not fit in a message. The text then goes as
+/// an encrypted file (`Shared::seal_files`), and this is only seen where
+/// that cannot be.
+const TOO_LONG: &str =
+    "Encrypted message exceeds Discord's 2,000-character limit. Shorten the text or select fewer recipients";
+/// Said when an edit keeps the files of a message whose text is one of
+/// them. `Shared::reseal_edit` replaces it.
+const LONG_TEXT: &str = "Long encrypted messages cannot be edited";
 
 struct Shared {
     host: Host,
@@ -601,6 +636,13 @@ struct Shared {
     attachment_cache: Mutex<AttachmentMetaCache>,
     /// Bounded zeroizing RAM cache of recently sent bundles for instant self-projection.
     recent_sent: Mutex<RecentSentBundles>,
+    /// Whether the host has files sealed here: a text too long for an
+    /// envelope is then sent as one.
+    seals_files: AtomicBool,
+    /// Whether the host has edits sealed here that change a message's files.
+    reseals_edits: AtomicBool,
+    /// The texts of the account's own messages that were sent as files.
+    long_texts: Mutex<prepared::LongTexts>,
     /// The sealed files of messages that are still being written.
     prepared: Mutex<prepared::Shelf>,
     /// The message whose editor opened last, as the server has it.
@@ -790,6 +832,7 @@ impl Shared {
             *slot = None;
             self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.prepared.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.long_texts.lock().unwrap_or_else(PoisonError::into_inner).clear();
             *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = None;
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
             let opening = self.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -1190,10 +1233,10 @@ impl Shared {
 
     fn finish_send(
         &self,
-        destination: Destination,
+        destination: &Destination,
         seal: impl FnOnce(&mut Account, Option<Snapshot>) -> Result<String>,
     ) -> Result<String> {
-        let Destination { user, channel, .. } = destination;
+        let Destination { user, channel, .. } = *destination;
         // A slow Discord request must not prevent a key change from
         // being recorded. Recheck the selection under the send lock.
         let members = if destination.chat.snapshot.kind == Kind::GroupDm {
@@ -1207,7 +1250,7 @@ impl Shared {
         seal(account, members)
     }
 
-    fn seal(&self, destination: Destination, text: &str) -> Result<String> {
+    fn seal(&self, destination: &Destination, text: &str) -> Result<String> {
         let id = destination.channel.to_string();
         self.finish_send(destination, |account, members| {
             account.seal_composer_text(&id, text, || members.ok_or(NO_MEMBERS))
@@ -1400,17 +1443,18 @@ impl Shared {
             return Some(row_json(&text, Some(&text), None, 0));
         };
         // Just sealed here by the sender: served from RAM, with no round trip.
-        let local = if content.detached.is_none() {
-            self.recent_sent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(channel, bundle.id(), bundle.root_hash())
-                .filter(|files| files.len() == bundle.count())
-        } else {
-            None
-        };
-        if let Some(local_files) = local {
-            let text = files::with_stickers(content.text, &content.stickers);
+        let local = self
+            .recent_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(channel, bundle.id(), bundle.root_hash())
+            .filter(|files| files.len() == bundle.count());
+        if let Some(mut local_files) = local {
+            let text = match content.detached {
+                Some(index) => shown_text(forward::detached_text(&local_files.remove(index))?),
+                None => content.text,
+            };
+            let text = files::with_stickers(text, &content.stickers);
             return self.project_sent(channel, message_id, text, local_files);
         }
         // What the row's message has attached, as Phoenix holds it: nothing
@@ -1499,14 +1543,32 @@ impl Shared {
 
     /// Seals a message the user sends with attachments from Phoenix's
     /// composer: its text and files become one PCAF bundle whose descriptor
-    /// is the PCEM body, as the old client sends them.
-    fn seal_files(&self, destination: Destination, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
-        let (bundle, files) = prepared::Bundle::seal(destination.user, destination.channel, text, files)?;
+    /// is the PCEM body, as the old client sends them. A text that does not
+    /// fit in the envelope is one more file of the bundle, and so is that of
+    /// a message without files, which `encrypt` leaves to this. Both clients
+    /// show it as the message's text.
+    fn seal_files(&self, destination: &Destination, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
+        let (user, channel) = (destination.user, destination.channel);
+        if !files.is_empty() && text.encode_utf16().count() <= pcem::MAX_TEXT {
+            let (bundle, files) = prepared::Bundle::seal(user, channel, text, files)?;
+            match self.seal_bundle(destination, text, bundle) {
+                Err(TOO_LONG) => {}
+                sealed => return sealed.map(|envelope| SealedFiles { envelope, files }),
+            }
+        }
+        if files.len() >= pcem::attachment::MAX_FILES {
+            return Err("This text needs a file of its own, and a message holds 10. Shorten it or remove a file");
+        }
+        let (bundle, files) = prepared::Bundle::seal_detached(user, channel, text, files)?;
         Ok(SealedFiles { envelope: self.seal_bundle(destination, text, bundle)?, files })
     }
 
     fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
-        self.sent(user, channel, self.check_destination(user, channel).and_then(|target| self.seal(target, message)))
+        match self.check_destination(user, channel).and_then(|target| self.seal(&target, message)) {
+            // The host asks the file sealer next.
+            Err(TOO_LONG) if self.seals_files.load(Ordering::Acquire) => None,
+            result => self.sent(user, channel, result),
+        }
     }
 
     /// The text Phoenix's message editor starts with for `envelope`, which
@@ -1515,7 +1577,15 @@ impl Shared {
     /// the account lock. `None` leaves the envelope in the editor.
     fn editable(&self, user: u64, channel: u64, message: u64, envelope: &str) -> Option<String> {
         let state = self.keys.get(user)?;
-        let text = editable_text(&state, &user.to_string(), &channel.to_string(), message, envelope)?;
+        let content = editable_content(&state, &user.to_string(), &channel.to_string(), message, envelope)?;
+        let text = match (content.detached, &content.bundle) {
+            (None, _) => content.text,
+            // Known once its row was drawn, or since it was sent.
+            (Some(_), Some(bundle)) => {
+                self.long_texts.lock().unwrap_or_else(PoisonError::into_inner).get(bundle.root_hash())?
+            }
+            (Some(_), None) => return None,
+        };
         let shared = self.this.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let envelope = envelope.to_owned();
         let _ = std::thread::Builder::new().name("secure-messaging-edit".into()).spawn(move || {
@@ -1576,27 +1646,55 @@ impl Shared {
     /// The envelope that replaces message `message` of `channel` when the user
     /// saves `text` in Phoenix's message editor.
     fn edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Option<String> {
-        self.sent(user, channel, self.seal_edit(user, channel, message, text))
+        match self.seal_edit(user, channel, message, text) {
+            // The host asks for it with other files next.
+            Err(TOO_LONG | LONG_TEXT) if self.reseals_edits.load(Ordering::Acquire) => None,
+            result => self.sent(user, channel, result),
+        }
     }
 
-    fn seal_edit(
-        &self,
-        user: u64,
-        channel: u64,
-        message: u64,
-        text: &str,
-    ) -> Result<String> {
-        const MISSING: &str = "The message being edited could not be loaded";
-        let destination = self.check_destination(user, channel)?;
-        // The server's copy decides what is being edited: the files it holds
-        // and the counter a peer has already seen for this message.
-        let original = self
-            .expected_edit(user, channel, message)
+    /// The message being edited as the server has it, which decides what is
+    /// being edited: the files it holds and the counter a peer has already
+    /// seen for it.
+    fn original(&self, user: u64, channel: u64, message: u64) -> Result<DiscordMessage> {
+        self.expected_edit(user, channel, message)
             .or_else(|| self.server_copy(channel, message))
-            .ok_or(MISSING)?;
-        self.finish_send(destination, |account, members| {
+            .ok_or("The message being edited could not be loaded")
+    }
+
+    fn seal_edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Result<String> {
+        let destination = self.check_destination(user, channel)?;
+        let original = self.original(user, channel, message)?;
+        let sealed = self.finish_send(&destination, |account, members| {
             account.seal_edit(&channel.to_string(), &original, text, || members.ok_or(NO_MEMBERS))
-        })
+        });
+        if let Err(TOO_LONG | LONG_TEXT) = sealed {
+            // `reseal_edit` is asked at once.
+            let editing = Editing { user, channel, message: original, at: Instant::now() };
+            *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = Some(editing);
+        }
+        sealed
+    }
+
+    /// The edit of a message that is nothing but its text, which was too
+    /// long for its envelope or is now: the message is sealed anew, with the
+    /// text in the envelope if it fits there and in a file otherwise.
+    fn reseal_edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Result<SealedFiles> {
+        let destination = self.check_destination(user, channel)?;
+        let original = self.original(user, channel, message)?;
+        let seal = |body: &str| {
+            self.finish_send(&destination, |account, members| {
+                account.reseal_edit(&channel.to_string(), &original, text, body, || members.ok_or(NO_MEMBERS))
+            })
+        };
+        match seal(&zeroize::Zeroizing::new(pcem::attachment::escape_text(text))) {
+            Err(TOO_LONG) => {}
+            sealed => return sealed.map(|envelope| SealedFiles { envelope, files: Vec::new() }),
+        }
+        let (bundle, files) = prepared::Bundle::seal_detached(user, channel, text, &[])?;
+        let envelope = seal(&bundle.body)?;
+        self.keep_sent(channel, bundle);
+        Ok(SealedFiles { envelope, files })
     }
 
     /// Follows the account that is signed in, and the open lock menu's
@@ -1819,7 +1917,22 @@ fn already_readable(state: &State, channel: &str, envelope: &pcem::Envelope) -> 
 /// envelope `wire`, as the user wrote it: without the placeholders its files
 /// and stickers are drawn with. None for a message `Account::seal_edit` would
 /// refuse to change, so the editor never offers text that cannot be saved.
+#[cfg(test)]
 fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: &str) -> Option<String> {
+    editable_content(state, local, channel, message, wire)
+        .filter(|content| content.detached.is_none())
+        .map(|content| content.text)
+}
+
+/// As `editable_text`, of a message whose text may be in a file: the one
+/// file of its bundle, as an edit replaces it whole.
+fn editable_content(
+    state: &State,
+    local: &str,
+    channel: &str,
+    message: u64,
+    wire: &str,
+) -> Option<pcem::attachment::Content> {
     let envelope = state.parse(wire, channel, local).ok()?;
     if envelope.counter() >= MOBILE_COUNTERS || state.next_counter().ok()? <= envelope.counter() {
         return None;
@@ -1838,7 +1951,8 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
     }
     let plain = state.open_message(local, &input, &envelope).ok()?;
     let content = pcem::attachment::parse(&plain).ok()?;
-    content.detached.is_none().then_some(content.text)
+    let alone = content.stickers.is_empty() && content.bundle.as_ref().is_some_and(|bundle| bundle.count() == 1);
+    (content.detached.is_none() || alone).then_some(content)
 }
 
 /// The most of a detached message text drawn in chat. A row is laid out on
@@ -2695,6 +2809,9 @@ impl Plugin for SecureMessaging {
                 channels: Mutex::new(BTreeMap::new()),
                 attachment_cache: Mutex::new(AttachmentMetaCache::default()),
                 recent_sent: Mutex::new(RecentSentBundles::default()),
+                seals_files: AtomicBool::new(false),
+                reseals_edits: AtomicBool::new(false),
+                long_texts: Mutex::default(),
                 prepared: Default::default(),
                 editing: Default::default(),
                 files: Mutex::new(files::FileJobs::default()),
@@ -2738,16 +2855,17 @@ impl Plugin for SecureMessaging {
         }
         self.shared.register_previews();
         let sealing = Arc::downgrade(&self.shared);
-        if self
+        let seals_files = self
             .shared
             .messaging
             .set_file_sealer(move |user, channel, text, files| {
                 let shared = sealing.upgrade()?;
-                let result = shared.check_destination(user, channel).and_then(|target| shared.seal_files(target, text, files));
+                let result = shared.check_destination(user, channel).and_then(|target| shared.seal_files(&target, text, files));
                 shared.sent(user, channel, result)
             })
-            .is_err()
-        {
+            .is_ok();
+        self.shared.seals_files.store(seals_files, Ordering::Release);
+        if !seals_files {
             self.shared.host.log(
                 LogLevel::WARN,
                 "This ProtonnCord cannot send attachments in protected conversations",
@@ -2775,7 +2893,8 @@ impl Plugin for SecureMessaging {
                 "This ProtonnCord cannot forward messages into protected conversations",
             );
         }
-        let (opening, editing) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
+        let (opening, editing, resealing) =
+            (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
         if self
             .shared
             .messaging
@@ -2794,6 +2913,11 @@ impl Plugin for SecureMessaging {
                 "This ProtonnCord cannot edit messages in protected conversations",
             );
         }
+        let reseals_edits = self.shared.messaging.set_edit_sealer(move |user, channel, message, text| {
+            let shared = resealing.upgrade()?;
+            shared.sent(user, channel, shared.reseal_edit(user, channel, message, text))
+        });
+        self.shared.reseals_edits.store(reseals_edits.is_ok(), Ordering::Release);
         *self
             .shared
             .this
@@ -2838,6 +2962,7 @@ impl Plugin for SecureMessaging {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.shared.prepared.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.shared.long_texts.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *self.shared.editing.lock().unwrap_or_else(PoisonError::into_inner) = None;
         // The host forgets every row of a plugin that stops.
         let _ = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner).clear();

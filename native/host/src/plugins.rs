@@ -598,6 +598,7 @@ impl PluginContext {
                 post_as: messaging::post_as,
                 attachments: messaging::attachments,
                 set_file_preparer: messaging::set_file_preparer,
+                set_edit_sealer: messaging::set_edit_sealer,
             },
             translation: TranslationApiV1 {
                 struct_size: size_of::<TranslationApiV1>() as u32,

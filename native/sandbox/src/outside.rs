@@ -827,6 +827,14 @@ impl Inner {
                     (table.set_forwarder)(table.context, set.then_some(remote_forward as ForwardFn), user)
                 }));
             }
+            host::MESSAGING_SET_EDIT_SEALER => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_edit_sealer)(table.context, set.then_some(remote_seal_edit as SealEditFn), user)
+                }));
+            }
             host::MESSAGING_SET_FILE_PREPARER => {
                 let (prepare, finish, user) = (call.u64()?, call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
@@ -2688,6 +2696,34 @@ unsafe extern "C" fn remote_forward(
             }
             let Some(reply) = remote.ask(plugin::FORWARD, |request| {
                 request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(destination).str(source);
+            }) else {
+                return 0;
+            };
+            sealed_reply(&reply, names, blobs)
+        }
+    })
+}
+
+unsafe extern "C" fn remote_seal_edit(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    text: PcStr,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_forward`.
+        unsafe {
+            let (Some(remote), Ok(text)) = (remote(user), text.as_str()) else {
+                return 0;
+            };
+            if names.is_null() || blobs.is_null() {
+                return 0;
+            }
+            let Some(reply) = remote.ask(plugin::SEAL_EDIT, |request| {
+                request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(channel).u64(message).str(text);
             }) else {
                 return 0;
             };

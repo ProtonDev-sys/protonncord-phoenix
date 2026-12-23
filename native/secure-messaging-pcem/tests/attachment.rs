@@ -88,6 +88,34 @@ fn complete_bundles_commit_to_order_context_and_metadata() {
 }
 
 #[test]
+fn a_text_too_long_for_its_envelope_is_the_last_file_of_the_bundle() {
+    let photo = File { name: "photo.png", mime: "image/png", data: b"synthetic payload", spoiler: true };
+    // Longer than a message, and text that would be markup elsewhere.
+    let text = "PCEA2:[\"\u{1f512}\n".repeat(1000);
+    for files in [&[][..], &[photo]] {
+        let (secret, blobs) = attachment::seal_detached(CHANNEL, AUTHOR, &text, files).unwrap();
+        assert_eq!(blobs.len(), files.len() + 1);
+        // As the Electron client writes one, and reads: it refuses any other
+        // spelling of the same.
+        let payload: Value = serde_json::from_str(secret.strip_prefix("PCET1:").unwrap()).unwrap();
+        assert_eq!(payload.to_string(), secret[6..]);
+        assert_eq!((payload.as_array().unwrap().len(), &payload[0][2], &payload[1]), (2, &json!(blobs.len()), &json!(files.len())));
+        assert!(secret.len() < 200, "{}", secret.len());
+        let content = attachment::parse(&secret).unwrap();
+        assert_eq!((content.text.as_str(), content.detached), ("", Some(files.len())));
+        let opened = content.bundle.unwrap().open(CHANNEL, AUTHOR, &blobs).unwrap();
+        let own = opened.last().unwrap();
+        assert_eq!((own.name.as_str(), own.mime.as_str(), own.spoiler), ("message.txt", attachment::DETACHED_MIME, false));
+        assert!(own.width.is_none() && own.description.is_none());
+        assert_eq!(own.data.as_slice(), text.as_bytes());
+        assert!(opened.iter().zip(files).all(|(plain, input)| plain.name == input.name && **plain.data == *input.data));
+    }
+    assert!(attachment::seal_detached(CHANNEL, AUTHOR, "", &[]).is_err());
+    assert!(attachment::seal_detached(CHANNEL, AUTHOR, "text", &[photo; 10]).is_err(), "a message holds ten files");
+    assert!(attachment::seal_detached(CHANNEL, AUTHOR, "text", &[photo; 9]).is_ok());
+}
+
+#[test]
 fn manifest_legacy_detached_and_reserved_content() {
     let file = File {
         name: "message.txt",
