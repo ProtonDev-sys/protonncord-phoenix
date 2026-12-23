@@ -122,7 +122,7 @@ impl With {
         }
         phoenix::fresh_start(&data);
         let child = Command::new(files::phoenix()?)
-            .args(["--multi-instance", "--no-tray"])
+            .args(phoenix::ARGUMENTS)
             .env(phoenix::DATA_DIR, data)
             .env(phoenix::OLD_CLIENT_DIR, phoenix::no_old_client()?)
             .stdout(Stdio::null())
