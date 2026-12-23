@@ -114,6 +114,10 @@ fn settings(items: &serde_json::Value) -> Vec<String> {
     items.as_array().into_iter().flatten().filter_map(row).collect()
 }
 
+/// Rows that are there for what the plugin finds as it runs, by how their
+/// IDs begin: no manifest can have them.
+const FOUND: &[&str] = &["activity.", "copy.", "link_previews:", "previews:"];
+
 /// How the page `plugin` shows when it first runs differs from the one its
 /// manifest declares, which is shown until it has run.
 fn drift(home: &Path, (folder, id, name): &(String, String, String)) -> Option<String> {
@@ -122,7 +126,8 @@ fn drift(home: &Path, (folder, id, name): &(String, String, String)) -> Option<S
     let shown = settings(&read(home.join("data").join(".pages").join(format!("{id}.json")))?["items"]);
     let declared = settings(&manifest["settings"]["items"]);
     let only = |these: &[String], those: &[String], what: &str| {
-        these.iter().filter(|row| !those.contains(row)).map(|row| format!("\n  {what} {row}")).collect::<String>()
+        let found = |row: &String| FOUND.iter().any(|start| row.contains(&format!("\"id\":\"{start}")));
+        these.iter().filter(|row| !those.contains(row) && !found(row)).map(|row| format!("\n  {what} {row}")).collect::<String>()
     };
     let rows = only(&declared, &shown, "declares") + &only(&shown, &declared, "shows");
     (!rows.is_empty()).then(|| format!("{name}'s manifest is not its page:{rows}"))
