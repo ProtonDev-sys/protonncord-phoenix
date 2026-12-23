@@ -62,7 +62,14 @@ pub fn without(features: &[&str]) -> Result {
 }
 
 fn leave_out(plugins: &[(String, String, String)], features: &str) -> Result {
-    let home = files::test_home("without")?;
+    // The plugins' processes of the run before may be a moment in ending.
+    let ended = Instant::now() + Duration::from_secs(30);
+    let home = loop {
+        match files::test_home("without") {
+            Err(_) if Instant::now() < ended => thread::sleep(Duration::from_secs(1)),
+            home => break home?,
+        }
+    };
     for (folder, ..) in plugins {
         catalogue::install_approved(&home, folder)?;
     }
