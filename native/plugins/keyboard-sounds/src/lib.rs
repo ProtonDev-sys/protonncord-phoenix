@@ -3,23 +3,31 @@
 //!
 //! The plugin hands the pack's clips to the host as key sounds, and the
 //! host plays one for each key pressed: the plugin is never told of keys.
-//! The packs are Equicord's own, fetched from its Equibored repository.
+//! The packs are Equicord's own, fetched once from its Equibored repository.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, SOUND_KEY_ARROW, SOUND_KEY_BACKSPACE, SOUND_KEY_CAPS_LOCK, SOUND_KEY_ENTER,
     SOUND_KEY_OTHER, Status, TaskHandle, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::sounds::{Clips, percent};
+use protonncord_plugin_kit::{
+    soon::Soon,
+    sounds::{Clips, percent},
+};
 use std::{
     ffi::c_void,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
-    Opt::switch("osu", "osu!, not Opera GX", "", false),
+    // The ID is from when it was a switch.
+    Opt::choice("osu", "Sounds", "", &["Opera GX", "osu!"], "Opera GX"),
+    Opt::slider("volume", "Volume", (0.0, 100.0, 1.0), "%", "100"),
 ];
+
+/// How long after a pack could not be fetched it is tried again.
+const AGAIN: Duration = Duration::from_secs(60);
 
 /// Each pack's clips under Equibored's sounds, by the keys they play for.
 /// Opera GX has none for Caps Lock or the arrows, so those keys are silent
@@ -49,17 +57,19 @@ struct Shared {
     host: Host,
     options: Options,
     clips: Clips,
-    /// Keeps two loads from adding their sounds at once.
-    loading: Mutex<()>,
+    /// Keeps two loads from adding their sounds at once. Whether the page
+    /// says that the last could not fetch its pack.
+    loading: Mutex<bool>,
+    again: Soon,
 }
 
 impl Shared {
     /// Gives the host the chosen pack's sounds at the chosen volume, in
-    /// place of any it had.
-    fn load(&self) {
-        let _loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
+    /// place of any it had. With `heard`, one plays, to say how it is.
+    fn load(self: &Arc<Self>, heard: bool) {
+        let mut told = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(sound) = self.host.sound() else { return };
-        let osu = self.options.on("osu");
+        let osu = self.options.text("osu") == "osu!";
         let volume = percent(&self.options.text("volume"), 100);
         let mut fetched = Vec::new();
         for (kind, path) in pack(osu) {
@@ -67,9 +77,16 @@ impl Shared {
                 Ok(clip) => fetched.push((*kind, clip)),
                 Err(why) => {
                     self.host.log(LogLevel::WARN, &format!("the pack is not complete: {why}"));
+                    *told = true;
+                    self.options.set_notice("The sounds could not be downloaded. Trying again every minute.");
+                    let shared = Arc::clone(self);
+                    self.again.ask(move || shared.load(false));
                     return;
                 }
             }
+        }
+        if std::mem::take(&mut *told) {
+            self.options.set_notice("");
         }
         let _ = sound.clear_key_sounds();
         for (kind, clip) in &fetched {
@@ -77,13 +94,16 @@ impl Shared {
                 self.host.log(LogLevel::WARN, &format!("a key sound was not taken: status {status}"));
             }
         }
+        if heard && let Some((_, clip)) = fetched.first() {
+            let _ = sound.play(clip, volume, 0);
+        }
         let name = if osu { "osu!" } else { "Opera GX" };
         self.host.log(LogLevel::INFO, &format!("{name} key sounds are on at {volume}%"));
     }
 
-    fn reload(self: &Arc<Self>) {
+    fn reload(self: &Arc<Self>, heard: bool) {
         let shared = Arc::clone(self);
-        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.load())).map(TaskHandle::detach);
+        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.load(heard))).map(TaskHandle::detach);
     }
 }
 
@@ -98,7 +118,8 @@ impl Plugin for KeyboardSounds {
                 host,
                 options: Options::load(host, OPTIONS)?,
                 clips: Clips::new(host),
-                loading: Mutex::new(()),
+                loading: Mutex::new(false),
+                again: Soon::new(host, AGAIN),
             }),
         })
     }
@@ -110,7 +131,7 @@ impl Plugin for KeyboardSounds {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains settings events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        shared.reload();
+        shared.reload(false);
         Ok(())
     }
 
@@ -130,7 +151,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         if let Ok(id) = unsafe { id.as_str() }
             && shared.options.handle(id, value).unwrap_or(false)
         {
-            shared.reload();
+            shared.reload(true);
         }
     });
 }

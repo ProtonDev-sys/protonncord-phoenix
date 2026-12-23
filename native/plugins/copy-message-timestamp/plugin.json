@@ -15,11 +15,10 @@
     "title": "CopyMessageTimestamp",
     "description": "Copy when a message was sent, as a timestamp everyone sees in their own time.",
     "items": [
-      {"kind": "section", "title": "Menu items"},
-      {"kind": "switch", "id": "full", "title": "Date and time", "subtitle": "4 December 2026 21:30", "checked": true},
-      {"kind": "switch", "id": "relative", "title": "Relative", "subtitle": "2 hours ago", "checked": true},
-      {"kind": "switch", "id": "date", "title": "Date", "subtitle": "04/12/2026", "checked": false},
-      {"kind": "switch", "id": "time", "title": "Time", "subtitle": "21:30", "checked": false}
+      {"kind": "switch", "id": "full", "title": "Copy Timestamp", "subtitle": "4 December 2026 21:30", "checked": true},
+      {"kind": "switch", "id": "relative", "title": "Copy Relative Timestamp", "subtitle": "2 hours ago", "checked": true},
+      {"kind": "switch", "id": "date", "title": "Copy Date", "subtitle": "04/12/2026", "checked": false},
+      {"kind": "switch", "id": "time", "title": "Copy Time", "subtitle": "21:30", "checked": false}
     ]
   }
 }

@@ -8,16 +8,17 @@
   "enabled": false,
   "capabilities": ["presence", "events", "settings", "storage", "tasks"],
   "permissions": { "discord": ["requests"], "messages": ["read"] },
-  "description": "Adds an activity to your profile counting the messages you send.",
+  "description": "Counts the messages you send in an activity, while Activity Privacy shares it.",
   "authors": ["ProtonnCord"],
   "tags": ["Utility"],
   "settings": {
     "title": "RpcStats",
-    "description": "Adds an activity to your profile counting the messages you send.",
+    "description": "Counts the messages you send in an activity, while Activity Privacy shares it.",
     "items": [
-      {"kind": "switch", "id": "on", "title": "Show the activity", "subtitle": "While Activity Privacy shares your activity", "checked": true},
       {"kind": "input", "id": "title", "title": "Title", "value": "RPCStats"},
-      {"kind": "switch", "id": "all_time", "title": "Count all time, not today", "checked": false}
+      {"kind": "choice", "id": "all_time", "title": "Count", "options": ["Today", "All time"], "chosen": 0},
+      {"kind": "section", "title": "Sent so far"},
+      {"kind": "button", "id": "reset", "title": "0 today, 0 in all", "label": "Reset"}
     ]
   }
 }

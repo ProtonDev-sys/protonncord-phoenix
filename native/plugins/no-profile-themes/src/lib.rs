@@ -8,12 +8,14 @@ const DESCRIPTION: &str = "Show other people's profiles without their Nitro them
 /// The hook's answer: no theme colours.
 const NO_THEME: &str = r#"{"theme":null}"#;
 
-/// Whether a profile, as Discord sent it, has theme colours to take away.
+/// Whether a profile, as Discord sent it, has theme colours to take away:
+/// its own, or those Phoenix makes of the avatar for Nitro without any.
 fn has_theme(json: &str) -> bool {
     let Ok(profile) = serde_json::from_str::<serde_json::Value>(json) else { return false };
-    ["user_profile", "guild_member_profile"]
-        .iter()
-        .any(|part| profile[part]["theme_colors"].as_array().is_some_and(|colors| !colors.is_empty()))
+    profile["premium_type"].as_u64().is_some_and(|kind| kind > 0)
+        || ["user_profile", "guild_member_profile"]
+            .iter()
+            .any(|part| profile[part]["theme_colors"].as_array().is_some_and(|colors| !colors.is_empty()))
 }
 
 struct NoProfileThemes {
@@ -51,7 +53,9 @@ mod tests {
     fn only_profiles_with_colours_are_changed() {
         assert!(has_theme(r#"{"user":{"id":"1"},"user_profile":{"bio":"","theme_colors":[1,2]}}"#));
         assert!(has_theme(r#"{"user_profile":{"theme_colors":null},"guild_member_profile":{"theme_colors":[3,4]}}"#));
-        assert!(!has_theme(r#"{"user_profile":{"bio":"hi","theme_colors":null}}"#));
+        // Nitro with no colours of its own.
+        assert!(has_theme(r#"{"user_profile":{"theme_colors":null},"premium_type":2}"#));
+        assert!(!has_theme(r#"{"user_profile":{"bio":"hi","theme_colors":null},"premium_type":0}"#));
         assert!(!has_theme(r#"{"user_profile":{"theme_colors":[]}}"#));
         assert!(!has_theme("not json"));
     }

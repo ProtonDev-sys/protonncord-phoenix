@@ -11,7 +11,7 @@ use protoncord_phoenix_api::{
 };
 use protonncord_plugin_kit::{
     authors::{Badge, Profiled, badges},
-    header::{Decoration, headed},
+    header::{Decoration, author_of},
 };
 use std::{
     collections::HashSet,
@@ -21,14 +21,15 @@ use std::{
 };
 
 const NAME: &str = "ShowBadgesInChat";
-const DESCRIPTION: &str = "Shows people's profile badges on their messages.";
+const DESCRIPTION: &str = "Shows people's badges on their messages once you have opened their profile.";
 /// How often authors without a profile yet are asked about again.
 const RECHECK: Duration = Duration::from_secs(3);
 /// The most badges one author line shows.
 const MOST: usize = 3;
+/// How many authors' badges are logged.
+const LOGGED: usize = 5;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Badges", "Shown once you have opened the person's profile"),
     Opt::switch("nitro", "Nitro", "", true),
     Opt::switch("boosting", "Server boosting", "", true),
     Opt::switch("other", "Other badges", "", true),
@@ -112,13 +113,14 @@ impl Plugin for ShowBadgesInChat {
         let logged = Mutex::new(HashSet::new());
         let decorating = Arc::clone(&seen);
         host.header()?.set(move |line| {
-            let line = headed(line.json)?;
-            let badges = decorating.get(profiles, line.message.author.id)?;
+            let author = author_of(line.json)?;
+            let badges = decorating.get(profiles, author)?;
             let tags = tags(&badges, &|kind| options.on(kind));
             if tags.is_empty() {
                 return None;
             }
-            if logged.lock().unwrap_or_else(PoisonError::into_inner).insert(line.message.author.id) {
+            let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+            if logged.len() < LOGGED && logged.insert(author) {
                 host.log(LogLevel::INFO, &format!("showed an author's badges \"{}\"", tags.join("\", \"")));
             }
             Decoration { tags, ..Decoration::default() }.answer()

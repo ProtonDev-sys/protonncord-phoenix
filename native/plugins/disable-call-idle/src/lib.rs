@@ -15,10 +15,7 @@ impl Plugin for DisableCallIdle {
 
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
-        settings.publish_page(
-            "DisableCallIdle",
-            "Discord no longer ends a DM call after you have been alone in it for a few minutes.",
-        )?;
+        settings.publish_page("DisableCallIdle", "Discord no longer ends a DM call you are left alone in.")?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_DISABLE_CALL_IDLE)
     }

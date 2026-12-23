@@ -154,7 +154,7 @@ pub(crate) fn open(id: &'static str) -> Result<(), String> {
     let synced = theme_edit::text_of(&manifest);
     let now = Instant::now();
     *lock() = Some(Editing { id, manifest, synced, picker: None, tab: 0, shown: now.checked_sub(SHOWN_EVERY).unwrap_or(now) });
-    super::slider::watch(slid);
+    super::slider::watch(super::slid);
     Ok(())
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn colour_at(manifest: &Map<String, Value>, path: &str) -> Option<u32
 
 /// A slider of the editor moved: `along` its track, and let go or not.
 /// Runs on Phoenix's UI thread.
-fn slid(key: &'static str, along: f32, done: bool) {
+pub(super) fn slid(key: &'static str, along: f32, done: bool) {
     // A press on a list that lies over a slider is the list's.
     if super::gpui::select_is_open() {
         return;

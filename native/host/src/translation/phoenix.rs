@@ -1716,8 +1716,12 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
         // Phoenix keeps an item's ID for good; by place, there are only as
         // many as the longest list of plugin items ever shown.
         let id = settings::intern(&format!("protoncord-menu-{place}"));
-        let (owner, menu, item_id, row) = (item.owner, item.menu, item.id, item.row);
+        let (owner, menu, item_id, row, listing) = (item.owner, item.menu, item.id, item.row, item.list);
         let on_click: OnClick = Box::new(move || {
+            if let Some(listing) = &listing {
+                menus::click_list(&item_id, listing);
+                return;
+            }
             match target.message.as_ref() {
                 Some(message) if row => crate::projection::click_row(message.channel_id, message.id, &item_id),
                 _ => menus::click(owner, menu, &item_id, &target),
@@ -1732,6 +1736,9 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
 /// Phoenix's icon for a plugin item's `MENU_ICON_*`: the one its own item
 /// of that kind has in this build's message menu (see `ICONS`).
 fn native_icon(icon: u32) -> Option<u16> {
+    if icon == menus::TICK {
+        return tick_icon();
+    }
     let index = usize::try_from(icon).ok()?.checked_sub(1)?;
     ICON_IDS.get()?.get(index).copied().flatten()
 }
@@ -1812,6 +1819,16 @@ fn translate_icon() -> Option<u16> {
             crate::log("translation", "INFO", &format!("Translate has no icon in its menu: icon {COPY_TEXT_ICON:#x} is {copy:?}"));
         }
         icon
+    })
+}
+
+/// Phoenix's tick, beside an item that is on: by its name, as
+/// [`translate_icon`].
+fn tick_icon() -> Option<u16> {
+    static ICON: OnceLock<Option<u16>> = OnceLock::new();
+    *ICON.get_or_init(|| {
+        let copy = crate::composer::icon_name(COPY_TEXT_ICON);
+        copy.filter(|name| name.starts_with("Copy")).and_then(|_| crate::composer::icon_id("CircleCheck"))
     })
 }
 

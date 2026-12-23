@@ -17,12 +17,14 @@ fn links(attachments: &[Attachment]) -> String {
 }
 
 /// The attachments as Markdown links, one per line. Brackets in a name
-/// would end the link's text early, so they are escaped.
+/// would end the link's text early, so they are escaped; a link without
+/// text is not one, so a file whose name is not known is a "file".
 fn markdown(attachments: &[Attachment]) -> String {
     attachments
         .iter()
         .map(|attachment| {
-            let name = attachment.filename.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
+            let name = if attachment.filename.is_empty() { "file" } else { &attachment.filename };
+            let name = name.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
             format!("[{name}]({})", attachment.url)
         })
         .collect::<Vec<_>>()
@@ -94,5 +96,6 @@ mod tests {
             markdown(&attachments),
             "[a.txt](https://cdn.discordapp.com/a.txt)\n[b \\[1\\].png](https://cdn.discordapp.com/b.png)"
         );
+        assert_eq!(markdown(&[attachment("", "https://cdn.discordapp.com/c")]), "[file](https://cdn.discordapp.com/c)");
     }
 }

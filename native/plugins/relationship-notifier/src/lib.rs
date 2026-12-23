@@ -3,7 +3,7 @@
 //! group DM is gone, and checks for those that went while Discord was
 //! closed when it connects again.
 //!
-//! What the account has is kept in the plugin's storage and compared with
+//! What each account has is kept in the plugin's storage and compared with
 //! what the host lists once Discord is ready. Phoenix does not say who
 //! ended a friendship or left a server, so changes the user made show too.
 
@@ -21,17 +21,22 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Notify when", ""),
-    Opt::switch("friends", "A friend is gone", "", true),
-    Opt::switch("requests", "A friend request is gone", "", true),
-    Opt::switch("servers", "You are no longer in a server", "", true),
-    Opt::switch("groups", "You are no longer in a group DM", "", true),
-    Opt::switch("offline", "While Discord was closed", "", true),
+    Opt::switch("friends", "Friends", "", true),
+    Opt::switch("requests", "Friend requests", "", true),
+    Opt::switch("servers", "Servers", "", true),
+    Opt::switch("groups", "Group DMs", "", true),
+    Opt::switch("offline", "Also while Discord was closed", "", true),
 ];
 
 const NAMESPACE: &str = "known";
+/// What an account has is under this and its ID; before two accounts were
+/// told apart it was under this alone.
+const KNOWN: &str = "known";
+const RECENT_KEY: &str = "recent";
 /// The most notices listed on the settings page.
 const RECENT: usize = 30;
+/// Between a notice's time and its text, as it is kept.
+const PARTED: &str = " · ";
 /// Past this many changes found at once, one notification sums them up.
 const AT_ONCE: usize = 3;
 
@@ -96,8 +101,35 @@ impl Known {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.friends.is_empty() && self.servers.is_empty() && self.groups.is_empty()
+    /// `now`, but with what this had of a kind of which nothing at all is
+    /// listed any more: a list that could not be read, not a friend, server
+    /// or group each gone at once.
+    fn or_unread(&self, now: Known) -> Known {
+        let read = |before: &BTreeMap<u64, String>, now: BTreeMap<u64, String>| {
+            if now.is_empty() && before.len() > AT_ONCE { before.clone() } else { now }
+        };
+        Known {
+            friends: read(&self.friends, now.friends),
+            requests: read(&self.requests, now.requests),
+            servers: read(&self.servers, now.servers),
+            groups: read(&self.groups, now.groups),
+        }
+    }
+
+    /// Whether this may be what the account that has `now` had: most of its
+    /// friends and servers still are.
+    fn is_of(&self, now: &Known) -> bool {
+        let both = || self.friends.keys().map(|id| now.friends.contains_key(id)).chain(self.servers.keys().map(|id| now.servers.contains_key(id)));
+        both().filter(|still| *still).count() * 2 > both().count()
+    }
+
+    /// What of this `id` is.
+    fn kind_of(&self, id: u64) -> Option<Gone> {
+        if self.friends.contains_key(&id) {
+            Some(Gone::Friend)
+        } else {
+            self.requests.contains_key(&id).then_some(Gone::Request)
+        }
     }
 
     /// What this had that `now` does not, with the names this knew.
@@ -143,8 +175,9 @@ impl Known {
 struct Shared {
     host: Host,
     options: Options,
-    /// What the account had when last seen; `None` before the first time.
-    known: Mutex<Option<Known>>,
+    /// The account whose lists the host has, and what it had when last
+    /// seen; `None` until Discord is ready.
+    known: Mutex<Option<(u64, Known)>>,
     /// The notices shown, newest last.
     recent: Mutex<VecDeque<String>>,
 }
@@ -166,52 +199,61 @@ impl Shared {
     fn event(&self, event: &Event<'_>) {
         let value: Value = serde_json::from_str(event.json).unwrap_or(Value::Null);
         match event.kind {
-            EVENT_READY => self.ready(),
+            EVENT_READY => self.ready(event.account),
             EVENT_RELATIONSHIP_REMOVE => {
                 let gone = match value["type"].as_i64() {
-                    Some(1) => Gone::Friend,
-                    Some(3) => Gone::Request,
-                    _ => return self.refresh(),
+                    Some(1) => Some(Gone::Friend),
+                    Some(3) => Some(Gone::Request),
+                    // A block, or a request of the account's own.
+                    Some(_) => None,
+                    None => self.with_known(event.account, |known| known.kind_of(event.user)).flatten(),
                 };
-                let name = self.name(event.user, event.text, gone);
-                self.tell(gone, &name, false);
-                self.refresh();
+                if let Some(gone) = gone {
+                    self.tell(gone, &self.name(event, event.user, gone), false);
+                }
+                self.refresh(event.account);
             }
             EVENT_GUILD_REMOVE => {
                 if value["unavailable"].as_bool() == Some(true) {
                     return;
                 }
-                let name = self.name(event.guild, event.text, Gone::Server);
-                self.tell(Gone::Server, &name, false);
-                self.refresh();
+                self.tell(Gone::Server, &self.name(event, event.guild, Gone::Server), false);
+                self.refresh(event.account);
             }
             EVENT_CHANNEL_DELETE if value["type"].as_i64() == Some(3) => {
-                let name = self.name(event.channel, event.text, Gone::Group);
-                self.tell(Gone::Group, &name, false);
-                self.refresh();
+                self.tell(Gone::Group, &self.name(event, event.channel, Gone::Group), false);
+                self.refresh(event.account);
             }
-            EVENT_RELATIONSHIP_ADD => self.refresh(),
+            EVENT_RELATIONSHIP_ADD => self.refresh(event.account),
             _ => {}
         }
     }
 
-    /// The name the event carries, or else the one kept.
-    fn name(&self, id: u64, text: &str, gone: Gone) -> String {
-        if !text.is_empty() {
-            return text.to_owned();
-        }
+    /// `read` of what is known, if it is of `account`.
+    fn with_known<T>(&self, account: u64, read: impl FnOnce(&Known) -> T) -> Option<T> {
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = known.as_ref().and_then(|known| match gone {
-            Gone::Friend => known.friends.get(&id),
-            Gone::Request => known.requests.get(&id),
-            Gone::Server => known.servers.get(&id),
-            Gone::Group => known.groups.get(&id),
+        known.as_ref().filter(|(of, _)| *of == account).map(|(_, known)| read(known))
+    }
+
+    /// The name the event carries, or else the one kept.
+    fn name(&self, event: &Event<'_>, id: u64, gone: Gone) -> String {
+        if !event.text.is_empty() {
+            return event.text.to_owned();
+        }
+        let kept = self.with_known(event.account, |known| {
+            let of = match gone {
+                Gone::Friend => &known.friends,
+                Gone::Request => &known.requests,
+                Gone::Server => &known.servers,
+                Gone::Group => &known.groups,
+            };
+            of.get(&id).cloned()
         });
-        kept.cloned().unwrap_or_else(|| format!("ID {id}"))
+        kept.flatten().unwrap_or_else(|| format!("ID {id}"))
     }
 
     /// Discord is ready: compares what was kept with what there is now.
-    fn ready(&self) {
+    fn ready(&self, account: u64) {
         let now = match self.now() {
             Ok(now) => now,
             Err(status) => return self.host.log(LogLevel::WARN, &format!("could not list the account's relationships: status {status}")),
@@ -220,17 +262,20 @@ impl Shared {
             LogLevel::INFO,
             &format!("knows {} friends, {} servers and {} group DMs", now.friends.len(), now.servers.len(), now.groups.len()),
         );
-        let before = self.known.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        // An account that seems to have nothing at all was not read right.
-        if let Some(before) = before.filter(|before| self.options.on("offline") && !(now.is_empty() && !before.is_empty())) {
-            let gone: Vec<_> = before.gone(&now).into_iter().filter(|(gone, _)| self.options.on(gone.option())).collect();
-            if !gone.is_empty() {
-                self.host.log(LogLevel::INFO, &format!("found {} changes while Discord was closed", gone.len()));
+        let before = match self.kept(account, &now) {
+            Ok(before) => before,
+            Err(status) => {
+                self.host.log(LogLevel::WARN, &format!("could not read what the account had: status {status}"));
+                None
             }
+        };
+        let Some(before) = before else { return self.keep(account, now) };
+        let now = before.or_unread(now);
+        let gone: Vec<_> = before.gone(&now).into_iter().filter(|(gone, _)| self.options.on(gone.option())).collect();
+        if self.options.on("offline") && !gone.is_empty() {
+            self.host.log(LogLevel::INFO, &format!("found {} changes while Discord was closed", gone.len()));
             if gone.len() > AT_ONCE {
-                for (kind, name) in &gone {
-                    self.remember(&kind.text(name));
-                }
+                self.remember(gone.iter().map(|(kind, name)| kind.text(name)).collect());
                 self.show_notification("While Discord was closed", &format!("{} friends, servers or groups are gone. See RelationshipNotifier's page.", gone.len()));
             } else {
                 for (kind, name) in gone {
@@ -238,26 +283,48 @@ impl Shared {
                 }
             }
         }
-        self.keep(now);
+        self.keep(account, now);
     }
 
-    /// Takes what there is now as known.
-    fn refresh(&self) {
-        if let Ok(now) = self.now() {
-            self.keep(now);
+    /// What `account` had when last seen. What was kept before accounts were
+    /// told apart is its own if most of it still is.
+    fn kept(&self, account: u64, now: &Known) -> Result<Option<Known>, Status> {
+        let read = self.host.storage()?.begin_read(NAMESPACE)?;
+        let of = |key: &str| Ok::<_, Status>(read.get(key)?.and_then(|bytes| Known::from_json(&bytes)));
+        match of(&format!("{KNOWN}.{account}"))? {
+            Some(known) => Ok(Some(known)),
+            None => Ok(of(KNOWN)?.filter(|known| known.is_of(now))),
         }
     }
 
-    fn keep(&self, now: Known) {
+    /// Takes what there is now as known, if the host's lists are of
+    /// `account`: they are of one of the accounts signed in.
+    fn refresh(&self, account: u64) {
+        if let Some(before) = self.with_known(account, Known::clone)
+            && let Ok(now) = self.now()
+        {
+            let now = before.or_unread(now);
+            if now != before {
+                self.keep(account, now);
+            }
+        }
+    }
+
+    fn keep(&self, account: u64, now: Known) {
         let saved = (|| {
-            let mut write = self.host.storage()?.begin_write(NAMESPACE)?;
-            write.put("known", now.to_json())?;
+            let storage = self.host.storage()?;
+            let old = storage.begin_read(NAMESPACE)?.get(KNOWN)?.and_then(|bytes| Known::from_json(&bytes));
+            let mut write = storage.begin_write(NAMESPACE)?;
+            write.put(format!("{KNOWN}.{account}"), now.to_json())?;
+            if old.is_some_and(|old| old.is_of(&now)) {
+                write.delete(KNOWN)?;
+            }
             write.commit()
         })();
         if let Err(status) = saved {
             self.host.log(LogLevel::WARN, &format!("could not keep what the account has: status {status}"));
         }
-        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((account, now));
         self.show();
     }
 
@@ -266,7 +333,7 @@ impl Shared {
             return;
         }
         let text = gone.text(name);
-        self.remember(&text);
+        self.remember(vec![text.clone()]);
         let title = if offline { format!("{} while Discord was closed", gone.title()) } else { gone.title().to_owned() };
         self.show_notification(&title, &text);
     }
@@ -277,9 +344,9 @@ impl Shared {
         }
     }
 
-    fn remember(&self, text: &str) {
+    fn remember(&self, texts: Vec<String>) {
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        recent.push_back(format!("{} · {text}", local_time()));
+        recent.extend(texts.into_iter().map(|text| format!("{}{PARTED}{text}", local_time())));
         while recent.len() > RECENT {
             recent.pop_front();
         }
@@ -294,28 +361,27 @@ impl Shared {
         drop(recent);
         let _ = (|| {
             let mut write = self.host.storage()?.begin_write(NAMESPACE)?;
-            write.put("recent", text)?;
+            write.put(RECENT_KEY, text)?;
             write.commit()
         })();
     }
 
     fn load(&self) -> Result<(), Status> {
         let read = self.host.storage()?.begin_read(NAMESPACE)?;
-        let known = read.get(b"known")?.and_then(|bytes| Known::from_json(&bytes));
         let recent: VecDeque<String> = read
-            .get(b"recent")?
+            .get(RECENT_KEY)?
             .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
             .unwrap_or_default()
             .into();
-        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = known;
         *self.recent.lock().unwrap_or_else(PoisonError::into_inner) = recent;
         Ok(())
     }
 
-    /// Lists what is watched and the newest notices under the options.
+    /// Lists the newest notices under the options, or what is watched
+    /// while there are none.
     fn show(&self) {
         let watched = match self.known.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            Some(known) => format!(
+            Some((_, known)) => format!(
                 "{} friends · {} servers · {} group DMs",
                 known.friends.len(),
                 known.servers.len(),
@@ -323,16 +389,15 @@ impl Shared {
             ),
             None => "Waiting for Discord to connect".to_owned(),
         };
-        let mut rows = vec![
-            Row::Section { title: "Watching".into(), subtitle: String::new() },
-            Row::Text { title: watched, subtitle: String::new() },
-            Row::Section { title: "Recent".into(), subtitle: String::new() },
-        ];
+        let mut rows = vec![Row::Section { title: "Recent".into(), subtitle: String::new() }];
         let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if recent.is_empty() {
-            rows.push(Row::Text { title: "Nothing is gone yet".into(), subtitle: String::new() });
+            rows.push(Row::Text { title: "Nothing is gone yet".into(), subtitle: watched });
         }
-        rows.extend(recent.iter().rev().map(|line| Row::Text { title: line.clone(), subtitle: String::new() }));
+        rows.extend(recent.iter().rev().map(|line| {
+            let (time, text) = line.split_once(PARTED).unwrap_or(("", line));
+            Row::Text { title: text.to_owned(), subtitle: time.to_owned() }
+        }));
         drop(recent);
         let _ = self.options.set_extra(rows);
     }
@@ -422,6 +487,27 @@ mod tests {
         assert!(now.gone(&now).is_empty());
         // Blocked users and DMs are not watched.
         assert!(!before.friends.contains_key(&5) && !before.groups.contains_key(&21));
+    }
+
+    #[test]
+    fn a_list_that_could_not_be_read_is_not_all_gone() {
+        let friends: Vec<Named> = (1..=5).map(|id| named(id, "Ann", 1)).collect();
+        let before = Known::from_lists(&friends, &[], &[named(10, "Tea Room", 0)]);
+        let now = before.or_unread(Known::from_lists(&[], &[], &[]));
+        assert_eq!(now.friends, before.friends);
+        // One server of one may well be gone.
+        assert_eq!(before.gone(&now), [(Gone::Server, "Tea Room".into())]);
+    }
+
+    #[test]
+    fn what_was_kept_for_nobody_goes_to_the_account_it_is_of() {
+        let kept = Known::from_lists(&[named(1, "Ann", 1), named(2, "Bob", 1)], &[], &[named(10, "Tea Room", 0)]);
+        let own = Known::from_lists(&[named(1, "Ann", 1)], &[], &[named(10, "Tea Room", 0), named(11, "New", 0)]);
+        let other = Known::from_lists(&[named(7, "Gil", 1), named(1, "Ann", 1)], &[], &[]);
+        assert!(kept.is_of(&own));
+        assert!(!kept.is_of(&other));
+        assert!(!Known::default().is_of(&own));
+        assert_eq!((kept.kind_of(2), kept.kind_of(10)), (Some(Gone::Friend), None));
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! AnonymiseFileNames: Vencord's plugin of the same name for Phoenix. The
-//! files you send get random names, a name of your choosing or the time
-//! they are sent, and keep their extension.
+//! files you send get random names, the time they are sent or one name for
+//! all of them, and keep their extension.
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Replacement, Status, export_plugin, is_upload_name,
     options::{Opt, Options},
 };
+use protonncord_plugin_kit::saved::{Saved, take_over};
 use std::{
     collections::hash_map::RandomState,
     ffi::c_void,
@@ -16,18 +17,31 @@ use std::{
 
 const TITLE: &str = "AnonymiseFileNames";
 const DESCRIPTION: &str = "Gives the files you send random names.";
+const RANDOM: &str = "Random letters";
+const TIME: &str = "Time sent";
+const FIXED: &str = "One name";
+/// The one name until another is typed.
+const USUAL_NAME: &str = "image";
 const OPTIONS: &[Opt] = &[
-    Opt::number("length", "Random letters", 1.0, 64.0, "7"),
-    Opt::field("fixed", "One name for every file", "image", ""),
-    Opt::switch("time", "The time instead of letters", "", false),
+    Opt::choice("names", "File names", "", &[RANDOM, TIME, FIXED], RANDOM),
+    Opt::only("names", FIXED),
+    Opt::field("fixed", "Name", USUAL_NAME, ""),
 ];
 const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-/// The most random letters a name gets.
-const MOST_LETTERS: usize = 64;
+/// How many random letters a name gets.
+const LENGTH: usize = 7;
+
+/// The choice in place of what an earlier version saved: a name, which won
+/// when there was one, and a switch for the time.
+fn chosen_before(saved: &Saved) -> Vec<(&'static str, String)> {
+    let named = saved.text("fixed").is_some_and(|name| !name.is_empty());
+    let chosen = if named { Some(FIXED) } else { (saved.on("time") == Some(true)).then_some(TIME) };
+    chosen.map(|names| ("names", names.to_owned())).into_iter().collect()
+}
 
 /// How a file is named.
 enum Naming {
-    Random(usize),
+    Random,
     Fixed(String),
     Time(u128),
 }
@@ -64,7 +78,7 @@ fn random_letters(count: usize) -> String {
 /// The new name of a file called `name`.
 fn renamed(name: &str, naming: &Naming) -> String {
     let stem = match naming {
-        Naming::Random(count) => random_letters(*count),
+        Naming::Random => random_letters(LENGTH),
         Naming::Fixed(fixed) => fixed.clone(),
         Naming::Time(millis) => millis.to_string(),
     };
@@ -76,20 +90,25 @@ struct AnonymiseFileNames {
     options: Arc<Options>,
 }
 
+/// `typed` as a file may be called: without what Windows refuses in a
+/// name, and the usual one when that leaves nothing.
+fn file_name(typed: &str) -> String {
+    let name: String = typed.chars().filter(|&letter| is_upload_name(&format!("x{letter}"))).collect();
+    let name = name.trim();
+    if is_upload_name(name) { name.to_owned() } else { USUAL_NAME.to_owned() }
+}
+
 fn naming(options: &Options) -> Naming {
-    let fixed = options.text("fixed");
-    if !fixed.is_empty() && is_upload_name(&fixed) {
-        return Naming::Fixed(fixed);
+    match options.text("names").as_str() {
+        FIXED => Naming::Fixed(file_name(&options.text("fixed"))),
+        TIME => Naming::Time(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis())),
+        _ => Naming::Random,
     }
-    if options.on("time") {
-        return Naming::Time(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis()));
-    }
-    let length = options.text("length").trim().parse::<usize>().unwrap_or(7);
-    Naming::Random(length.clamp(1, MOST_LETTERS))
 }
 
 impl Plugin for AnonymiseFileNames {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "names", &["fixed", "time"], chosen_before);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -141,10 +160,26 @@ mod tests {
 
     #[test]
     fn random_names_have_the_length_asked() {
-        let name = renamed("secret plans.pdf", &Naming::Random(7));
+        let name = renamed("secret plans.pdf", &Naming::Random);
         assert_eq!(name.len(), 11);
         assert!(name.ends_with(".pdf"));
         assert!(name[..7].bytes().all(|byte| LETTERS.contains(&byte)));
-        assert_ne!(renamed("x.pdf", &Naming::Random(12)), renamed("x.pdf", &Naming::Random(12)));
+        assert_ne!(renamed("x.pdf", &Naming::Random), renamed("x.pdf", &Naming::Random));
+    }
+
+    #[test]
+    fn one_name_is_made_one_a_file_may_have() {
+        assert_eq!(file_name("holiday"), "holiday");
+        assert_eq!(file_name(" a/b: c? "), "ab c");
+        assert_eq!(file_name(""), "image");
+        assert_eq!(file_name("//"), "image");
+    }
+
+    #[test]
+    fn what_was_set_before_is_chosen() {
+        let chosen = |values: &[(&str, &[u8])]| chosen_before(&Saved::of(values)).pop().map(|(_, names)| names);
+        assert_eq!(chosen(&[("fixed", b"image"), ("time", &[1])]).as_deref(), Some(FIXED));
+        assert_eq!(chosen(&[("fixed", b""), ("time", &[1])]).as_deref(), Some(TIME));
+        assert_eq!(chosen(&[("time", &[0])]), None);
     }
 }

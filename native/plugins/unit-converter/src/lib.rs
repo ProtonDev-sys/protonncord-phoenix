@@ -13,15 +13,39 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-const OPTIONS: &[Opt] = &[
-    Opt::switch("metric", "I use metric", "", false),
-];
+const IMPERIAL_NAME: &str = "Imperial";
+const METRIC_NAME: &str = "Metric";
+
+/// The options, with the units used where the PC is to begin with. The two
+/// stand in the order of the switch this was.
+const fn options(to: &'static str) -> [Opt; 1] {
+    [Opt::choice("metric", "Convert to", "", &[IMPERIAL_NAME, METRIC_NAME], to)]
+}
+
+const FOR_IMPERIAL: &[Opt] = &options(IMPERIAL_NAME);
+const FOR_METRIC: &[Opt] = &options(METRIC_NAME);
+
+/// Whether Windows measures in imperial units, by the user's own regional
+/// settings.
+fn pc_is_imperial() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocaleInfoEx(locale: *const u16, kind: u32, text: *mut u16, room: i32) -> i32;
+    }
+    const LOCALE_IMEASURE: u32 = 0xd;
+    let mut text = [0u16; 2];
+    // SAFETY: no locale names the user's own, and `text` has the room given:
+    // a digit and its end.
+    let written = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IMEASURE, text.as_mut_ptr(), text.len() as i32) };
+    written > 0 && text[0] == u16::from(b'1')
+}
 
 /// The most conversions shown under one message.
 const MOST: usize = 6;
 
 /// A unit and how to convert an amount in it: from the number, and the
-/// second number of a pair such as feet and inches.
+/// second number of a pair such as feet and inches. `N` in the pattern is
+/// the number.
 struct Unit {
     pattern: &'static str,
     convert: fn(f64, f64) -> String,
@@ -40,49 +64,83 @@ fn feet_and_inches(metres: f64) -> String {
     if inches == 0.0 { format!("{} ft", number(feet)) } else { format!("{} ft {} in", number(feet), number(inches)) }
 }
 
-/// Imperial units, converted to metric, the longer forms first.
+/// Imperial units, converted to metric, the longer forms first. Gallons and
+/// fluid ounces are the American ones.
 const IMPERIAL: &[Unit] = &[
-    Unit { pattern: r#"(\d+)'\s?(\d+(?:\.\d+)?)(?:"|'')?"#, convert: |ft, inch| format!("{} m", number(ft * 0.3048 + inch * 0.0254)) },
+    Unit { pattern: r#"(\d+)'\s?(N)(?:"|'')?"#, convert: |ft, inch| format!("{} m", number(ft * 0.3048 + inch * 0.0254)) },
     Unit {
-        pattern: r"(\d+)\s*(?:ft|feet|foot)\s*(\d+(?:\.\d+)?)\s*(?:in|inch|inches)\b",
+        pattern: r"(\d+)\s*(?:ft|feet|foot)\s*(N)\s*(?:in|inch|inches)\b",
         convert: |ft, inch| format!("{} m", number(ft * 0.3048 + inch * 0.0254)),
     },
     Unit {
-        pattern: r"(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\s*(\d+(?:\.\d+)?)\s*(?:oz|ounces?)\b",
+        pattern: r"(N)\s*(?:lbs?|pounds?)\s*(N)\s*(?:oz|ounces?)\b",
         convert: |lb, oz| format!("{} kg", number(lb * 0.453_592 + oz * 0.028_349_5)),
     },
-    Unit { pattern: r"(-?\d+(?:\.\d+)?)(?:\s?°)?f\b", convert: |f, _| format!("{} °C", number((f - 32.0) * 5.0 / 9.0)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:mph|miles per hour)\b", convert: |mph, _| format!("{} km/h", number(mph * 1.609_344)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b", convert: |mi, _| format!("{} km", number(mi * 1.609_344)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s*(?:ft|feet|foot)\b", convert: |ft, _| format!("{} m", number(ft * 0.3048)) },
-    Unit { pattern: r#"(\d+(?:\.\d+)?)(?:\s*inch(?:es)?\b|in\b|")"#, convert: |inch, _| format!("{} cm", number(inch * 2.54)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\b", convert: |lb, _| format!("{} kg", number(lb * 0.453_592)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s*(?:oz|ounces?)\b", convert: |oz, _| format!("{} g", number(oz * 28.349_5)) },
+    Unit { pattern: r"(-?N)(?:\s?°)?f\b", convert: |f, _| format!("{} °C", number((f - 32.0) * 5.0 / 9.0)) },
+    Unit { pattern: r"(N)\s?(?:mph|miles per hour)\b", convert: |mph, _| format!("{} km/h", number(mph * 1.609_344)) },
+    Unit { pattern: r"(N)\s*(?:mi|miles?)\b", convert: |mi, _| format!("{} km", number(mi * 1.609_344)) },
+    Unit { pattern: r"(N)\s*(?:yds?|yards?)\b", convert: |yd, _| format!("{} m", number(yd * 0.9144)) },
+    Unit { pattern: r"(N)\s*(?:ft|feet|foot)\b", convert: |ft, _| format!("{} m", number(ft * 0.3048)) },
+    Unit { pattern: r#"(N)(?:\s*inch(?:es)?\b|in\b|")"#, convert: |inch, _| format!("{} cm", number(inch * 2.54)) },
+    Unit { pattern: r"(N)\s*(?:lbs?|pounds?)\b", convert: |lb, _| format!("{} kg", number(lb * 0.453_592)) },
+    Unit { pattern: r"(N)\s*(?:fl\.?\s?oz|fluid ounces?)\b", convert: |oz, _| format!("{} ml", number(oz * 29.573_5)) },
+    Unit { pattern: r"(N)\s*(?:gal|gallons?)\b", convert: |gal, _| format!("{} l", number(gal * 3.785_41)) },
+    Unit { pattern: r"(N)\s*(?:oz|ounces?)\b", convert: |oz, _| format!("{} g", number(oz * 28.349_5)) },
 ];
 
 /// Metric units, converted to imperial, the longer forms first.
 const METRIC: &[Unit] = &[
     Unit {
-        pattern: r"(\d+(?:\.\d+)?)\s?(?:km/h|kmh|kph|kmph|kilomet(?:er|re)s? per hour)\b",
+        pattern: r"(N)\s?(?:km/h|kmh|kph|kmph|kilomet(?:er|re)s? per hour)\b",
         convert: |kmh, _| format!("{} mph", number(kmh / 1.609_344)),
     },
-    Unit { pattern: r"(-?\d+(?:\.\d+)?)(?:\s?°)?c\b", convert: |c, _| format!("{} °F", number(c * 9.0 / 5.0 + 32.0)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:km|kilomet(?:er|re)s?)\b", convert: |km, _| format!("{} mi", number(km / 1.609_344)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:cm|centimet(?:er|re)s?)\b", convert: |cm, _| format!("{} in", number(cm / 2.54)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:kg|kilos?|kilogra(?:m|mme)s?)\b", convert: |kg, _| format!("{} lb", number(kg / 0.453_592)) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:m|met(?:er|re)s?)\b", convert: |m, _| feet_and_inches(m) },
-    Unit { pattern: r"(\d+(?:\.\d+)?)\s?(?:g|gra(?:m|mme)s?)\b", convert: |g, _| format!("{} oz", number(g / 28.349_5)) },
+    Unit { pattern: r"(-?N)(?:\s?°)?c\b", convert: |c, _| format!("{} °F", number(c * 9.0 / 5.0 + 32.0)) },
+    Unit { pattern: r"(N)\s?(?:km|kilomet(?:er|re)s?)\b", convert: |km, _| format!("{} mi", number(km / 1.609_344)) },
+    Unit { pattern: r"(N)\s?(?:cm|centimet(?:er|re)s?)\b", convert: |cm, _| format!("{} in", number(cm / 2.54)) },
+    Unit { pattern: r"(N)\s?(?:mm|millimet(?:er|re)s?)\b", convert: |mm, _| format!("{} in", number(mm / 25.4)) },
+    Unit { pattern: r"(N)\s?(?:ml|millilit(?:er|re)s?)\b", convert: |ml, _| format!("{} fl oz", number(ml / 29.573_5)) },
+    Unit { pattern: r"(N)(?:l|\s?lit(?:er|re)s?)\b", convert: |l, _| format!("{} gal", number(l / 3.785_41)) },
+    Unit { pattern: r"(N)\s?(?:kg|kilos?|kilogra(?:m|mme)s?)\b", convert: |kg, _| format!("{} lb", number(kg / 0.453_592)) },
+    Unit { pattern: r"(N)\s?(?:m|met(?:er|re)s?)\b", convert: |m, _| feet_and_inches(m) },
+    Unit { pattern: r"(N)\s?(?:g|gra(?:m|mme)s?)\b", convert: |g, _| format!("{} oz", number(g / 28.349_5)) },
 ];
 
-fn compile(units: &'static [Unit]) -> Vec<(Regex, fn(f64, f64) -> String)> {
+/// A number as people write them: `1.5`, `1,500` and `1,5`.
+const NUMBER: &str = r"\d+(?:[.,]\d+)*";
+
+/// What such a number is. A comma before three digits parts thousands, any
+/// other is a decimal one, as is one after a dot (`1.500,5`). `None` for
+/// what is no number, such as `1.2.3`.
+fn amount(written: &str) -> Option<f64> {
+    match (written.find('.'), written.find(',')) {
+        (_, None) => written.parse(),
+        (Some(dot), Some(comma)) if dot < comma => written.replace('.', "").replace(',', ".").parse(),
+        _ => {
+            let whole = written.trim_start_matches('-').split('.').next().unwrap_or_default();
+            let mut parts = whole.split(',');
+            let first = parts.next().unwrap_or_default();
+            let thousands = first != "0" && first.len() <= 3 && parts.all(|part| part.len() == 3);
+            written.replace(',', if thousands { "" } else { "." }).parse()
+        }
+    }
+    .ok()
+}
+
+/// A unit ready to look for: its pattern, and how to convert it.
+type Converter = (Regex, fn(f64, f64) -> String);
+
+fn compile(units: &'static [Unit]) -> Vec<Converter> {
     units
         .iter()
-        .map(|unit| (Regex::new(&format!(r"(?i)(?:^|\b|[^\w-]|-){}", unit.pattern)).expect("unit pattern"), unit.convert))
+        .map(|unit| {
+            let pattern = unit.pattern.replace('N', NUMBER);
+            (Regex::new(&format!(r"(?i)(?:^|\b|[^\w-]|-){pattern}")).expect("unit pattern"), unit.convert)
+        })
         .collect()
 }
 
-static TO_METRIC: LazyLock<Vec<(Regex, fn(f64, f64) -> String)>> = LazyLock::new(|| compile(IMPERIAL));
-static TO_IMPERIAL: LazyLock<Vec<(Regex, fn(f64, f64) -> String)>> = LazyLock::new(|| compile(METRIC));
+static TO_METRIC: LazyLock<Vec<Converter>> = LazyLock::new(|| compile(IMPERIAL));
+static TO_IMPERIAL: LazyLock<Vec<Converter>> = LazyLock::new(|| compile(METRIC));
 
 /// Each amount in `text` in the units converted from, as written, with
 /// what it is in the user's own, in the order they appear.
@@ -91,14 +149,13 @@ fn conversions(text: &str, metric: bool) -> Vec<(String, String)> {
     let mut found: Vec<(usize, usize, String)> = Vec::new();
     for (regex, convert) in units {
         for captures in regex.captures_iter(text) {
-            let Some(first) = captures.get(1) else { continue };
-            let whole = captures.get(0).expect("whole match");
+            let (Some(whole), Some(first)) = (captures.get(0), captures.get(1)) else { continue };
             let (start, end) = (first.start(), whole.end());
             if found.iter().any(|&(taken, until, _)| start < until && taken < end) {
                 continue;
             }
-            let Ok(value) = first.as_str().parse::<f64>() else { continue };
-            let second = captures.get(2).and_then(|second| second.as_str().parse().ok()).unwrap_or(0.0);
+            let Some(value) = amount(first.as_str()) else { continue };
+            let second = captures.get(2).and_then(|second| amount(second.as_str())).unwrap_or(0.0);
             found.push((start, end, convert(value, second)));
         }
     }
@@ -135,7 +192,8 @@ struct UnitConverter {
 
 impl Plugin for UnitConverter {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
+        let options = if pc_is_imperial() { FOR_IMPERIAL } else { FOR_METRIC };
+        Ok(Self { host, options: Arc::new(Options::load(host, options)?) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -151,7 +209,7 @@ impl Plugin for UnitConverter {
             }
             let text = message.content.as_str();
             let masked = text.contains('`').then(|| without_code(text));
-            let found = conversions(masked.as_deref().unwrap_or(text), options.on("metric"));
+            let found = conversions(masked.as_deref().unwrap_or(text), options.text("metric") == METRIC_NAME);
             if found.is_empty() {
                 return None;
             }
@@ -197,6 +255,7 @@ mod tests {
         assert_eq!(shown("I am 1.8m tall, 75kg", false), "1.8m ≈ 5 ft 11 in · 75kg ≈ 165.35 lb");
         assert_eq!(shown("going 100 km/h", false), "100 km/h ≈ 62.14 mph");
         assert_eq!(shown("250 g of flour", false), "250 g ≈ 8.82 oz");
+        assert_eq!(shown("a 6mm gap, 500ml and 40 litres", false), "6mm ≈ 0.24 in · 500ml ≈ 16.91 fl oz · 40 litres ≈ 10.57 gal");
     }
 
     #[test]
@@ -204,6 +263,17 @@ mod tests {
         assert_eq!(shown("5'11\" and 160 lbs", true), "5'11\" ≈ 1.8 m · 160 lbs ≈ 72.57 kg");
         assert_eq!(shown("6 ft 2 in, 70°F", true), "6 ft 2 in ≈ 1.88 m · 70°F ≈ 21.11 °C");
         assert_eq!(shown("a 12in pizza, 3 miles", true), "12in ≈ 30.48 cm · 3 miles ≈ 4.83 km");
+        assert_eq!(shown("100 yards, 16 fl oz, 2 gallons", true), "100 yards ≈ 91.44 m · 16 fl oz ≈ 473.18 ml · 2 gallons ≈ 7.57 l");
+    }
+
+    #[test]
+    fn a_comma_is_read_as_it_was_meant() {
+        assert_eq!(shown("1,500 miles", true), "1,500 miles ≈ 2414.02 km");
+        assert_eq!(shown("1,8 m, 0,125 km", false), "1,8 m ≈ 5 ft 11 in · 0,125 km ≈ 0.08 mi");
+        assert_eq!(shown("1, 2 km", false), "2 km ≈ 1.24 mi");
+        assert_eq!(shown("version 1.2.3 m", false), "");
+        assert_eq!((amount("12,345.5"), amount("1.500,5"), amount("1234,567")), (Some(12345.5), Some(1500.5), Some(1234.567)));
+        assert_eq!((amount("-3,5"), amount("1,2,3"), amount("1,2.5")), (Some(-3.5), None, None));
     }
 
     #[test]

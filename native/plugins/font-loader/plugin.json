@@ -8,15 +8,15 @@
   "enabled": false,
   "capabilities": ["theme", "settings", "storage"],
   "permissions": { "discord": ["interface"] },
-  "description": "Draws Phoenix's text in fonts installed on your PC.",
+  "description": "Shows Discord's text in fonts installed on your PC.",
   "authors": ["ProtonnCord"],
   "tags": ["Appearance", "Customisation"],
   "settings": {
     "title": "FontLoader",
-    "description": "Draws Phoenix's text in fonts installed on your PC.",
+    "description": "Shows Discord's text in fonts installed on your PC.",
     "items": [
-      {"kind": "input", "id": "text", "title": "Text", "hint": "Phoenix's own"},
-      {"kind": "input", "id": "code", "title": "Code", "hint": "Phoenix's own"},
+      {"kind": "input", "id": "text", "title": "Text", "hint": "Discord's own", "shape": "font"},
+      {"kind": "input", "id": "code", "title": "Code", "hint": "Discord's own", "shape": "font"},
       {"kind": "switch", "id": "headings", "title": "Headings in the text font", "checked": true}
     ]
   }

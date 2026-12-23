@@ -15,8 +15,7 @@
     "title": "ToneIndicators",
     "description": "Spells out tone indicators such as /j under the message.",
     "items": [
-      {"kind": "input", "id": "prefix", "title": "Prefix", "value": "/"},
-      {"kind": "input", "id": "custom", "title": "Your own", "hint": "jk=Joking; srs=Serious"}
+      {"kind": "input", "id": "own", "title": "Your own", "value": "", "shape": "table Indicator|What it means"}
     ]
   }
 }

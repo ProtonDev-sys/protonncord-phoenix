@@ -53,17 +53,25 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc.sum()
 }
 
-/// The files, by name, stored uncompressed in one ZIP archive. `None` if
-/// it would need ZIP64: more than 65535 files, or 4 GB.
-pub fn stored<Name: AsRef<str>, Bytes: AsRef<[u8]>>(files: &[(Name, Bytes)]) -> Option<Vec<u8>> {
-    if files.len() > usize::from(u16::MAX) {
-        return None;
+/// A ZIP archive being written: files are added one at a time, uncompressed,
+/// so none need be kept beside it.
+#[derive(Default)]
+pub struct Archive {
+    bytes: Vec<u8>,
+    directory: Vec<u8>,
+    count: u16,
+}
+
+impl Archive {
+    /// Adds a file. `false`, and nothing is added, where the archive would
+    /// need ZIP64: more than 65535 files, or 4 GB.
+    pub fn add(&mut self, name: &str, bytes: &[u8]) -> bool {
+        self.try_add(name, bytes).is_some()
     }
-    let mut archive = Vec::new();
-    let mut directory = Vec::new();
-    for (name, bytes) in files {
-        let (name, bytes) = (name.as_ref(), bytes.as_ref());
-        let offset = u32::try_from(archive.len()).ok()?;
+
+    fn try_add(&mut self, name: &str, bytes: &[u8]) -> Option<()> {
+        let count = self.count.checked_add(1)?;
+        let offset = u32::try_from(self.bytes.len()).ok()?;
         let size = u32::try_from(bytes.len()).ok()?;
         let name_length = u16::try_from(name.len()).ok()?;
         let crc = crc32(bytes);
@@ -80,30 +88,67 @@ pub fn stored<Name: AsRef<str>, Bytes: AsRef<[u8]>>(files: &[(Name, Bytes)]) -> 
             out.extend_from_slice(&name_length.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes()); // extra
         };
-        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut archive);
-        archive.extend_from_slice(name.as_bytes());
-        archive.extend_from_slice(bytes);
-        directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        directory.extend_from_slice(&20u16.to_le_bytes()); // made by
-        common(&mut directory);
-        directory.extend_from_slice(&[0; 6]); // comment, disk, internal attributes
-        directory.extend_from_slice(&0u32.to_le_bytes()); // external attributes
-        directory.extend_from_slice(&offset.to_le_bytes());
-        directory.extend_from_slice(name.as_bytes());
+        self.bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        common(&mut self.bytes);
+        self.bytes.extend_from_slice(name.as_bytes());
+        self.bytes.extend_from_slice(bytes);
+        self.directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        self.directory.extend_from_slice(&20u16.to_le_bytes()); // made by
+        common(&mut self.directory);
+        self.directory.extend_from_slice(&[0; 6]); // comment, disk, internal attributes
+        self.directory.extend_from_slice(&0u32.to_le_bytes()); // external attributes
+        self.directory.extend_from_slice(&offset.to_le_bytes());
+        self.directory.extend_from_slice(name.as_bytes());
+        self.count = count;
+        Some(())
     }
-    let start = u32::try_from(archive.len()).ok()?;
-    let length = u32::try_from(directory.len()).ok()?;
-    archive.extend_from_slice(&directory);
-    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    archive.extend_from_slice(&[0; 4]); // disks
-    let count = (files.len() as u16).to_le_bytes();
-    archive.extend_from_slice(&count);
-    archive.extend_from_slice(&count);
-    archive.extend_from_slice(&length.to_le_bytes());
-    archive.extend_from_slice(&start.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes()); // comment
-    Some(archive)
+
+    /// How many files it holds.
+    pub fn files(&self) -> usize {
+        usize::from(self.count)
+    }
+
+    /// How large the whole archive is, with what ends it.
+    pub fn size(&self) -> u64 {
+        (self.bytes.len() + self.directory.len()) as u64 + 22
+    }
+
+    /// How large the whole archive is with one more file, of `size` bytes.
+    pub fn size_with(&self, name: &str, size: u64) -> u64 {
+        self.size().saturating_add(room(name, size))
+    }
+
+    /// The whole archive. `None` if it would need ZIP64.
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        let start = u32::try_from(self.bytes.len()).ok()?;
+        let length = u32::try_from(self.directory.len()).ok()?;
+        self.bytes.extend_from_slice(&self.directory);
+        self.bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        self.bytes.extend_from_slice(&[0; 4]); // disks
+        let count = self.count.to_le_bytes();
+        self.bytes.extend_from_slice(&count);
+        self.bytes.extend_from_slice(&count);
+        self.bytes.extend_from_slice(&length.to_le_bytes());
+        self.bytes.extend_from_slice(&start.to_le_bytes());
+        self.bytes.extend_from_slice(&0u16.to_le_bytes()); // comment
+        Some(self.bytes)
+    }
+}
+
+/// How much an archive grows by a file of `size` bytes: its header, its
+/// place in the directory, and its name in both.
+pub fn room(name: &str, size: u64) -> u64 {
+    size.saturating_add(76 + 2 * name.len() as u64)
+}
+
+/// The files, by name, stored uncompressed in one ZIP archive. `None` if
+/// it would need ZIP64: more than 65535 files, or 4 GB.
+pub fn stored<Name: AsRef<str>, Bytes: AsRef<[u8]>>(files: &[(Name, Bytes)]) -> Option<Vec<u8>> {
+    let mut archive = Archive::default();
+    if !files.iter().all(|(name, bytes)| archive.add(name.as_ref(), bytes.as_ref())) {
+        return None;
+    }
+    archive.finish()
 }
 
 /// One file or folder a ZIP archive holds.
@@ -181,5 +226,17 @@ mod tests {
         assert!(list(b"not a zip").is_none());
         assert!(list(&archive[..archive.len() - 30]).is_none());
         assert_eq!(list(&stored::<&str, &[u8]>(&[]).unwrap()).unwrap(), []);
+    }
+
+    #[test]
+    fn an_archive_says_how_large_it_will_be() {
+        let mut archive = Archive::default();
+        assert!(archive.add("é.txt", b"hello"));
+        let whole = archive.size_with("b", 3);
+        assert!(archive.add("b", b"abc"));
+        assert_eq!(archive.files(), 2);
+        assert_eq!(archive.size(), whole);
+        assert_eq!(archive.finish().unwrap().len() as u64, whole);
+        assert_eq!(Archive::default().size_with("a", u64::MAX), u64::MAX);
     }
 }

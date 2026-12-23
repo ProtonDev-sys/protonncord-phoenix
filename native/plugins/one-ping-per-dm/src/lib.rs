@@ -3,13 +3,12 @@
 //! after that still count toward its unread badge.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, PcStr, Plugin, Status, export_plugin,
+    Host, LogLevel, PcStr, Plugin, Status, UNSUPPORTED, export_plugin,
     options::{Opt, Options},
 };
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Ping once in", ""),
     Opt::switch("dms", "DMs", "", true),
     Opt::switch("groups", "Group DMs", "", true),
 ];
@@ -24,12 +23,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn apply(&self) {
+    fn apply(&self) -> Result<(), Status> {
         let rules = rules(self.options.on("dms"), self.options.on("groups"));
-        if let Err(status) = self.host.events().and_then(|events| events.set_notification_rules(&rules)) {
-            self.options.set_notice("This Phoenix build cannot change its notifications: see ProtonnCord → Developer.");
+        self.host.events().and_then(|events| events.set_notification_rules(&rules)).inspect_err(|status| {
+            self.options.set_notice("Could not change which messages ping.");
             self.host.log(LogLevel::WARN, &format!("could not set the notification rules: status {status}"));
-        }
+        })
     }
 }
 
@@ -49,8 +48,12 @@ impl Plugin for OnePingPerDm {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        shared.apply();
-        Ok(())
+        match shared.apply() {
+            // Nothing is left of the plugin without them: the page says it
+            // needs an update.
+            Err(UNSUPPORTED) => Err(UNSUPPORTED),
+            _ => Ok(()),
+        }
     }
 
     fn stop(&mut self) -> Result<(), Status> {
@@ -68,7 +71,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         if let Ok(id) = unsafe { id.as_str() }
             && shared.options.handle(id, value) == Ok(true)
         {
-            shared.apply();
+            let _ = shared.apply();
         }
     });
 }

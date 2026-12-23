@@ -4,26 +4,21 @@
   "version": "0.2.0",
   "library": "protonncord_no_blocked_messages_plugin.dll",
   "abi_major": 1,
-  "min_abi_minor": 6,
+  "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["blocked_messages", "settings", "tasks", "desktop"],
-  "permissions": { "messages": ["hide"], "desktop": ["clipboard", "edit"] },
-  "description": "Hide all blocked/ignored messages from chat completely.",
+  "capabilities": ["blocked_messages", "settings"],
+  "permissions": { "messages": ["hide"] },
+  "description": "Hides messages from people you blocked or ignored.",
   "authors": ["ProtonnCord", "Vencord contributors", "Equicord contributors"],
   "tags": ["Accessibility", "Chat"],
   "settings": {
     "title": "NoBlockedMessages",
-    "description": "Hide messages from blocked and ignored users completely.",
+    "description": "Hides messages from people you blocked or ignored.",
     "items": [
-      {"kind": "section", "title": "What is hidden"},
-      {"kind": "switch", "id": "alsoHideIgnoredUsers", "title": "Hide ignored users", "checked": true},
-      {"kind": "switch", "id": "disableNotifications", "title": "Disable notifications", "checked": false},
-      {"kind": "switch", "id": "allowAutoModMessages", "title": "Allow AutoMod messages", "checked": true},
-      {"kind": "switch", "id": "hideBlockedUserReplies", "title": "Hide replies to blocked users", "checked": false},
-      {"kind": "switch", "id": "defaultHideUsers", "title": "Hide users by default", "checked": true},
-      {"kind": "section", "title": "Override users", "subtitle": "The exceptions to “Hide users by default”"},
-      {"kind": "button", "id": "edit-file", "title": "User IDs", "label": "Edit settings file"},
-      {"kind": "button", "id": "clipboard", "title": "Import user IDs", "label": "Paste from clipboard"}
+      {"kind": "choice", "id": "defaultHideUsers", "title": "Hide", "options": ["Only some", "Everyone"], "chosen": 1},
+      {"kind": "switch", "id": "alsoHideIgnoredUsers", "title": "Ignored people too", "checked": true},
+      {"kind": "switch", "id": "hideBlockedUserReplies", "title": "Replies to them too", "checked": false},
+      {"kind": "input", "id": "overrideUsers", "title": "Except", "value": "", "shape": "blocked"}
     ]
   }
 }

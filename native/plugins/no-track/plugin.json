@@ -13,9 +13,8 @@
   "tags": ["Utility"],
   "settings": {
     "title": "NoTrack",
-    "description": "Removes what Discord collects from the reports it sends.",
+    "description": "Removes what Discord collects from its analytics and performance reports.",
     "items": [
-      {"kind": "section", "title": "What is removed"},
       {"kind": "switch", "id": "analytics", "title": "Analytics", "checked": true},
       {"kind": "switch", "id": "metrics", "title": "Performance metrics", "checked": true}
     ]

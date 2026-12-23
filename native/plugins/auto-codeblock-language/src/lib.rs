@@ -58,7 +58,12 @@ impl Plugin for AutoCodeblockLanguage {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("AutoCodeblockLanguage", "Highlights code blocks sent without a language.")?;
-        self.host.render()?.set(|shown| Change::content(tag_blocks(&message(shown.json)?.content)?).answer())
+        self.host.render()?.set(|shown| {
+            if !shown.json.contains(FENCE) {
+                return None;
+            }
+            Change::content(tag_blocks(&message(shown.json)?.content)?).answer()
+        })
     }
 }
 

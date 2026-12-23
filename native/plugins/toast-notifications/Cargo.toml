@@ -10,5 +10,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 protoncord-phoenix-api.workspace = true
-serde_json.workspace = true
 protonncord-plugin-kit.workspace = true

@@ -3,87 +3,65 @@
 //! of it as JSON, with buttons that copy either.
 
 use protoncord_phoenix_api::{
-    Dialog, DialogOutcome, Host, LogLevel, MENU_ICON_DETAILS, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options},
+    Dialog, DialogOutcome, Host, LogLevel, MENU_ICON_DETAILS, MENU_MESSAGE, MenuClick, MenuItem, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_message, serde_json};
-use std::{ffi::c_void, sync::Arc};
 
 const ITEM: &str = "view-raw";
+const COPY_CONTENT: &str = "Copy Content";
+const COPY_DATA: &str = "Copy Data";
 
-const OPTIONS: &[Opt] = &[
-    Opt::switch("data", "The message's data, as JSON", "", true),
-];
-
-/// What the window shows: the text as written, then the data, if wanted.
-fn body(content: &str, data: Option<&str>) -> String {
-    match (content.is_empty(), data) {
-        (_, None) => format!("Content:\n{content}"),
-        (true, Some(data)) => format!("Data:\n{data}"),
-        (false, Some(data)) => format!("Content:\n{content}\n\nData:\n{data}"),
-    }
+/// What the window shows: the text as written, if there is any, then the
+/// data.
+fn body(content: &str, data: &str) -> String {
+    if content.is_empty() { format!("Data:\n{data}") } else { format!("Content:\n{content}\n\nData:\n{data}") }
 }
 
 /// The copy buttons for what is shown.
-fn buttons(content: &str, data: bool) -> Vec<&'static str> {
-    let mut buttons = Vec::new();
-    if !content.is_empty() {
-        buttons.push("Copy Content");
-    }
-    if data {
-        buttons.push("Copy Data");
-    }
-    buttons
+fn buttons(content: &str) -> &'static [&'static str] {
+    if content.is_empty() { &[COPY_DATA] } else { &[COPY_CONTENT, COPY_DATA] }
 }
 
-fn view(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Status> {
+fn view(host: Host, click: &MenuClick<'_>) -> Result<(), Status> {
     if click.item != ITEM {
         return Ok(());
     }
     let Some(message) = clicked_message(click.target) else { return Ok(()) };
-    let content = message.get("content").and_then(|content| content.as_str()).unwrap_or_default().to_owned();
+    let content = message.get("content").and_then(|content| content.as_str()).unwrap_or_default();
     // The keys come out sorted, as Vencord's sortKeys does.
     let data = serde_json::to_string_pretty(&message).unwrap_or_default();
-    let with_data = options.on("data");
     let desktop = host.desktop()?;
     host.log(LogLevel::INFO, &format!("showing a message's raw data ({} bytes of text)", content.len()));
-    let buttons = buttons(&content, with_data);
+    let buttons = buttons(content);
     let outcome = desktop.show(&Dialog {
         title: "Raw message",
-        body: &body(&content, with_data.then_some(data.as_str())),
+        body: &body(content, &data),
         markdown: false,
-        buttons: &buttons,
+        buttons,
         image: None,
         active: None,
     })?;
-    let copy = match outcome {
-        DialogOutcome::Button(place) if buttons[place] == "Copy Content" => &content,
-        DialogOutcome::Button(_) => &data,
-        _ => return Ok(()),
-    };
-    desktop.set_clipboard_text(copy)?;
+    let DialogOutcome::Button(place) = outcome else { return Ok(()) };
+    desktop.set_clipboard_text(if buttons.get(place) == Some(&COPY_CONTENT) { content } else { &data })?;
     host.log(LogLevel::INFO, "copied from the raw message");
     Ok(())
 }
 
 struct ViewRaw {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for ViewRaw {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish("ViewRaw", "Shows a message's text as it was written, and its data.")?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        let (host, options, menus) = (self.host, Arc::clone(&self.options), self.host.menus()?);
+        let host = self.host;
+        host.settings()?.publish_page("ViewRaw", "Shows a message's text as it was written, and its data.")?;
+        let menus = host.menus()?;
         menus.set_handler(move |click| {
-            if let Err(status) = view(host, &options, click) {
+            if let Err(status) = view(host, click) {
                 host.log(LogLevel::WARN, &format!("could not show the raw message: {status}"));
             }
         })?;
@@ -91,33 +69,21 @@ impl Plugin for ViewRaw {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<ViewRaw>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: ViewRaw,
     id: "protonncord.view-raw",
     name: "ViewRaw",
     version: "0.1.0",
-    capabilities: ["menus", "desktop", "settings", "storage"]
+    capabilities: ["menus", "desktop", "settings"]
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn the_text_comes_before_the_data() {
-        assert_eq!(super::body("**hi**", Some("{}")), "Content:\n**hi**\n\nData:\n{}");
-        assert_eq!(super::body("", Some("{}")), "Data:\n{}");
-        assert_eq!(super::body("**hi**", None), "Content:\n**hi**");
-        assert_eq!(super::buttons("**hi**", true), ["Copy Content", "Copy Data"]);
-        assert_eq!(super::buttons("", true), ["Copy Data"]);
-        assert_eq!(super::buttons("**hi**", false), ["Copy Content"]);
+        assert_eq!(super::body("**hi**", "{}"), "Content:\n**hi**\n\nData:\n{}");
+        assert_eq!(super::body("", "{}"), "Data:\n{}");
+        assert_eq!(super::buttons("**hi**"), ["Copy Content", "Copy Data"]);
+        assert_eq!(super::buttons(""), ["Copy Data"]);
     }
 }

@@ -15,9 +15,12 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("tint", "Colour the code itself", "", false),
+    // `SQUARE` and `TEXT` in the order of the switch this was.
+    Opt::choice("tint", "Show the colour as", "", &[SQUARE, TEXT], SQUARE),
 ];
 
+const SQUARE: &str = "A square";
+const TEXT: &str = "Coloured text";
 /// What goes before a code: the swatch, then a space.
 const SWATCH: &str = "■";
 /// The most codes shown in one message.
@@ -170,11 +173,11 @@ impl Plugin for MessageColors {
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
         let options = Arc::clone(&self.options);
         self.host.render()?.set(move |shown| {
-            let message = message(shown.json)?;
-            if !message.content.contains(['#', '(']) {
+            if !shown.json.contains(['#', '(']) {
                 return None;
             }
-            change(&message.content, options.on("tint"))?.answer()
+            let message = message(shown.json)?;
+            change(&message.content, options.text("tint") == TEXT)?.answer()
         })?;
         Ok(())
     }

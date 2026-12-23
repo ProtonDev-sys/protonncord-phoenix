@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "capabilities": ["menus", "desktop", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["dialogs", "clipboard"] },
   "description": "Decodes the Base64 in a message and shows it.",
   "authors": ["ProtonnCord"],
@@ -14,8 +14,6 @@
   "settings": {
     "title": "BaseDecoder",
     "description": "Decodes the Base64 in a message and shows it.",
-    "items": [
-      {"kind": "switch", "id": "encoded", "title": "Show the Base64 too", "checked": false}
-    ]
+    "items": []
   }
 }

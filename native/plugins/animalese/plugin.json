@@ -20,13 +20,11 @@
     "title": "Animalese",
     "description": "Reads short messages out in Animal Crossing voices.",
     "items": [
-      {"kind": "section", "title": "Voice"},
-      {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "50"},
-      {"kind": "input", "id": "speed", "title": "Speed", "value": "1"},
-      {"kind": "input", "id": "pitch", "title": "Pitch", "value": "1"},
       {"kind": "choice", "id": "voice", "title": "Voice", "options": ["High", "Medium", "Low", "Lowest"], "chosen": 0},
-      {"kind": "section", "title": "Messages"},
-      {"kind": "input", "id": "length", "title": "Longest message (characters)", "value": "50"},
+      {"kind": "input", "id": "speed", "title": "Speed", "value": "1", "shape": "slider 0.5 1.5 0.05 ×"},
+      {"kind": "input", "id": "pitch", "title": "Pitch", "value": "1", "shape": "slider 0.75 1.5 0.05 ×"},
+      {"kind": "input", "id": "volume", "title": "Volume", "value": "50", "shape": "slider 0 100 1 %"},
+      {"kind": "input", "id": "length", "title": "Longest message (characters)", "value": "50", "hint": "50"},
       {"kind": "switch", "id": "own", "title": "Your own messages", "checked": true}
     ]
   }

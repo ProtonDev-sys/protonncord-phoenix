@@ -15,8 +15,7 @@
     "title": "PlatformIndicators",
     "description": "Shows which devices people are on in the member list.",
     "items": [
-      {"kind": "switch", "id": "words", "title": "Words, not icons", "checked": false},
-      {"kind": "switch", "id": "bots", "title": "Bots", "checked": false}
+      {"kind": "choice", "id": "words", "title": "Show devices as", "options": ["Icons", "Words"], "chosen": 0}
     ]
   }
 }

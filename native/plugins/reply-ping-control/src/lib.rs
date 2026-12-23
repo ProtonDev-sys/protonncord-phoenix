@@ -17,11 +17,14 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "ReplyPingControl";
 const DESCRIPTION: &str = "Notifies you of replies to your messages that were sent without a ping.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Replies to you", ""),
-    Opt::switch("always", "Every reply", "", true),
-    Opt::field("users", "Always from", "User IDs", ""),
     Opt::switch("sound", "Sound", "", true),
+    // In the order of the switch this was.
+    Opt::choice("always", "Replies from", "", &[SOME, EVERYONE], EVERYONE),
+    Opt::only("always", SOME),
+    Opt::people("users", "People", "Notify Me of Replies"),
 ];
+const SOME: &str = "Only some people";
+const EVERYONE: &str = "Everyone";
 const SOUND: &str = "Windows Notify Messaging.wav";
 
 /// What a message is to the account.
@@ -54,11 +57,6 @@ fn reply(message: &Value, account: u64) -> Reply {
     Reply::Unpinged { author }
 }
 
-/// The user IDs in a comma-separated list.
-fn users(list: &str) -> Vec<u64> {
-    list.split([',', ' ', '\n']).filter_map(|id| id.trim().parse().ok()).collect()
-}
-
 struct Shared {
     host: Host,
     events: Events,
@@ -67,12 +65,17 @@ struct Shared {
 
 impl Shared {
     fn event(&self, event: &Event<'_>) {
+        // A reply to the account names it, and most messages do not.
+        if !event.json.contains(&event.account.to_string()) {
+            return;
+        }
         let Ok(message) = serde_json::from_str::<Value>(event.json) else { return };
         match reply(&message, event.account) {
             Reply::Other | Reply::Pinged => {}
             Reply::Own => self.host.log(LogLevel::INFO, "a reply to one of your messages, from you"),
             Reply::Unpinged { author } => {
-                if !self.options.on("always") && !users(&self.options.text("users")).contains(&author) {
+                // Discord notifies of every message in a DM itself.
+                if event.guild == 0 || (self.options.text("always") != EVERYONE && !self.options.ids("users").contains(&author)) {
                     return;
                 }
                 let name = user_name(&message["author"]).unwrap_or("Someone");
@@ -151,11 +154,5 @@ mod tests {
         let mut everyone = message("2", "1", &[]);
         everyone["mention_everyone"] = Value::Bool(true);
         assert_eq!(reply(&everyone, 1), Reply::Pinged);
-    }
-
-    #[test]
-    fn the_list_reads_ids() {
-        assert_eq!(users("12, 34,x\n56"), vec![12, 34, 56]);
-        assert!(users("").is_empty());
     }
 }

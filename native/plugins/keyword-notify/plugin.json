@@ -6,19 +6,22 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop", "tasks"],
-  "permissions": { "messages": ["read"], "discord": ["notifications"], "desktop": ["edit"] },
-  "description": "Notifies you of messages that match your keywords.",
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "messages": ["read"], "discord": ["notifications"] },
+  "description": "Notifies you of messages that have your keywords.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications", "Chat"],
   "settings": {
     "title": "KeywordNotify",
-    "description": "Notifies you of messages that match your keywords.",
+    "description": "Notifies you of messages that have your keywords.",
     "items": [
-      {"kind": "section", "title": "Keywords"},
+      {"kind": "input", "id": "keywords", "title": "", "value": "", "shape": "table Keyword, or /regex/i"},
+      {"kind": "input", "id": "only", "title": "Only from", "shape": "people chats channels servers"},
+      {"kind": "input", "id": "never", "title": "Never from", "shape": "people chats channels servers", "menu": "Ignore Keywords"},
+      {"kind": "switch", "id": "bots", "title": "From bots too", "checked": false},
       {"kind": "switch", "id": "notify", "title": "Notifications", "checked": true},
-      {"kind": "switch", "id": "sound", "title": "Sound", "checked": true},
-      {"kind": "button", "id": "edit", "title": "keywords.json", "label": "Edit keywords"}
+      {"kind": "section", "title": "Matches"},
+      {"kind": "text", "title": "No matches yet"}
     ]
   }
 }

@@ -8,14 +8,12 @@
   "enabled": false,
   "capabilities": ["commands", "actions", "tasks", "settings", "storage"],
   "permissions": { "discord": ["interface"], "messages": ["send"] },
-  "description": "Sends a message later, after a while or at a time.",
+  "description": "Sends a message later with /send-later: after a while, or at a time.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
   "settings": {
     "title": "ScheduledMessages",
-    "description": "Sends a message later, after a while or at a time.",
-    "items": [
-      {"kind": "section", "title": "Waiting", "subtitle": "Nothing yet. Use /send-later in a conversation."}
-    ]
+    "description": "Sends a message later with /send-later: after a while, or at a time.",
+    "items": []
   }
 }

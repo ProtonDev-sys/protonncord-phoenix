@@ -1,10 +1,10 @@
 //! LastActive: Equicord's plugin of the same name for Phoenix. A channel's
-//! menu gets Your Last Message, and a message's menu Author's Last Message:
-//! each finds the newest message of that person in the conversation with
-//! Discord's search and moves the chat to it.
+//! menu gets Jump to My Last Message, and a message's menu Jump to Their
+//! Last Message: each finds the newest message of that person in the
+//! conversation with Discord's search and moves the chat to it.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, NOT_FOUND, Plugin, 
+    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, NOT_FOUND, Plugin,
     Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, clicked_message, id_field, serde_json::Value};
@@ -13,8 +13,8 @@ const YOURS: &str = "yours";
 const AUTHORS: &str = "authors";
 
 const ITEMS: [MenuItem<'static>; 2] = [
-    MenuItem { menu: MENU_CHANNEL, id: YOURS, label: "Your Last Message", flags: 0, icon: MENU_ICON_NONE },
-    MenuItem { menu: MENU_MESSAGE, id: AUTHORS, label: "Author's Last Message", flags: 0, icon: MENU_ICON_NONE },
+    MenuItem { menu: MENU_CHANNEL, id: YOURS, label: "Jump to My Last Message", flags: 0, icon: MENU_ICON_NONE },
+    MenuItem { menu: MENU_MESSAGE, id: AUTHORS, label: "Jump to Their Last Message", flags: 0, icon: MENU_ICON_NONE },
 ];
 
 /// The conversation and whose message to find, from a click.

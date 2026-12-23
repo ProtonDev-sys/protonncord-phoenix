@@ -15,7 +15,7 @@ impl Plugin for NoRpc {
 
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
-        settings.publish_page("NoRPC", "Other programs on this computer cannot talk to Discord through its local RPC.")?;
+        settings.publish_page("NoRPC", "Programs on this PC cannot control Discord or add anything to your profile.")?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_NO_RPC)
     }

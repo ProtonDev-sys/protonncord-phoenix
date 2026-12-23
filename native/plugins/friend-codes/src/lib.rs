@@ -1,90 +1,38 @@
 //! FriendCodes: Equicord's plugin of the same name for Phoenix. The
 //! plugin's page lists your friend codes (Discord's friend invites) with
 //! when each expires and how often it was used, copies one's link, makes a
-//! new one and revokes them all.
+//! new one and revokes one or all of them.
 //!
-//! The list is read once Phoenix has signed in, after each change the
-//! plugin makes, and every five minutes.
+//! The list is read once Phoenix has signed in, whenever a button of the
+//! page is pressed, and every quarter of an hour for what changed elsewhere.
 
 use protoncord_phoenix_api::{
-    Actions, FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST, FRIEND_INVITES_REVOKE, Host, INVALID_STATE, LogLevel, PcStr, Plugin, Status,
-    TaskHandle, TimerAction, export_plugin,
+    Actions, ERROR, FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST, FRIEND_INVITES_REVOKE, Host, INVALID_STATE, LogLevel, NOT_FOUND, PcStr,
+    Plugin, Status, TaskHandle, TimerAction, export_plugin,
     options::{Options, Row},
 };
-use serde_json::Value;
+use protonncord_plugin_kit::invites::{self, Invite};
 use std::{
     ffi::c_void,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const TITLE: &str = "FriendCodes";
 const DESCRIPTION: &str = "Makes, copies and revokes your friend codes, the links anyone can add you with.";
 const MAKE: &str = "make";
 const REVOKE: &str = "revoke";
+/// The ID of the button that revokes one code, after which comes the code.
+const REVOKE_ONE: &str = "revoke.";
 /// The ID of the Copy button of a code, after which comes the code.
 const COPY: &str = "copy.";
-/// How often the list is read again.
-const EVERY: Duration = Duration::from_secs(300);
+/// How often to try until the list was read, and to read it again then.
+const UNTIL_READ: Duration = Duration::from_secs(5);
+const EVERY: Duration = Duration::from_secs(900);
+/// How many tries to sit out after one Discord refused.
+const SIT_OUT: u32 = 11;
 
-/// Seconds since 1970 of an ISO 8601 time such as
-/// `2026-12-12T10:00:00.000000+00:00`, read as UTC.
-fn seconds_of(time: &str) -> Option<i64> {
-    let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    // Howard Hinnant's days-from-civil.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
-}
-
-/// How long until `time`, in words.
-fn expires(time: &Value, now: i64) -> String {
-    let Some(at) = time.as_str().and_then(seconds_of) else { return "Never expires".into() };
-    let left = at - now;
-    let plural = |count: i64, unit: &str| format!("Expires in {count} {unit}{}", if count == 1 { "" } else { "s" });
-    match left {
-        ..=0 => "Expired".into(),
-        1..3600 => plural((left + 59) / 60, "minute"),
-        3600..86_400 => plural((left + 1800) / 3600, "hour"),
-        _ => plural((left + 43_200) / 86_400, "day"),
-    }
-}
-
-/// A friend code as the page shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Code {
-    code: String,
-    about: String,
-}
-
-/// A code is letters and digits; anything else is not listed.
-fn is_code(code: &str) -> bool {
-    !code.is_empty() && code.len() <= 32 && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
-}
-
-fn code(invite: &Value, now: i64) -> Option<Code> {
-    let code = invite["code"].as_str().filter(|code| is_code(code))?;
-    let uses = invite["uses"].as_u64().unwrap_or(0);
-    let used = match invite["max_uses"].as_u64() {
-        Some(0) | None => format!("used {uses} times"),
-        Some(most) => format!("used {uses} of {most}"),
-    };
-    Some(Code { code: code.to_owned(), about: format!("{} · {used}", expires(&invite["expires_at"], now)) })
-}
-
-/// Discord's list of friend invites, as the page shows them.
-fn codes(answer: &str, now: i64) -> Option<Vec<Code>> {
-    let invites: Value = serde_json::from_str(answer).ok()?;
-    Some(invites.as_array()?.iter().filter_map(|invite| code(invite, now)).collect())
-}
-
-fn rows(codes: Option<&[Code]>) -> Vec<Row> {
+fn rows(codes: Option<&[Invite]>) -> Vec<Row> {
     let mut rows = vec![Row::Button {
         id: MAKE.into(),
         title: "Make a friend code".into(),
@@ -102,6 +50,15 @@ fn rows(codes: Option<&[Code]>) -> Vec<Row> {
                     subtitle: code.about.clone(),
                     label: "Copy".into(),
                 });
+                rows.push(
+                    Row::Button {
+                        id: format!("{REVOKE_ONE}{}", code.code),
+                        title: "Revoke this code".into(),
+                        subtitle: String::new(),
+                        label: "Revoke".into(),
+                    }
+                    .under(),
+                );
             }
             rows.push(Row::Button {
                 id: REVOKE.into(),
@@ -114,17 +71,20 @@ fn rows(codes: Option<&[Code]>) -> Vec<Row> {
     rows
 }
 
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
+/// How reading the list went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Done,
+    /// Phoenix has not signed in.
+    TooEarly,
+    Refused,
 }
 
 struct Shared {
     host: Host,
     actions: Actions,
     options: Options,
-    codes: Mutex<Option<Vec<Code>>>,
-    /// When the list was last read.
-    read_at: Mutex<Option<Instant>>,
+    codes: Mutex<Option<Vec<Invite>>>,
 }
 
 impl Shared {
@@ -133,64 +93,66 @@ impl Shared {
         let _ = self.options.set_extra(rows(codes.as_deref()));
     }
 
-    /// Reads the list again and shows it.
-    fn read(&self) {
-        match self.actions.friend_invites(FRIEND_INVITES_LIST, "") {
-            Ok(answer) => {
-                let found = codes(&answer, now());
-                let count = found.as_ref().map_or(0, Vec::len);
-                *self.codes.lock().unwrap_or_else(PoisonError::into_inner) = found;
-                self.options.set_notice("");
-                self.host.log(LogLevel::INFO, &format!("listed your friend codes: {count}"));
-            }
-            // Phoenix has not signed in yet: the timer asks again.
-            Err(INVALID_STATE) => return,
-            Err(status) => {
-                self.host.log(LogLevel::WARN, &format!("could not list your friend codes: status {status}"));
-                self.options.set_notice("Could not read your friend codes. Discord did not answer as expected.");
-            }
-        }
-        *self.read_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-        self.show();
+    /// Says at the foot of the page that `what` could not be done.
+    fn failed(&self, what: &str, status: Status) {
+        self.host.log(LogLevel::WARN, &format!("could not {what}: status {status}"));
+        self.options.set_notice(&format!("Discord did not {what}. Try again in a moment."));
     }
 
-    /// Reads the list when it was never read or was read long ago.
-    fn read_if_old(&self) {
-        let old = self.read_at.lock().unwrap_or_else(PoisonError::into_inner).is_none_or(|at| at.elapsed() >= EVERY);
-        if old {
-            self.read();
+    /// Reads the list again and shows it. Codes read before stay when it
+    /// cannot be.
+    fn read(&self) -> Read {
+        let answer = match self.actions.friend_invites(FRIEND_INVITES_LIST, "") {
+            Ok(answer) => answer,
+            Err(INVALID_STATE) => return Read::TooEarly,
+            Err(status) => {
+                self.failed("list your friend codes", status);
+                return Read::Refused;
+            }
+        };
+        let Some(found) = invites::list(&answer, invites::now()) else {
+            self.failed("list your friend codes", ERROR);
+            return Read::Refused;
+        };
+        self.host.log(LogLevel::INFO, &format!("listed your friend codes: {}", found.len()));
+        *self.codes.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+        self.options.set_notice("");
+        self.show();
+        Read::Done
+    }
+
+    /// Makes or revokes codes, and lists what there is then.
+    fn change(&self, action: u32, code: &str, what: &str, done: &str) {
+        match self.actions.friend_invites(action, code) {
+            Ok(_) => {
+                self.host.log(LogLevel::INFO, done);
+                self.read();
+            }
+            // It expired, or was revoked elsewhere: the list shows so.
+            Err(NOT_FOUND) if !code.is_empty() => {
+                self.read();
+            }
+            Err(status) => self.failed(what, status),
         }
     }
 
     fn event(&self, id: &str) {
-        match id {
-            MAKE => match self.actions.friend_invites(FRIEND_INVITES_CREATE, "") {
-                Ok(_) => {
-                    self.host.log(LogLevel::INFO, "made a friend code");
+        if id == MAKE {
+            self.change(FRIEND_INVITES_CREATE, "", "make a friend code", "made a friend code");
+        } else if id == REVOKE {
+            self.change(FRIEND_INVITES_REVOKE, "", "revoke your friend codes", "revoked your friend codes");
+        } else if let Some(code) = id.strip_prefix(REVOKE_ONE).filter(|code| invites::is_code(code)) {
+            self.change(FRIEND_INVITES_REVOKE, code, "revoke that code", "revoked a friend code");
+        } else if let Some(code) = id.strip_prefix(COPY) {
+            let codes = self.codes.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(link) = codes.iter().flatten().find(|own| own.code == code).map(Invite::link) else { return };
+            drop(codes);
+            match self.host.desktop().and_then(|desktop| desktop.set_clipboard_text(&link)) {
+                Ok(()) => {
+                    self.host.log(LogLevel::INFO, "copied a friend code");
                     self.read();
                 }
-                Err(status) => {
-                    self.host.log(LogLevel::WARN, &format!("could not make a friend code: status {status}"));
-                    self.options.set_notice("Could not make a friend code. Discord did not answer as expected.");
-                }
-            },
-            REVOKE => match self.actions.friend_invites(FRIEND_INVITES_REVOKE, "") {
-                Ok(_) => {
-                    self.host.log(LogLevel::INFO, "revoked your friend codes");
-                    self.read();
-                }
-                Err(status) => {
-                    self.host.log(LogLevel::WARN, &format!("could not revoke your friend codes: status {status}"));
-                    self.options.set_notice("Could not revoke your friend codes. Discord did not answer as expected.");
-                }
-            },
-            _ => {
-                let Some(code) = id.strip_prefix(COPY).filter(|code| is_code(code)) else { return };
-                let copied = self.host.desktop().and_then(|desktop| desktop.set_clipboard_text(&format!("https://discord.gg/{code}")));
-                match copied {
-                    Ok(()) => self.host.log(LogLevel::INFO, "copied a friend code"),
-                    Err(_) => self.options.set_notice("This plugin cannot copy: allow it to use the clipboard."),
-                }
+                Err(_) => self.options.set_notice("This plugin cannot copy: allow it to use the clipboard."),
             }
         }
     }
@@ -198,14 +160,14 @@ impl Shared {
 
 struct FriendCodes {
     shared: Arc<Shared>,
-    timer: Option<TaskHandle>,
+    /// What reads the list at first, and what reads it again.
+    timers: Vec<TaskHandle>,
 }
 
 impl Plugin for FriendCodes {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared =
-            Shared { host, actions: host.actions()?, options: Options::load(host, &[])?, codes: Mutex::new(None), read_at: Mutex::new(None) };
-        Ok(Self { shared: Arc::new(shared), timer: None })
+        let shared = Shared { host, actions: host.actions()?, options: Options::load(host, &[])?, codes: Mutex::new(None) };
+        Ok(Self { shared: Arc::new(shared), timers: Vec::new() })
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -216,16 +178,31 @@ impl Plugin for FriendCodes {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_event), user)? };
+        let tasks = shared.host.tasks()?;
         let reader = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(Duration::from_secs(1), Duration::from_secs(5), move || {
-            reader.read_if_old();
+        let mut sit_out = 0;
+        self.timers.push(tasks.every(Duration::from_secs(1), UNTIL_READ, move || {
+            if sit_out > 0 {
+                sit_out -= 1;
+                return TimerAction::Continue;
+            }
+            match reader.read() {
+                Read::Done => return TimerAction::Stop,
+                Read::TooEarly => {}
+                Read::Refused => sit_out = SIT_OUT,
+            }
+            TimerAction::Continue
+        })?);
+        let reader = Arc::clone(shared);
+        self.timers.push(tasks.every(EVERY, EVERY, move || {
+            reader.read();
             TimerAction::Continue
         })?);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), Status> {
-        self.timer = None;
+        self.timers.clear();
         Ok(())
     }
 }
@@ -251,29 +228,19 @@ export_plugin! {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const NOW: i64 = 1_765_000_000;
-
-    #[test]
-    fn codes_are_listed_with_when_they_expire_and_their_uses() {
-        let answer = r#"[{"code":"abc123","uses":1,"max_uses":5,"expires_at":"2025-12-12T05:46:40+00:00"},
-            {"code":"forever","uses":0,"max_uses":0,"expires_at":null},
-            {"code":"../bad","uses":0}]"#;
-        let codes = codes(answer, NOW).unwrap();
-        assert_eq!(codes.len(), 2);
-        assert_eq!(codes[0].about, "Expires in 6 days · used 1 of 5");
-        assert_eq!(codes[1].about, "Never expires · used 0 times");
-        assert_eq!(super::codes("{}", NOW), None);
-    }
+    use protonncord_plugin_kit::serde_json::{self, Value};
 
     #[test]
     fn the_page_has_copy_buttons_and_revoke_only_with_codes() {
         let none = rows(Some(&[]));
         assert_eq!(none.len(), 2);
-        let one = [Code { code: "abc".into(), about: "x".into() }];
+        let one = [Invite { code: "abc".into(), about: "x".into() }];
         let shown = rows(Some(&one));
         assert!(matches!(&shown[1], Row::Button { id, title, .. } if id == "copy.abc" && title == "discord.gg/abc"));
-        assert!(matches!(&shown[2], Row::Button { id, .. } if id == REVOKE));
+        // One code is revoked from a row folded under it.
+        let Row::Under(under) = &shown[2] else { panic!() };
+        assert!(matches!(&**under, Row::Button { id, .. } if id == "revoke.abc"));
+        assert!(matches!(&shown[3], Row::Button { id, .. } if id == REVOKE));
     }
 
     #[test]

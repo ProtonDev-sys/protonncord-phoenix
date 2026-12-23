@@ -9,29 +9,18 @@ use protoncord_phoenix_api::{
 };
 use std::{
     ffi::c_void,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const NAMESPACE: &str = "settings";
+const DESCRIPTION: &str = "Removes what Discord collects from its analytics and performance reports.";
 
-struct Toggle {
-    id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-}
-
-const OPTIONS: [Toggle; 2] = [
-    Toggle {
-        id: "analytics",
-        title: "Analytics",
-        subtitle: "",
-    },
-    Toggle {
-        id: "metrics",
-        title: "Performance metrics",
-        subtitle: "",
-    },
-];
+/// The switches' IDs and titles; `METRICS` is the second's place.
+const OPTIONS: [(&str, &str); 2] = [("analytics", "Analytics"), ("metrics", "Performance metrics")];
+const METRICS: usize = 1;
 
 struct NoTrack {
     host: Host,
@@ -39,23 +28,28 @@ struct NoTrack {
     requests: Requests,
     /// Which of `OPTIONS` are on, by index.
     on: Mutex<[bool; 2]>,
+    /// This build's metrics cannot be stopped, so there is no switch for
+    /// them: the analytics are removed all the same.
+    no_metrics: AtomicBool,
 }
 
 impl NoTrack {
-    fn apply(&self, [analytics, metrics]: [bool; 2]) -> Result<(), Status> {
-        let rules: &[(&str, u32)] = if analytics { &[("/science", REQUEST_EMPTY)] } else { &[] };
-        self.requests.set_rules(rules)?;
-        self.requests.set_flags(if metrics { REQUESTS_NO_METRICS } else { 0 })
+    /// Removes what the option at `index` is for, or stops doing so.
+    fn apply(&self, index: usize, on: bool) -> Result<(), Status> {
+        if index == METRICS {
+            self.requests.set_flags(if on { REQUESTS_NO_METRICS } else { 0 })
+        } else {
+            self.requests.set_rules(if on { &[("/science", REQUEST_EMPTY)] } else { &[] })
+        }
     }
 
     fn publish(&self, on: [bool; 2], error: &str) -> Result<(), Status> {
-        let mut items = vec![SettingsItem::Section { title: "What is removed", subtitle: "" }];
-        items.extend(OPTIONS.iter().zip(on).map(|(option, checked)| SettingsItem::Switch {
-            id: option.id,
-            title: option.title,
-            subtitle: option.subtitle,
-            checked,
-        }));
+        let shown = if self.no_metrics.load(Ordering::Relaxed) { METRICS } else { OPTIONS.len() };
+        let mut items: Vec<SettingsItem<'_>> = OPTIONS[..shown]
+            .iter()
+            .zip(on)
+            .map(|(&(id, title), checked)| SettingsItem::Switch { id, title, subtitle: "", checked })
+            .collect();
         if !error.is_empty() {
             items.push(SettingsItem::Text { title: "NoTrack", subtitle: error });
         }
@@ -69,15 +63,15 @@ impl NoTrack {
     }
 
     fn toggle(&self, id: &str, value: bool) {
-        let Some(index) = OPTIONS.iter().position(|option| option.id == id) else { return };
+        let Some(index) = OPTIONS.iter().position(|(own, _)| *own == id) else { return };
         let mut on = self.on.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = *on;
         next[index] = value;
-        if self.apply(next).and_then(|()| self.save(next)).is_ok() {
+        if self.apply(index, value).and_then(|()| self.save(next)).is_ok() {
             *on = next;
             let _ = self.publish(next, "");
         } else {
-            let _ = self.apply(*on);
+            let _ = self.apply(index, on[index]);
             let _ = self.publish(*on, "Could not change this setting.");
         }
     }
@@ -90,20 +84,27 @@ impl Plugin for NoTrack {
             Some([analytics, metrics]) => [*analytics != 0, *metrics != 0],
             _ => [true, true],
         };
-        Ok(Self { host, settings: host.settings()?, requests: host.requests()?, on: Mutex::new(on) })
+        Ok(Self {
+            host,
+            settings: host.settings()?,
+            requests: host.requests()?,
+            on: Mutex::new(on),
+            no_metrics: AtomicBool::new(false),
+        })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let on = *self.on.lock().unwrap_or_else(PoisonError::into_inner);
-        self.settings.publish_page("NoTrack", "Removes what Discord collects from the reports it sends.")?;
-        self.publish(on, "")?;
+        self.settings.publish_page("NoTrack", DESCRIPTION)?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.settings.set_handler(Some(on_action), (self as *mut Self).cast())? };
-        match self.apply(on) {
-            Err(UNSUPPORTED) => self.publish(on, "This Phoenix build cannot stop performance metrics."),
-            result => result,
+        self.apply(0, on[0])?;
+        match self.apply(METRICS, on[METRICS]) {
+            Err(UNSUPPORTED) => self.no_metrics.store(true, Ordering::Relaxed),
+            result => result?,
         }
+        self.publish(on, "")
     }
 }
 

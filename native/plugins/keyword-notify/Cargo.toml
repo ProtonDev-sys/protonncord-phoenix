@@ -12,5 +12,4 @@ crate-type = ["cdylib"]
 protoncord-phoenix-api.workspace = true
 protonncord-plugin-kit.workspace = true
 regex.workspace = true
-serde.workspace = true
 serde_json.workspace = true

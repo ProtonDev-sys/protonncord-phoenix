@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 8,
   "enabled": false,
-  "capabilities": ["send", "settings", "storage"],
+  "capabilities": ["send", "settings"],
   "permissions": { "messages": ["rewrite"] },
   "description": "Replies you send do not ping the person you reply to.",
   "authors": ["ProtonnCord"],

@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -34,7 +34,6 @@ const SERVICES: &[(&str, &str, &str)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Under song links", ""),
     Opt::switch("title", "Title and artist", "", true),
     Opt::section("Services", ""),
     Opt::switch("spotify", "Spotify", "", true),
@@ -46,6 +45,10 @@ const OPTIONS: &[Opt] = &[
     Opt::switch("soundcloud", "SoundCloud", "", true),
     Opt::switch("amazon-music", "Amazon Music", "", true),
 ];
+
+/// The hosts `song_link` knows, to tell most messages have no song link
+/// without reading them.
+const HOSTS: &[&str] = &["spotify.com", "music.apple.com", "itunes.apple.com", "music.youtube.com", "tidal.com", "deezer.com"];
 
 /// The most song links looked up in one message.
 const MOST_LINKS: usize = 3;
@@ -213,20 +216,36 @@ fn service_of(link: &str) -> &'static str {
     }
 }
 
+/// A search for the song on `service`, for the ones song.link names without
+/// a link to the song there.
+fn search(service: &str, song: &Song) -> Option<String> {
+    let (title, artist) = song.title.as_ref()?;
+    let address = match service {
+        "appleMusic" => "https://music.apple.com/search?term=",
+        "youtubeMusic" => "https://music.youtube.com/search?q=",
+        "youtube" => "https://www.youtube.com/results?search_query=",
+        "soundcloud" => "https://soundcloud.com/search?q=",
+        _ => return None,
+    };
+    let words: String = format!("{title} {artist}").chars().take(80).collect();
+    Some(format!("{address}{}", encode(&words)))
+}
+
 /// The lines under a message for `song`, whose link was on `source`: its
-/// title, then its links on the other chosen services, as many to a line
-/// as fit.
+/// title, then its links on the other chosen services, or a search there,
+/// as many to a line as fit.
 fn lines(song: &Song, source: &str, title: bool, chosen: impl Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
     if title && let Some((name, artist)) = &song.title {
-        lines.push(format!("♪ {} — {}", plain(name), plain(artist)));
+        lines.push(format!("♪ {} by {}", plain(name), plain(artist)));
     }
     let mut line = String::new();
     for (switch, service, shown) in SERVICES {
-        let Some((_, url)) = song.links.iter().find(|(known, _)| known == service) else { continue };
         if !chosen(switch) || *service == source {
             continue;
         }
+        let link = song.links.iter().find(|(known, _)| known == service).map(|(_, url)| url.clone());
+        let Some(url) = link.or_else(|| search(service, song)) else { continue };
         let link = format!("[{shown}](<{url}>)");
         if link.len() > MOST_LINE {
             continue;
@@ -256,6 +275,10 @@ impl Shared {
         self.host.log(level, &format!("SongLink: {message}"));
     }
 
+    fn songs(&self) -> MutexGuard<'_, HashMap<String, Lookup>> {
+        self.songs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The lines to draw under a message reading `content`.
     fn render(self: &Arc<Self>, content: &str) -> Option<Change> {
         let links = song_links(content);
@@ -263,32 +286,36 @@ impl Shared {
             return None;
         }
         let mut change = Change::default();
-        let mut songs = self.songs.lock().unwrap_or_else(PoisonError::into_inner);
-        for link in links {
-            match songs.get(&link) {
-                Some(Lookup::Found(song)) => {
-                    change.accessories.extend(lines(song, service_of(&link), self.options.on("title"), |switch| self.options.on(switch)));
+        let mut unknown = Vec::new();
+        {
+            let mut songs = self.songs();
+            for link in links {
+                match songs.get(&link) {
+                    Some(Lookup::Found(song)) => {
+                        let chosen = |switch: &str| self.options.on(switch);
+                        change.accessories.extend(lines(song, service_of(&link), self.options.on("title"), chosen));
+                    }
+                    Some(Lookup::Pending) => {}
+                    Some(Lookup::Failed(at)) if at.elapsed() < RETRY => {}
+                    _ => {
+                        // Kept songs stay few: past the limit, all but the
+                        // lookups under way are forgotten.
+                        if songs.len() >= MOST_SONGS {
+                            songs.retain(|_, lookup| matches!(lookup, Lookup::Pending));
+                        }
+                        songs.insert(link.clone(), Lookup::Pending);
+                        unknown.push(link);
+                    }
                 }
-                Some(Lookup::Pending) => {}
-                Some(Lookup::Failed(at)) if at.elapsed() < RETRY => {}
-                _ => {
-                    // Kept songs stay few: past the limit, all but the
-                    // lookups under way are forgotten.
-                    if songs.len() >= MOST_SONGS {
-                        songs.retain(|_, lookup| matches!(lookup, Lookup::Pending));
-                    }
-                    let shared = Arc::clone(self);
-                    let asked = link.clone();
-                    match self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.look_up(asked))) {
-                        // A dropped handle would cancel the lookup.
-                        Ok(task) => {
-                            task.detach();
-                            songs.insert(link, Lookup::Pending);
-                        }
-                        Err(_) => {
-                            songs.insert(link, Lookup::Failed(Instant::now()));
-                        }
-                    }
+            }
+        }
+        for link in unknown {
+            let (shared, asked) = (Arc::clone(self), link.clone());
+            match self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.look_up(asked))) {
+                // A dropped handle would cancel the lookup.
+                Ok(task) => task.detach(),
+                Err(_) => {
+                    self.songs().insert(link, Lookup::Failed(Instant::now()));
                 }
             }
         }
@@ -331,7 +358,7 @@ impl Shared {
             }
         };
         let found = matches!(lookup, Lookup::Found(_));
-        self.songs.lock().unwrap_or_else(PoisonError::into_inner).insert(link, lookup);
+        self.songs().insert(link, lookup);
         if found && let Ok(render) = self.host.render() {
             let _ = render.refresh();
         }
@@ -356,7 +383,12 @@ impl Plugin for SongLink {
         // drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_event), user)? };
         let renderer = Arc::clone(&shared);
-        shared.host.render()?.set(move |shown| renderer.render(&message(shown.json)?.content)?.answer())
+        shared.host.render()?.set(move |shown| {
+            if !HOSTS.iter().any(|host| shown.json.contains(host)) {
+                return None;
+            }
+            renderer.render(&message(shown.json)?.content)?.answer()
+        })
     }
 }
 
@@ -366,10 +398,9 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         let plugin = unsafe { &*user.cast::<SongLink>() };
         if let Ok(id) = unsafe { id.as_str() }
             && plugin.shared.options.handle(id, value) == Ok(true)
+            && let Ok(render) = plugin.shared.host.render()
         {
-            if let Ok(render) = plugin.shared.host.render() {
-                let _ = render.refresh();
-            }
+            let _ = render.refresh();
         }
     });
 }
@@ -435,7 +466,7 @@ mod tests {
             links: SERVICES.iter().map(|(_, service, _)| (service.to_string(), format!("https://example.org/{}", "x".repeat(60)))).collect(),
         };
         let all = lines(&song, "", true, |_| true);
-        assert_eq!(all[0], "♪ A \\*bold\\* \\[song\\] — Artist");
+        assert_eq!(all[0], "♪ A \\*bold\\* \\[song\\] by Artist");
         assert!(all.len() > 2, "the links need more than one line");
         assert!(all.iter().all(|line| line.chars().count() <= MOST_LINE));
         let some = lines(&song, "", false, |switch| switch == "tidal");
@@ -443,6 +474,34 @@ mod tests {
         assert!(some[0].starts_with("[TIDAL](<https://example.org/"));
         assert!(lines(&song, "tidal", false, |switch| switch == "tidal").is_empty());
         assert_eq!(service_of("https://open.spotify.com/track/x"), "spotify");
+    }
+
+    #[test]
+    fn services_without_a_link_get_a_search() {
+        let mut song = Song {
+            title: Some(("Halo (Live)".into(), "Beyoncé".into())),
+            links: vec![("tidal".into(), "https://tidal.com/track/1".into())],
+        };
+        assert_eq!(
+            lines(&song, "", false, |switch| ["apple-music", "tidal", "deezer"].contains(&switch)),
+            ["[Apple Music](<https://music.apple.com/search?term=Halo%20%28Live%29%20Beyonc%C3%A9>) · [TIDAL](<https://tidal.com/track/1>)"]
+        );
+        song.title = None;
+        assert_eq!(lines(&song, "", false, |_| true), ["[TIDAL](<https://tidal.com/track/1>)"]);
+    }
+
+    #[test]
+    fn every_song_link_is_on_a_host_looked_for() {
+        for link in [
+            "https://play.spotify.com/track/x",
+            "https://itunes.apple.com/gb/album/a/1",
+            "https://music.apple.com/gb/album/a/1",
+            "https://music.youtube.com/watch?v=x",
+            "https://listen.tidal.com/track/1",
+            "https://deezer.com/track/1",
+        ] {
+            assert!(song_link(link).is_some() && HOSTS.iter().any(|host| link.contains(host)), "{link}");
+        }
     }
 
     #[test]

@@ -169,17 +169,19 @@ pub(crate) fn now_unix() -> i64 {
         .map_or(0, |since| since.as_secs() as i64)
 }
 
-/// `3:12 / 15:00`.
+/// `3:12 / 15:00`, or `15:00` before it is begun; `2 / 5` for an
+/// achievement, which counts and does not take a time.
 pub(crate) fn format_progress(quest: &Quest) -> String {
     let clock = |seconds: f64| {
         let seconds = seconds.max(0.0) as u64;
         format!("{}:{:02}", seconds / 60, seconds % 60)
     };
-    format!(
-        "{} / {}",
-        clock(quest.progress.min(quest.target)),
-        clock(quest.target)
-    )
+    let count = |number: f64| (number.max(0.0) as u64).to_string();
+    let show: &dyn Fn(f64) -> String = if matches!(quest.kind, Kind::Achievement { .. }) { &count } else { &clock };
+    if quest.progress <= 0.0 {
+        return show(quest.target);
+    }
+    format!("{} / {}", show(quest.progress.min(quest.target)), show(quest.target))
 }
 
 #[cfg(test)]
@@ -235,5 +237,11 @@ mod tests {
         assert_eq!(quests[1].kind, Kind::Play { application: "900000000000000002".into() });
         assert_eq!(quests[2].kind, Kind::Stream);
         assert_eq!(format_progress(&quests[0]), "2:00 / 15:00");
+        let mut quest = quests[0].clone();
+        quest.progress = 0.0;
+        assert_eq!(format_progress(&quest), "15:00");
+        quest.kind = Kind::Achievement { application: "1".into() };
+        (quest.progress, quest.target) = (2.0, 5.0);
+        assert_eq!(format_progress(&quest), "2 / 5");
     }
 }

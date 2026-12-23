@@ -1,15 +1,16 @@
-//! ServerInfo: a server's menu gets **Server Info**, a window with what
+//! ServerInfo: a server's menu gets **View Server Info**, a window with what
 //! Phoenix knows of the server: when it was made, its owner, members,
 //! roles, boosts and more, with a button that copies it.
 
 use protoncord_phoenix_api::{
-    Dialog, DialogOutcome, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MenuItem, Plugin, Status,
+    Dialog, DialogOutcome, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MenuItem, NOT_FOUND, Plugin, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, header::Moment, servers, snowflake_millis};
 
 const ITEM: &str = "server-info";
 const TITLE: &str = "Server info";
+const DESCRIPTION: &str = "Shows a server's owner, age, members, roles and boosts from its menu.";
 
 /// Discord's verification levels.
 fn verification(level: u64) -> &'static str {
@@ -29,9 +30,9 @@ fn made(id: u64) -> String {
     format!("{:04}-{:02}-{:02}", moment.year, moment.month, moment.day)
 }
 
-/// The window's lines, in markdown.
+/// The window's lines, which are also what the Copy button copies.
 fn describe(guild: &servers::Guild) -> String {
-    let mut lines = vec![format!("**{}**", guild.name), format!("ID: {}", guild.id), format!("Created: {}", made(guild.id))];
+    let mut lines = vec![guild.name.clone(), format!("ID: {}", guild.id), format!("Created: {}", made(guild.id))];
     if guild.owner_id != 0 {
         lines.push(match &guild.owner_name {
             Some(name) => format!("Owner: {name} ({})", guild.owner_id),
@@ -59,21 +60,30 @@ fn describe(guild: &servers::Guild) -> String {
     lines.join("\n")
 }
 
-/// The text the Copy button copies: the lines without their bold.
-fn plain(text: &str) -> String {
-    text.replace("**", "")
-}
-
 fn show(host: Host, guild: u64) -> Result<(), Status> {
-    let found = host.channels()?.guild(guild)?;
-    let guild = servers::guild(&found).ok_or(protoncord_phoenix_api::ERROR)?;
+    let desktop = host.desktop()?;
+    let tell = |body: &str, buttons: &[&str]| {
+        desktop.show(&Dialog { title: TITLE, body, markdown: false, buttons, image: None, active: None })
+    };
+    let found = match host.channels()?.guild(guild) {
+        Ok(found) => servers::guild(&found),
+        Err(NOT_FOUND) => {
+            tell("Discord has not loaded this server yet.", &[])?;
+            return Ok(());
+        }
+        Err(status) => {
+            host.log(LogLevel::WARN, &format!("could not read the server's info: {status}"));
+            None
+        }
+    };
+    let Some(guild) = found else {
+        tell("The server's info could not be read.", &[])?;
+        return Ok(());
+    };
     let body = describe(&guild);
     host.log(LogLevel::INFO, &format!("showing a server's info ({} roles)", guild.roles().count()));
-    let desktop = host.desktop()?;
-    let outcome =
-        desktop.show(&Dialog { title: TITLE, body: &body, markdown: true, buttons: &["Copy"], image: None, active: None })?;
-    if outcome == DialogOutcome::Button(0) {
-        desktop.set_clipboard_text(&plain(&body))?;
+    if tell(&body, &["Copy"])? == DialogOutcome::Button(0) {
+        desktop.set_clipboard_text(&body)?;
         host.log(LogLevel::INFO, "copied a server's info");
     }
     Ok(())
@@ -90,7 +100,7 @@ impl Plugin for ServerInfo {
 
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
-        settings.publish_page("ServerInfo", "Adds Server Info to a server's menu.")?;
+        settings.publish_page("ServerInfo", DESCRIPTION)?;
         let host = self.host;
         let menus = host.menus()?;
         menus.set_handler(move |click| {
@@ -102,7 +112,7 @@ impl Plugin for ServerInfo {
                 host.log(LogLevel::WARN, &format!("could not show the server's info: {status}"));
             }
         })?;
-        menus.set_items(&[MenuItem { menu: MENU_GUILD, id: ITEM, label: "Server Info", flags: 0, icon: MENU_ICON_DETAILS }])
+        menus.set_items(&[MenuItem { menu: MENU_GUILD, id: ITEM, label: "View Server Info", flags: 0, icon: MENU_ICON_DETAILS }])
     }
 }
 
@@ -130,10 +140,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             describe(&guild),
-            "**Tea Room**\nID: 175928847299117063\nCreated: 2016-04-30\nOwner: Ann (4)\nMembers: 40, 12 online\nRoles: 1\n\
+            "Tea Room\nID: 175928847299117063\nCreated: 2016-04-30\nOwner: Ann (4)\nMembers: 40, 12 online\nRoles: 1\n\
              Boosts: 3 (level 1)\nVerification: Medium\nInvite link: discord.gg/tea"
         );
-        assert!(plain(&describe(&guild)).starts_with("Tea Room\n"));
     }
 
     #[test]

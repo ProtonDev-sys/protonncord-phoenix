@@ -15,8 +15,8 @@ use std::{
 use windows::Win32::{
     Foundation::CloseHandle,
     System::{
-        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
+        Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ},
     },
 };
 
@@ -108,18 +108,16 @@ impl With {
     }
 
     /// Starts it, giving the process to stop with [`phoenix::stop`].
-    fn start(self, home: &Path, signed_in: bool) -> Result<u32> {
+    /// To no account: what is measured starts Phoenix many times.
+    fn start(self, home: &Path) -> Result<u32> {
         if self == Self::ProtonnCord {
-            let phoenix = if signed_in { Phoenix::launch(home, &[])? } else { Phoenix::launch_signed_out(home, &[])? };
+            let phoenix = Phoenix::launch_signed_out(home, &[])?;
             let pid = phoenix.pid;
             // The caller stops it, once it has timed or measured it.
             std::mem::forget(phoenix);
             return Ok(pid);
         }
-        let data = if signed_in { phoenix::test_data()? } else { phoenix::signed_out_data()? };
-        if signed_in {
-            phoenix::wait_to_sign_in()?;
-        }
+        let data = phoenix::signed_out_data()?;
         phoenix::fresh_start(&data);
         let child = Command::new(files::phoenix()?)
             .args(phoenix::ARGUMENTS)
@@ -178,8 +176,7 @@ pub fn startup_time(runs: usize) -> Result {
     for run in 0..=runs {
         for (with, times) in &mut results {
             let clock = Instant::now();
-            // To no account: this starts Phoenix many times.
-            let pid = with.start(&home, false)?;
+            let pid = with.start(&home)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             let elapsed = clock.elapsed().as_millis() as u64;
             // The host writes its log once the window is starting.
@@ -221,26 +218,90 @@ fn private_memory(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
+/// What one plugin's process is and has used.
+struct Used {
+    /// The name of the plugin's library.
+    plugin: String,
+    committed: u64,
+    resident: u64,
+    /// Processor time since it started, in milliseconds.
+    busy: f64,
+}
+
+/// What the plugin process `pid` is and has used so far.
+fn used(pid: u32) -> Option<Used> {
+    let (committed, resident) = private_memory(pid)?;
+    // SAFETY: the handle is only queried and closed, and every buffer is as
+    // large as stated.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let mut times = [Default::default(); 4];
+        let [made, ended, kernel, user] = &mut times;
+        let _ = GetProcessTimes(process, made, ended, kernel, user);
+        let mut modules = [Default::default(); 256];
+        let mut needed = 0;
+        let _ = K32EnumProcessModules(process, modules.as_mut_ptr(), size_of_val(&modules) as u32, &mut needed);
+        let loaded = (needed as usize / size_of_val(&modules[0])).min(modules.len());
+        let plugin = modules[..loaded].iter().find_map(|&module| {
+            let mut name = [0u16; 1024];
+            let length = K32GetModuleFileNameExW(Some(process), Some(module), &mut name) as usize;
+            let path = String::from_utf16_lossy(&name[..length]).to_lowercase();
+            // Beside its program and Windows' own, a plugin's process has
+            // loaded only the copy the host made of the plugin's library.
+            let own = path.ends_with(".dll") && !path.contains(r"\windows\");
+            own.then(|| std::path::Path::new(&path).file_stem().map(|stem| stem.to_string_lossy().into_owned())).flatten()
+        });
+        let _ = CloseHandle(process);
+        let ticks = |time: windows::Win32::Foundation::FILETIME| (u64::from(time.dwHighDateTime) << 32) + u64::from(time.dwLowDateTime);
+        let busy = (ticks(times[2]) + ticks(times[3])) as f64 / 10_000.0;
+        Some(Used { plugin: plugin.unwrap_or_else(|| format!("process {pid}")), committed, resident, busy })
+    }
+}
+
+/// Lists what each plugin's process uses, the largest first, and how busy
+/// it is while nobody does anything.
+fn each_plugin(phoenix: u32) {
+    const WATCHED: Duration = Duration::from_secs(60);
+    let look = || -> Vec<Used> { phoenix::children(phoenix, "protoncord-plugin.exe").into_iter().filter_map(used).collect() };
+    let before = look();
+    thread::sleep(WATCHED);
+    let mut after = look();
+    after.sort_by_key(|one| std::cmp::Reverse(one.committed));
+    println!("{:>9} {:>9} {:>9} {:>10}  plugin", "committed", "resident", "start ms", "ms a minute");
+    for one in &after {
+        let was = before.iter().find(|was| was.plugin == one.plugin).map_or(0.0, |was| was.busy);
+        println!("{:>6} KB {:>6} KB {:>9.0} {:>10.1}  {}", one.committed, one.resident, was, one.busy - was, one.plugin);
+    }
+}
+
 /// Compares the memory of Phoenix alone, of Phoenix with ProtonnCord and
 /// `plugins`, and of those plugins' own processes, `SETTLED` after the
-/// window shows.
+/// window shows. The last run lists each plugin's.
 pub fn memory(plugins: &[&str]) -> Result {
     const SETTLED: Duration = Duration::from_secs(40);
     const RUNS: usize = 3;
     files::build()?;
     let home = files::test_home("memory")?;
-    for plugin in plugins {
+    let all: Vec<String> = if plugins == ["all"] {
+        crate::pages::bundled()?.into_iter().map(|(folder, ..)| folder).filter(|folder| !crate::pages::LEFT_OFF.contains(&folder.as_str())).collect()
+    } else {
+        plugins.iter().map(|&plugin| plugin.to_owned()).collect()
+    };
+    for plugin in &all {
         crate::catalogue::install_approved(&home, plugin)?;
     }
     let mut medians = Vec::new();
     for with in With::BOTH {
         let (mut committed, mut resident) = (Vec::new(), Vec::new());
         for run in 1..=RUNS {
-            let pid = with.start(&home, true)?;
+            let pid = with.start(&home)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
             thread::sleep(SETTLED);
             let phoenix = private_memory(pid);
             let sandboxes: Vec<_> = phoenix::children(pid, "protoncord-plugin.exe").into_iter().filter_map(private_memory).collect();
+            if run == RUNS && !sandboxes.is_empty() {
+                each_plugin(pid);
+            }
             phoenix::stop(pid);
             shown?;
             let (commit, set) = phoenix.ok_or("Phoenix ended before it was measured")?;

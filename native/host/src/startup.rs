@@ -553,7 +553,7 @@ pub(crate) unsafe fn guarded<T>(
     name: &'static str,
     install: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    if let Some(why) = crash_guard::refused(name) {
+    if let Some(why) = crash_guard::refused(name).or_else(|| left_out(name)) {
         return Err(why);
     }
     crate::timeline::part("install", name, || {
@@ -564,6 +564,14 @@ pub(crate) unsafe fn guarded<T>(
         }
         result
     })
+}
+
+/// Why a test has the feature `name` left out: as on a Discord build whose
+/// place for it was not found. `PROTONCORD_TEST_WITHOUT` names features,
+/// parted by commas, or is `all`.
+fn left_out(name: &str) -> Option<String> {
+    let without = std::env::var("PROTONCORD_TEST_WITHOUT").ok()?;
+    (without == "all" || without.split(',').any(|one| one.trim() == name)).then(|| "left out by a test".to_owned())
 }
 
 /// What the record of a build's sites is for: the build, and the hooks

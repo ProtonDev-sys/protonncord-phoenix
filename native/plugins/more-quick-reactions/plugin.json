@@ -15,7 +15,7 @@
     "title": "MoreQuickReactions",
     "description": "More quick reactions on a message's hover bar.",
     "items": [
-      {"kind": "input", "id": "count", "title": "Quick reactions", "value": "5"}
+      {"kind": "input", "id": "count", "title": "Quick reactions", "value": "5", "shape": "slider 1 20 1"}
     ]
   }
 }

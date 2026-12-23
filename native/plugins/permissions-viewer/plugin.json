@@ -13,7 +13,7 @@
   "tags": ["Roles", "Servers"],
   "settings": {
     "title": "PermissionsViewer",
-    "description": "Shows what roles allow, and which roles give someone each permission, from a server's or a person's menu.",
+    "description": "Shows what roles allow, from a server's or a person's menu.",
     "items": []
   }
 }

@@ -3,16 +3,14 @@
 //! Phoenix's three.
 
 use protoncord_phoenix_api::{
-    Client, Host, INVALID_ARGUMENT, PcStr, Plugin, Status, TWEAK_MORE_QUICK_REACTIONS, UNSUPPORTED, export_plugin,
+    Client, Host, PcStr, Plugin, Status, TWEAK_MORE_QUICK_REACTIONS, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
 
 const DESCRIPTION: &str = "More quick reactions on a message's hover bar.";
 
-const OPTIONS: &[Opt] = &[
-    Opt::number("count", "Quick reactions", 1.0, 20.0, "5"),
-];
+const OPTIONS: &[Opt] = &[Opt::slider("count", "Quick reactions", (1.0, 20.0, 1.0), "", "5")];
 
 struct MoreQuickReactions {
     client: Client,
@@ -21,15 +19,7 @@ struct MoreQuickReactions {
 
 impl MoreQuickReactions {
     fn apply(&self) -> Result<(), Status> {
-        let count = self.options.text("count").trim().to_owned();
-        let result = self.client.set(TWEAK_MORE_QUICK_REACTIONS, &count);
-        match result {
-            Err(INVALID_ARGUMENT) => self.options.set_notice("Quick reactions is a whole number from 1 to 20."),
-            Err(UNSUPPORTED) => self.options.set_notice("This Phoenix build cannot change the number of quick reactions."),
-            Err(_) => self.options.set_notice("Could not change the number of quick reactions."),
-            Ok(()) => self.options.set_notice(""),
-        }
-        result
+        self.client.set(TWEAK_MORE_QUICK_REACTIONS, &self.options.text("count"))
     }
 }
 
@@ -43,11 +33,7 @@ impl Plugin for MoreQuickReactions {
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED | INVALID_ARGUMENT) => Ok(()),
-            result => result,
-        }
+        self.apply()
     }
 }
 
@@ -57,8 +43,9 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         let plugin = unsafe { &*user.cast::<MoreQuickReactions>() };
         if let Ok(id) = unsafe { id.as_str() }
             && plugin.options.handle(id, value) == Ok(true)
+            && plugin.apply().is_err()
         {
-            let _ = plugin.apply();
+            plugin.options.set_notice("Could not change the number of quick reactions.");
         }
     });
 }

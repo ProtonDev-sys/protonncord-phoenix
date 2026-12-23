@@ -13,14 +13,15 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "AutoZipper";
 const DESCRIPTION: &str = "Sends files of the types you list inside a ZIP archive.";
 const OPTIONS: &[Opt] = &[
-    Opt::field("extensions", "Zip files ending in", ".psd, .blend", ".psd,.blend,.exe,.dmg,.app,.apk,.iso"),
+    Opt::field("extensions", "Zip files ending in", ".psd, .blend", ".psd, .blend, .exe, .dmg, .app, .apk, .iso"),
 ];
 
-/// The extensions listed, lowercase and without dots.
+/// The extensions listed, lowercase and without dots, however they are
+/// parted: `.psd, .blend`, `psd blend` or `*.psd;*.blend`.
 fn listed(setting: &str) -> Vec<String> {
     setting
-        .split(',')
-        .map(|extension| extension.trim().trim_start_matches('.').to_ascii_lowercase())
+        .split(|letter: char| letter.is_whitespace() || matches!(letter, ',' | ';'))
+        .map(|extension| extension.trim_start_matches(['*', '.']).to_ascii_lowercase())
         .filter(|extension| !extension.is_empty())
         .collect()
 }
@@ -85,6 +86,7 @@ mod tests {
     fn listed_files_are_zipped_under_their_own_name() {
         let extensions = listed(" .PSD, blend ,,.exe");
         assert_eq!(extensions, ["psd", "blend", "exe"]);
+        assert_eq!(listed("*.psd;blend  .exe"), extensions);
         let replacement = zipped("design.v2.PSD", b"layers", &extensions).unwrap();
         assert_eq!(replacement.name.as_deref(), Some("design.v2.zip"));
         let entries = zip::list(&replacement.bytes.unwrap()).unwrap();

@@ -18,24 +18,29 @@
 mod quest;
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, Plugin, Quests, Settings, SettingsItem, Status, TaskHandle, TimerAction,
-    export_plugin,
+    Host, LogLevel, Plugin, Quests, Settings, SettingsItem, Status, export_plugin,
 };
 use quest::{Kind, Quest};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const NAMESPACE: &str = "settings";
+/// How often the quest that runs is looked at, and how often the account
+/// and the time to fetch again are while none does.
 const TICK: Duration = Duration::from_secs(2);
+const IDLE: Duration = Duration::from_secs(30);
+/// How often it is asked who is signed in until someone is.
+const SIGN_IN: Duration = Duration::from_secs(5);
 const REFETCH: Duration = Duration::from_secs(10 * 60);
 const RETRY_FETCH: Duration = Duration::from_secs(2 * 60);
-/// Check now does nothing more often than this.
-const CHECK_AGAIN: Duration = Duration::from_secs(30);
 /// Video progress may run at most this far ahead of real time since enrolling.
 const VIDEO_LEAD: f64 = 10.0;
 /// How often watch progress is reported, as Discord's player does.
@@ -167,6 +172,15 @@ impl Runtime {
             .map(|entry| entry.quest.id.as_str())
     }
 
+    /// How long until the next tick has something to do.
+    fn wait(&self) -> Duration {
+        match (self.account, self.runner()) {
+            (None, _) => SIGN_IN,
+            (_, Some(_)) => TICK,
+            (_, None) => IDLE,
+        }
+    }
+
     /// Puts `id` at the end of the queue, unless it is in it.
     fn want(&mut self, id: &str) {
         let order = self.order;
@@ -223,11 +237,12 @@ struct Shared {
     runtime: Mutex<Runtime>,
     /// Serializes ticks with settings events that change what a tick does.
     work: Mutex<()>,
+    /// Which tick is next: one planned before the last `plan` does nothing.
+    planned: AtomicU64,
 }
 
 struct Questify {
     shared: Arc<Shared>,
-    timer: Option<TaskHandle>,
 }
 
 impl Shared {
@@ -284,11 +299,11 @@ impl Shared {
         })
         .to_string();
         if runtime.tiles.as_ref() != Some(&tiles) {
-            if self.quests.publish(&tiles).is_ok() {
-                runtime.tiles = Some(tiles);
-            } else {
-                runtime.tiles = None;
+            // Buttons the host refuses once it refuses again.
+            if let Err(status) = self.quests.publish(&tiles) {
+                self.host.log(LogLevel::WARN, &format!("Quest Home did not take the buttons: status {status}"));
             }
+            runtime.tiles = Some(tiles);
         }
         let rows = rows(&runtime);
         let key: Vec<String> = Pref::ALL
@@ -304,32 +319,39 @@ impl Shared {
         }
         runtime.shown = key;
         drop(runtime);
-        let mut items = vec![SettingsItem::Section {
-            title: "Options",
-            subtitle: "",
-        }];
-        items.extend(Pref::ALL.iter().map(|&pref| SettingsItem::Switch {
-            id: pref.id(),
-            title: pref.title(),
-            subtitle: "",
-            checked: prefs[&pref],
-        }));
-        items.push(SettingsItem::Section {
-            title: "Quests",
-            subtitle: "",
-        });
-        items.push(SettingsItem::Button {
-            id: "check",
-            title: "Check for quests",
-            subtitle: "Every 10 minutes",
-            label: "Check now",
-        });
+        let mut items: Vec<SettingsItem<'_>> = Pref::ALL
+            .iter()
+            .map(|&pref| SettingsItem::Switch { id: pref.id(), title: pref.title(), subtitle: "", checked: prefs[&pref] })
+            .collect();
+        items.push(SettingsItem::Section { title: "Quests", subtitle: "" });
         let room = MAX_ITEMS - items.len();
         items.extend(rows.iter().take(room).map(|row| match row {
             Row::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
             Row::Button { id, title, subtitle, label } => SettingsItem::Button { id, title, subtitle, label },
         }));
         let _ = self.settings.set_items(&items);
+    }
+
+    /// Has the next tick come after `wait`, in place of the one planned.
+    fn plan(self: &Arc<Self>, wait: Duration) -> Result<(), Status> {
+        self.tick_after(wait, self.planned.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    fn tick_after(self: &Arc<Self>, wait: Duration, turn: u64) -> Result<(), Status> {
+        let shared = Arc::clone(self);
+        let task = self.host.tasks()?.after(wait, move || {
+            if shared.planned.load(Ordering::Acquire) != turn {
+                return;
+            }
+            shared.tick();
+            let wait = shared.runtime.lock().unwrap_or_else(PoisonError::into_inner).wait();
+            // Unless a press meanwhile has planned one of its own.
+            if shared.planned.compare_exchange(turn, turn + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let _ = shared.tick_after(wait, turn + 1);
+            }
+        })?;
+        task.detach();
+        Ok(())
     }
 
     fn tick(&self) {
@@ -676,16 +698,6 @@ impl Shared {
     }
 
     fn event(&self, id: &str, value: u8) {
-        if id == "check" {
-            let _work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            if runtime.fetched.is_none_or(|at| at.elapsed() >= CHECK_AGAIN) {
-                runtime.fetch_now = true;
-            }
-            drop(runtime);
-            self.rerender();
-            return;
-        }
         let pressed = id
             .strip_prefix(COMPLETE)
             .map(|quest| (quest, true))
@@ -812,13 +824,13 @@ fn rows(runtime: &Runtime) -> Vec<Row> {
     };
     let mut rows = Vec::new();
     if runtime.account.is_none() {
-        rows.push(text("Quests", "Waiting for sign-in."));
+        rows.push(text("Waiting for Discord to sign in", ""));
     } else if let Some(error) = &runtime.fetch_error {
         rows.push(text("Couldn't load your quests", error));
     } else if runtime.fetched.is_none() {
-        rows.push(text("Quests", "Loading…"));
+        rows.push(text("Loading…", ""));
     } else if runtime.entries.is_empty() {
-        rows.push(text("No quests right now", "Checked every 10 minutes."));
+        rows.push(text("No quests right now", ""));
     }
     for entry in runtime.entries.values() {
         let quest = &entry.quest;
@@ -886,8 +898,8 @@ impl Plugin for Questify {
                 prefs: Mutex::new(prefs),
                 runtime: Mutex::new(Runtime::default()),
                 work: Mutex::new(()),
+                planned: AtomicU64::new(0),
             }),
-            timer: None,
         })
     }
 
@@ -897,25 +909,17 @@ impl Plugin for Questify {
             .settings
             .publish_page("Questify", "Completes the Quests you pick, one at a time.")?;
         shared.publish();
-        // SAFETY: `shared` outlives the registration; the host drains events
-        // before the plugin is dropped.
+        // SAFETY: the plugin instance, and the Arc in it, outlive the
+        // registration; the host drains events before dropping it.
         unsafe {
             shared
                 .settings
-                .set_handler(Some(on_action), Arc::as_ptr(shared).cast_mut().cast())?;
+                .set_handler(Some(on_action), (&raw const self.shared).cast_mut().cast())?;
         }
-        shared.quests.hide_bar(shared.pref(Pref::HideBar))?;
-        let ticking = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(Duration::from_millis(500), TICK, move || {
-            ticking.tick();
-            TimerAction::Continue
-        })?);
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), Status> {
-        self.timer = None;
-        Ok(())
+        if let Err(status) = shared.quests.hide_bar(shared.pref(Pref::HideBar)) {
+            shared.host.log(LogLevel::WARN, &format!("the Quest Bar cannot be hidden: status {status}"));
+        }
+        shared.plan(Duration::from_millis(500))
     }
 }
 
@@ -926,10 +930,12 @@ unsafe extern "C" fn on_action(
     value: u8,
 ) {
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin's shared state.
-        let shared = unsafe { &*user.cast::<Shared>() };
+        // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
+        let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() } {
             shared.event(id, value);
+            // A quest asked for begins at once.
+            let _ = shared.plan(Duration::ZERO);
         }
     });
 }
@@ -994,6 +1000,8 @@ mod tests {
         assert_eq!(button(&rows[0]), ("complete:100000000000000001", "Video · 2:00 / 15:00 · 700 Orbs", "Complete"));
         assert_eq!(tiles(&runtime), [(A.to_owned(), "Complete".to_owned(), format!("complete:{A}"))]);
         assert_eq!(runtime.runner(), None);
+        assert_eq!(runtime.wait(), IDLE);
+        assert_eq!(Runtime::default().wait(), SIGN_IN);
     }
 
     #[test]
@@ -1003,6 +1011,7 @@ mod tests {
         runtime.want(A);
         runtime.want(C);
         assert_eq!(runtime.runner(), Some(C));
+        assert_eq!(runtime.wait(), TICK);
         let tiles = tiles(&runtime);
         assert_eq!(tiles[0], (A.to_owned(), "Queued · Cancel".to_owned(), format!("stop:{A}")));
         assert_eq!(tiles[1], (B.to_owned(), "Complete".to_owned(), format!("complete:{B}")));

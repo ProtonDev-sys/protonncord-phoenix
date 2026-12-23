@@ -229,6 +229,10 @@ impl View<'_> {
             named => format!("{} blocks", named.name()),
         };
         rows.push(Row::Switch { id: "lang.on".into(), title, subtitle: String::new(), checked: setup.on });
+        // How blocks that are left alone are typed in changes nothing.
+        if !setup.on {
+            return rows;
+        }
         if picked != Language::Other {
             rows.push(field("lang.words".into(), "Names after ```", "", &setup.words.join(" "), picked.default_words()));
         }
@@ -543,13 +547,32 @@ mod tests {
                     Row::Button { id, title, subtitle, label } => format!("{id} [{label}] {title} | {subtitle}"),
                     Row::Switch { id, title, subtitle, checked } => format!("{id} {} {title} | {subtitle}", if *checked { "on" } else { "off" }),
                     Row::Field { id, value, hint, .. } => format!("{id} = {value} ({hint})"),
-                    Row::Input { id, .. } | Row::Choice { id, .. } => id.clone(),
+                    Row::Input { id, .. } | Row::Choice { id, .. } | Row::Shaped { id, .. } => id.clone(),
                     Row::Tagged(tag, row) => format!("{} <{tag}>", of(row)),
                     Row::Under(row) => format!("> {}", of(row)),
                 }
             }
             self.rows().iter().map(of).skip_while(|row| !row.starts_with("# ") || row == "# Code blocks").collect()
         }
+    }
+
+    #[test]
+    fn blocks_that_are_left_alone_have_nothing_to_set() {
+        let mut stage = Stage::default();
+        let ids = |stage: &Stage| -> Vec<String> {
+            stage
+                .rows()
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Choice { id, .. } | Row::Switch { id, .. } | Row::Field { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .filter(|id| id.starts_with("lang"))
+                .collect()
+        };
+        assert_eq!(ids(&stage), ["lang", "lang.on", "lang.words", "lang.width", "lang.end"]);
+        stage.config.setup_mut(Language::Luau).on = false;
+        assert_eq!(ids(&stage), ["lang", "lang.on"]);
     }
 
     #[test]
@@ -678,7 +701,7 @@ mod tests {
                     item["under"] = json!(true);
                     item
                 }
-                Row::Tagged(..) | Row::Input { .. } => panic!("not on the first page"),
+                Row::Tagged(..) | Row::Input { .. } | Row::Shaped { .. } => panic!("not on the first page"),
             };
             // As the manifest leaves them out.
             item.as_object_mut().unwrap().retain(|key, value| key == "title" || (*value != json!("") && *value != json!(false)));
@@ -705,7 +728,7 @@ mod tests {
                     check(row);
                 }
                 Row::Under(row) => check(row),
-                Row::Button { id, .. } | Row::Switch { id, .. } | Row::Choice { id, .. } | Row::Input { id, .. } => {
+                Row::Button { id, .. } | Row::Switch { id, .. } | Row::Choice { id, .. } | Row::Input { id, .. } | Row::Shaped { id, .. } => {
                     assert!((1..=64).contains(&id.len()), "{id}");
                 }
                 Row::Field { id, hint, .. } => assert!((1..=64).contains(&id.len()) && hint.len() <= 200, "{id}"),

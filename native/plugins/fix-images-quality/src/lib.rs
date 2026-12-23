@@ -4,7 +4,7 @@
 //! addresses Phoenix asks Discord's media proxy for; the plugin chooses how.
 
 use protoncord_phoenix_api::{
-    Client, Host, PcStr, Plugin, Status, TWEAK_IMAGE_QUALITY, UNSUPPORTED, export_plugin,
+    Client, Host, PcStr, Plugin, Status, TWEAK_IMAGE_QUALITY, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
@@ -25,13 +25,7 @@ struct FixImagesQuality {
 
 impl FixImagesQuality {
     fn apply(&self) -> Result<(), Status> {
-        let result = self.client.set(TWEAK_IMAGE_QUALITY, value(self.options.on("original")));
-        self.options.set_notice(match result {
-            Err(UNSUPPORTED) => "This Phoenix build cannot change how images load.",
-            Err(_) => "Could not change how images load.",
-            Ok(()) => "",
-        });
-        result
+        self.client.set(TWEAK_IMAGE_QUALITY, value(self.options.on("original")))
     }
 }
 
@@ -45,11 +39,7 @@ impl Plugin for FixImagesQuality {
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED) => Ok(()),
-            result => result,
-        }
+        self.apply()
     }
 }
 
@@ -59,8 +49,9 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         let plugin = unsafe { &*user.cast::<FixImagesQuality>() };
         if let Ok(id) = unsafe { id.as_str() }
             && plugin.options.handle(id, value) == Ok(true)
+            && plugin.apply().is_err()
         {
-            let _ = plugin.apply();
+            plugin.options.set_notice("Could not change how images load.");
         }
     });
 }

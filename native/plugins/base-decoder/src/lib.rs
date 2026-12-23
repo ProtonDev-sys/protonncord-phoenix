@@ -3,21 +3,20 @@
 //! it and shows what is readable, with a button that copies it.
 
 use protoncord_phoenix_api::{
-    Dialog, DialogOutcome, Host, LogLevel, MENU_ICON_DETAILS, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin,
-    Status, export_plugin,
-    options::{Opt, Options},
+    Dialog, DialogOutcome, Host, LogLevel, MENU_ICON_DETAILS, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MenuClick, MenuItem, Plugin, Status,
+    export_plugin,
 };
 use protonncord_plugin_kit::clicked_message;
-use std::{ffi::c_void, sync::Arc};
 
 const ITEM: &str = "decode-base64";
+/// One word in a hundred happens to be Base64 of a few characters that can
+/// be shown ("With" is "Z+a"), and next to none this long.
+const NO_ACCIDENT: usize = 8;
 
-const OPTIONS: &[Opt] = &[
-    Opt::switch("encoded", "Show the Base64 too", "", false),
-];
-
+/// Base64's alphabet and the one of links and tokens, which has `-` and `_`
+/// for `+` and `/`.
 fn is_base64(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'
+    byte.is_ascii_alphanumeric() || b"+/-_".contains(&byte)
 }
 
 /// The runs of Base64 in `text`: at least four characters of its alphabet,
@@ -27,7 +26,7 @@ fn candidates(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        if !is_base64(bytes[at]) || (at > 0 && is_base64(bytes[at - 1])) {
+        if !is_base64(bytes[at]) {
             at += 1;
             continue;
         }
@@ -42,12 +41,12 @@ fn candidates(text: &str) -> Vec<&str> {
         if end - at >= 4 {
             found.push(&text[at..padded]);
         }
-        at = padded.max(at + 1);
+        at = padded;
     }
     found
 }
 
-/// Decodes standard Base64, padded or not.
+/// Decodes Base64 of either alphabet, padded or not.
 fn decode(encoded: &str) -> Option<Vec<u8>> {
     let digits: Vec<u8> = encoded
         .trim_end_matches('=')
@@ -56,8 +55,8 @@ fn decode(encoded: &str) -> Option<Vec<u8>> {
             b'A'..=b'Z' => Some(byte - b'A'),
             b'a'..=b'z' => Some(byte - b'a' + 26),
             b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -72,27 +71,39 @@ fn decode(encoded: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Each piece of Base64 that decodes to readable text, with that text.
-fn decoded(text: &str) -> Vec<(&str, String)> {
-    candidates(text)
+/// What `encoded` says, where that is readable text.
+fn readable(encoded: &str) -> Option<String> {
+    let text = String::from_utf8(decode(encoded)?).ok()?;
+    let shows = !text.trim().is_empty() && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'));
+    shows.then_some(text)
+}
+
+/// What each piece of Base64 in `text` says. Short pieces are left out
+/// where there is a longer one: they are more likely words.
+fn decoded(text: &str) -> Vec<String> {
+    // One piece broken into lines, as programs write a long one. A few short
+    // lines that each say something are a piece each.
+    let lines: Vec<&str> = text.lines().map(|line| line.trim().trim_matches('`')).filter(|line| !line.is_empty()).collect();
+    if lines.len() > 1 && (lines[0].len() >= 40 || lines.iter().any(|line| readable(line).is_none())) {
+        let whole = lines.concat();
+        if candidates(&whole) == [whole.as_str()]
+            && let Some(text) = readable(&whole)
+        {
+            return vec![text];
+        }
+    }
+    let mut found: Vec<(usize, String)> = candidates(text)
         .into_iter()
-        .filter_map(|encoded| Some((encoded, String::from_utf8(decode(encoded)?).ok()?)))
-        .filter(|(_, text)| {
-            !text.trim().is_empty() && !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
-        })
-        .collect()
-}
-
-/// What the window shows: each decoded text, under its Base64 if wanted.
-fn body(found: &[(&str, String)], encoded: bool) -> String {
-    let pieces: Vec<String> = found
-        .iter()
-        .map(|(base64, text)| if encoded { format!("{base64}\n{text}") } else { text.clone() })
+        // An underline at its ends may be Discord's italics.
+        .filter_map(|encoded| Some((encoded.len(), readable(encoded).or_else(|| readable(encoded.trim_matches('_')))?)))
         .collect();
-    pieces.join(if encoded { "\n\n" } else { "\n" })
+    if found.iter().any(|(length, _)| *length >= NO_ACCIDENT) {
+        found.retain(|(length, _)| *length >= NO_ACCIDENT);
+    }
+    found.into_iter().map(|(_, text)| text).collect()
 }
 
-fn show(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Status> {
+fn show(host: Host, click: &MenuClick<'_>) -> Result<(), Status> {
     if click.item != ITEM {
         return Ok(());
     }
@@ -101,13 +112,12 @@ fn show(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Stat
     let found = decoded(content);
     host.log(LogLevel::INFO, &format!("{} pieces of Base64 that decode to text", found.len()));
     let desktop = host.desktop()?;
-    let shown = body(&found, options.on("encoded"));
-    let (text, buttons): (&str, &[&str]) =
-        if found.is_empty() { ("This message has no Base64 in it.", &[]) } else { (&shown, &["Copy"]) };
-    if desktop.show(&Dialog { title: "Decoded Base64", body: text, markdown: false, buttons, image: None, active: None })?
-        == DialogOutcome::Button(0)
-    {
-        desktop.set_clipboard_text(&body(&found, false))?;
+    let shown = found.join("\n");
+    let (body, buttons): (&str, &[&str]) =
+        if found.is_empty() { ("This message has no text in Base64.", &[]) } else { (&shown, &["Copy"]) };
+    let dialog = Dialog { title: "Decoded Base64", body, markdown: false, buttons, image: None, active: None };
+    if desktop.show(&dialog)? == DialogOutcome::Button(0) {
+        desktop.set_clipboard_text(&shown)?;
         host.log(LogLevel::INFO, "copied the decoded text");
     }
     Ok(())
@@ -115,22 +125,19 @@ fn show(host: Host, options: &Options, click: &MenuClick<'_>) -> Result<(), Stat
 
 struct BaseDecoder {
     host: Host,
-    options: Arc<Options>,
 }
 
 impl Plugin for BaseDecoder {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
+        Ok(Self { host })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish("BaseDecoder", "Decodes the Base64 in a message and shows it.")?;
-        // SAFETY: the plugin instance outlives the registration; the host
-        // drains events before dropping it.
-        unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        let (host, options, menus) = (self.host, Arc::clone(&self.options), self.host.menus()?);
+        let host = self.host;
+        host.settings()?.publish_page("BaseDecoder", "Decodes the Base64 in a message and shows it.")?;
+        let menus = host.menus()?;
         menus.set_handler(move |click| {
-            if let Err(status) = show(host, &options, click) {
+            if let Err(status) = show(host, click) {
                 host.log(LogLevel::WARN, &format!("could not show the decoded text: {status}"));
             }
         })?;
@@ -144,22 +151,12 @@ impl Plugin for BaseDecoder {
     }
 }
 
-unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the user pointer is the plugin instance.
-        let plugin = unsafe { &*user.cast::<BaseDecoder>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = plugin.options.handle(id, value);
-        }
-    });
-}
-
 export_plugin! {
     type: BaseDecoder,
     id: "protonncord.base-decoder",
     name: "BaseDecoder",
     version: "0.1.0",
-    capabilities: ["menus", "desktop", "settings", "storage"]
+    capabilities: ["menus", "desktop", "settings"]
 }
 
 #[cfg(test)]
@@ -179,11 +176,26 @@ mod tests {
 
     #[test]
     fn only_readable_text_is_shown() {
-        let found = decoded("look: aGVsbG8gd29ybGQ= thanks");
-        assert_eq!(found, [("aGVsbG8gd29ybGQ=", "hello world".to_owned())]);
-        assert_eq!(body(&found, false), "hello world");
-        assert_eq!(body(&found, true), "aGVsbG8gd29ybGQ=\nhello world");
+        assert_eq!(decoded("look: aGVsbG8gd29ybGQ= thanks"), ["hello world"]);
+        assert_eq!(decoded("aGVsbG8gd29ybGQ= and Z29vZGJ5ZQ=="), ["hello world", "goodbye"]);
         // Ordinary words decode to bytes that are not text.
         assert!(decoded("test this message please").is_empty());
+        // Or by accident to a few that are, which stand back for the rest.
+        assert_eq!(decoded("With love: aGVsbG8gd29ybGQ="), ["hello world"]);
+        assert_eq!(decoded("aGV5"), ["hey"]);
+    }
+
+    #[test]
+    fn tokens_italics_and_broken_lines_are_read() {
+        // `{"a":"??>"}` has a character of each of the two alphabets' own.
+        assert_eq!(decoded("eyJhIjoiPz8+In0="), ["{\"a\":\"??>\"}"]);
+        assert_eq!(decoded("eyJhIjoiPz8-In0"), ["{\"a\":\"??>\"}"]);
+        assert_eq!(decoded("eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0."), ["{\"alg\":\"none\"}", "{\"sub\":\"1\"}"]);
+        assert_eq!(decoded("_aGVsbG8gd29ybGQ_"), ["hello world"]);
+        assert_eq!(decoded("```\naMOpbGxv\n```"), ["héllo"]);
+        assert_eq!(decoded("```\naMO\npbGxv\n```"), ["héllo"]);
+        assert_eq!(decoded("aGVsbG8g\nd29ybGQ="), ["hello ", "world"]);
+        let long = format!("{}\nd29ybGQ=", "aGV5".repeat(16));
+        assert_eq!(decoded(&long), [format!("{}world", "hey".repeat(16))]);
     }
 }

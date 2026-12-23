@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["menus", "channels", "desktop", "settings"],
   "permissions": { "discord": ["interface"], "account": ["conversations"], "desktop": ["dialogs", "clipboard"] },
-  "description": "Adds Server Info to a server's menu.",
+  "description": "Shows a server's owner, age, members, roles and boosts from its menu.",
   "authors": ["ProtonnCord"],
   "tags": ["Servers", "Utility"],
   "settings": {
     "title": "ServerInfo",
-    "description": "Adds Server Info to a server's menu.",
+    "description": "Shows a server's owner, age, members, roles and boosts from its menu.",
     "items": []
   }
 }

@@ -1,37 +1,40 @@
 //! ToastNotifications: Equicord's plugin of the same name for Phoenix.
 //! Shows a small card in a corner of Phoenix's window for a mention of
 //! you, a direct message or, if you want, a friend's message in a server:
-//! who sent it, where, and what it says. A click opens the message; the
-//! card closes by itself after a few seconds, and waits while the mouse is
-//! over it.
+//! who sent it, where, and what it says. People you blocked, messages sent
+//! silently and the conversation you are looking at show none. A click
+//! opens the message; the card closes by itself after a few seconds, and
+//! waits while the mouse is over it.
 
 use protoncord_phoenix_api::{
-    Align, Drawing, EVENT_MESSAGE_CREATE, Event, Events, Host, LogLevel, NAMED_CHANNEL, NAMED_USER, OVERLAY_EVENT_CLICK,
-    OVERLAY_EVENT_LEAVE, OVERLAY_EVENT_MOVE, OverlayEvent, PcStr, Placement, Plugin, Request, Spot, Status, TaskHandle,
-    Text, TimerAction, event_bit, export_plugin,
+    Align, Drawing, EVENT_MESSAGE_CREATE, Event, Host, LogLevel, OVERLAY_EVENT_CLICK, OVERLAY_EVENT_LEAVE,
+    OVERLAY_EVENT_MOVE, OverlayEvent, PcStr, Placement, Plugin, Request, Spot, Status, TaskHandle, Text, TimerAction,
+    event_bit, export_plugin,
     options::{Opt, Options, Row},
 };
-use protonncord_plugin_kit::{Named, cdn, one_line, snowflake, user_name};
-use serde_json::Value;
+use protonncord_plugin_kit::{
+    cdn,
+    pings::{self, Rules},
+    saved::take_over,
+    user_name,
+};
 use std::{
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Notify for", ""),
     Opt::switch("mentions", "Mentions of you", "", true),
     Opt::switch("dms", "Direct messages", "", true),
     Opt::switch("friends", "Friends in servers", "", false),
-    Opt::section("Leave out", ""),
-    Opt::switch("blocked", "Blocked users", "", true),
-    Opt::switch("open", "The conversation you have open", "", true),
-    Opt::section("Cards", ""),
-    Opt::switch("top", "At the top", "", false),
-    Opt::switch("left", "On the left", "", false),
-    Opt::number("seconds", "Seconds shown", 1.0, 30.0, "5"),
+    Opt::choice("corner", "Corner", "", &CORNERS, CORNERS[0]),
+    Opt::slider("seconds", "Time shown", (1.0, 30.0, 1.0), "s", "5"),
 ];
+const CORNERS: [&str; 4] = ["Bottom right", "Bottom left", "Top right", "Top left"];
 
 /// A card's size, in Phoenix's logical pixels, and the gap around cards.
 const WIDTH: f32 = 360.0;
@@ -45,41 +48,6 @@ const LONGEST: usize = 300;
 const TICK: Duration = Duration::from_millis(100);
 /// The most avatars kept for cards to come.
 const AVATARS: usize = 24;
-
-/// Why a message is notified.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Reason {
-    Mention,
-    Direct,
-    Friend,
-}
-
-/// Which rule a message meets, given the options, whether it is in a
-/// private conversation, and whether its author is a friend.
-fn reason(message: &Value, account: u64, private: bool, friend: bool, on: impl Fn(&str) -> bool) -> Option<Reason> {
-    let mentioned = message["mentions"].as_array().into_iter().flatten().any(|user| snowflake(&user["id"]) == account);
-    if on("mentions") && mentioned {
-        Some(Reason::Mention)
-    } else if on("friends") && friend && !private {
-        Some(Reason::Friend)
-    } else if on("dms") && private {
-        Some(Reason::Direct)
-    } else {
-        None
-    }
-}
-
-/// The text with mentions written as `@name`, on one line.
-fn body(message: &Value) -> String {
-    let mut text = message["content"].as_str().unwrap_or_default().to_owned();
-    for user in message["mentions"].as_array().into_iter().flatten() {
-        let (id, name) = (snowflake(&user["id"]), user_name(user).unwrap_or_default());
-        for written in [format!("<@{id}>"), format!("<@!{id}>")] {
-            text = text.replace(&written, &format!("@{name}"));
-        }
-    }
-    if text.trim().is_empty() { "Sent an attachment".to_owned() } else { one_line(&text, LONGEST) }
-}
 
 /// How long a card stays, from the option: 1 to 30 seconds, else 5.
 fn seconds(text: &str) -> Duration {
@@ -118,6 +86,15 @@ struct Corner {
 }
 
 impl Corner {
+    /// The corner of a name in [`CORNERS`].
+    fn named(name: &str) -> Self {
+        Self { top: name.starts_with("Top"), left: name.ends_with("left") }
+    }
+
+    fn name(self) -> &'static str {
+        CORNERS[usize::from(self.top) * 2 + usize::from(self.left)]
+    }
+
     /// The `index`th card from the corner (0 the newest).
     fn placement(self, index: usize) -> Placement {
         let at = match (self.top, self.left) {
@@ -194,46 +171,31 @@ struct Shared {
     host: Host,
     options: Options,
     state: Mutex<State>,
+    /// Whether the log says that an own message met the rules.
+    said: AtomicBool,
 }
 
 impl Shared {
-    fn corner(&self) -> Corner {
-        Corner { top: self.options.on("top"), left: self.options.on("left") }
-    }
-
     fn event(self: &Arc<Self>, event: &Event<'_>) {
         let Ok(events) = self.host.events() else { return };
-        let message: Value = serde_json::from_str(event.json).unwrap_or(Value::Null);
-        let private = event.guild == 0;
         let on = |id: &str| self.options.on(id);
+        let rules = Rules { mentions: on("mentions"), dms: on("dms"), friends: on("friends") };
+        let Some(message) = rules.message(events, event) else { return };
         if event.user == event.account {
-            // The account's own messages never show a card; saying so
+            // The account's own messages never show a card; saying so once
             // shows the rules ran.
-            if reason(&message, event.account, private, false, on).is_some() {
+            if !self.said.swap(true, Ordering::AcqRel) {
                 self.host.log(LogLevel::INFO, "your own message never shows a card");
             }
             return;
         }
-        let author = relationship(&events, event.user);
-        if on("blocked") && author == 2 {
+        if self.open_in_front(event.channel) {
             return;
         }
-        if reason(&message, event.account, private, author == 1, on).is_none() {
-            return;
-        }
-        if on("open") && self.open_in_front(event.channel) {
-            return;
-        }
-        let name = user_name(&message["author"]).unwrap_or("Someone").to_owned();
-        let channel = events.lookup(NAMED_CHANNEL, event.channel).ok().and_then(|json| Named::parse(&json));
-        let place = match channel {
-            Some(channel) if !private && !channel.name.is_empty() => format!("in #{}", channel.name),
-            Some(channel) if channel.kind == 3 && !channel.name.is_empty() => format!("in {}", channel.name),
-            Some(channel) if channel.kind == 3 => "in a group DM".to_owned(),
-            _ if private => "Direct message".to_owned(),
-            _ => "in a server".to_owned(),
-        };
+        let place = Some(pings::place(events, event)).filter(|place| !place.is_empty());
+        let place = place.unwrap_or_else(|| "Direct message".to_owned());
         let author = &message["author"];
+        let name = user_name(author).unwrap_or("Someone").to_owned();
         let avatar = cdn::avatar(
             event.user,
             cdn::hash(&author["avatar"]),
@@ -241,7 +203,7 @@ impl Shared {
             64,
             true,
         );
-        self.show(name, place, body(&message), avatar, event.channel, event.message);
+        self.show(name, place, pings::said(&message, LONGEST), avatar, event.channel, event.message);
     }
 
     /// Whether `channel` is open in Phoenix and Phoenix is in front.
@@ -293,7 +255,7 @@ impl Shared {
     /// Places and draws every card.
     fn lay_out(&self, state: &State) {
         let Ok(overlay) = self.host.overlay() else { return };
-        let corner = self.corner();
+        let corner = Corner::named(&self.options.text("corner"));
         let length = seconds(&self.options.text("seconds"));
         for (index, card) in state.cards.iter().enumerate() {
             if overlay.show(&card.surface, &corner.placement(index)).is_err() {
@@ -435,27 +397,27 @@ impl Shared {
     }
 }
 
-/// The account's relationship with a user: 1 friend, 2 blocked, 0 none.
-fn relationship(events: &Events, user: u64) -> i64 {
-    events.lookup(NAMED_USER, user).ok().and_then(|json| Named::parse(&json)).map_or(0, |user| user.kind)
-}
-
 struct ToastNotifications {
     shared: Arc<Shared>,
 }
 
 impl Plugin for ToastNotifications {
     fn new(host: Host) -> Result<Self, Status> {
-        let state = State { cards: Vec::new(), next: 0, avatars: Vec::new(), timer: None };
-        Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)?, state: Mutex::new(state) }) })
+        // It was two switches before it was one choice.
+        take_over(host, "corner", &["top", "left"], |old| {
+            let on = |id| old.on(id) == Some(true);
+            vec![("corner", Corner { top: on("top"), left: on("left") }.name().to_owned())]
+        });
+        let state = Mutex::new(State { cards: Vec::new(), next: 0, avatars: Vec::new(), timer: None });
+        Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)?, state, said: AtomicBool::new(false) }) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        shared.options.publish("ToastNotifications", "Shows messages for you in a corner of Phoenix's window.")?;
+        shared.options.publish("ToastNotifications", "Shows messages for you in a corner of Discord.")?;
         shared.options.set_extra(vec![Row::Button {
             id: "example".into(),
-            title: "Show an example".into(),
+            title: "Try it".into(),
             subtitle: String::new(),
             label: "Show".into(),
         }])?;
@@ -511,26 +473,14 @@ export_plugin! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn the_rules_pick_mentions_dms_and_friends() {
-        let defaults = |id: &str| matches!(id, "mentions" | "dms" | "blocked");
-        let all = |_: &str| true;
-        let mention = json!({"mentions": [{"id": "7", "username": "me"}]});
-        let plain = json!({"mentions": []});
-        assert_eq!(reason(&mention, 7, false, false, defaults), Some(Reason::Mention));
-        assert_eq!(reason(&plain, 7, true, false, defaults), Some(Reason::Direct));
-        assert_eq!(reason(&plain, 7, false, true, defaults), None);
-        assert_eq!(reason(&plain, 7, false, true, all), Some(Reason::Friend));
-        assert_eq!(reason(&mention, 8, false, false, defaults), None);
-    }
-
-    #[test]
-    fn bodies_are_one_line_with_names() {
-        let message = json!({"content": "hi <@7>\nthere", "mentions": [{"id": "7", "username": "me", "global_name": "Me"}]});
-        assert_eq!(body(&message), "hi @Me there");
-        assert_eq!(body(&json!({"content": "  "})), "Sent an attachment");
+    fn a_corner_is_named_and_read_back() {
+        let named: Vec<Corner> = CORNERS.into_iter().map(Corner::named).collect();
+        assert_eq!(named[0], Corner { top: false, left: false });
+        assert_eq!(named[1], Corner { top: false, left: true });
+        assert_eq!(named[2], Corner { top: true, left: false });
+        assert_eq!(named.iter().map(|corner| corner.name()).collect::<Vec<_>>(), CORNERS);
     }
 
     #[test]

@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["menus", "expressions", "settings", "storage"],
   "permissions": { "discord": ["interface"], "messages": ["send"] },
-  "description": "Adds Husk to each message's menu, which reacts with the husk emoji.",
+  "description": "Reacts to a message with one emoji from its menu.",
   "authors": ["ProtonnCord"],
   "tags": ["Emotes", "Fun"],
   "settings": {
     "title": "Husk",
-    "description": "Adds Husk to each message's menu, which reacts with the husk emoji.",
+    "description": "Reacts to a message with one emoji from its menu.",
     "items": [
       {"kind": "input", "id": "emoji", "title": "Emoji", "hint": "💀 or name:id", "value": "husk:1026532993923293184"}
     ]

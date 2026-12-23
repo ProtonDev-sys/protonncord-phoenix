@@ -10,7 +10,7 @@ use protonncord_plugin_kit::ids;
 use serde_json::json;
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[Opt::section("Silence", ""), Opt::field("users", "Users", "User IDs", "")];
+const OPTIONS: &[Opt] = &[Opt::people("users", "People", "Never Ping Me")];
 
 /// The rules for the users written in `text`.
 fn rules(text: &str) -> String {
@@ -25,16 +25,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn apply(&self) {
-        let users = self.options.text("users");
-        let result = self.host.events().and_then(|events| events.set_notification_rules(&rules(&users)));
-        match result {
-            Ok(()) => {}
-            Err(status) => {
-                self.options.set_notice("This Phoenix build cannot silence notifications: see ProtonnCord → Developer.");
-                self.host.log(LogLevel::WARN, &format!("could not set the notification rules: status {status}"));
-            }
-        }
+    fn apply(&self) -> Result<(), Status> {
+        let result = self.host.events().and_then(|events| events.set_notification_rules(&rules(&self.options.text("users"))));
+        result.inspect_err(|status| self.host.log(LogLevel::WARN, &format!("could not set the notification rules: status {status}")))
     }
 }
 
@@ -54,8 +47,7 @@ impl Plugin for SilenceUsers {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        shared.apply();
-        Ok(())
+        shared.apply()
     }
 
     fn stop(&mut self) -> Result<(), Status> {
@@ -72,8 +64,9 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() }
             && shared.options.handle(id, value) == Ok(true)
+            && shared.apply().is_err()
         {
-            shared.apply();
+            shared.options.set_notice("Could not change who is silenced.");
         }
     });
 }
