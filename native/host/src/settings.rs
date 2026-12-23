@@ -308,6 +308,12 @@ pub(crate) fn commit_input(key: &str, text: &str) {
     }
 }
 
+/// The account's friends, servers and conversations are known now: a page
+/// that lists them is drawn again.
+pub(crate) fn names_known() {
+    native::redraw_soon();
+}
+
 /// Shows the text `items` give their input rows, as a plugin publishes
 /// them; a field being typed in keeps what is typed.
 pub(crate) fn show_inputs(plugin: &str, channel: u64, items: &[PageItem]) {
@@ -315,8 +321,10 @@ pub(crate) fn show_inputs(plugin: &str, channel: u64, items: &[PageItem]) {
         if let PageItem::Input { id, value, look, .. } = item {
             let key = input_key(plugin, channel, id);
             if !look.shape.is_line() && shaped::is_past(&key, value) {
+                shaped::hold(&key, value);
                 continue;
             }
+            shaped::let_go(&key);
             field::set_text(&key, value);
             if let shaped::Shape::Table(columns) = &look.shape {
                 shaped::fill(&key, value, columns.len());

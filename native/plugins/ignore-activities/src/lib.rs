@@ -271,9 +271,9 @@ mod tests {
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
         let items = manifest["settings"]["items"].as_array().unwrap();
-        assert_eq!(items[1]["id"], ANOTHER);
+        assert_eq!(items[2]["id"], ANOTHER);
         for (index, (id, _)) in TYPES.iter().enumerate() {
-            assert_eq!(items[index + 3]["id"], *id);
+            assert_eq!(items[index + 4]["id"], *id);
         }
         assert_eq!(manifest["capabilities"], json!(["presence", "settings", "storage", "tasks"]));
     }

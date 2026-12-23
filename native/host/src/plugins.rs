@@ -87,7 +87,7 @@ use protoncord_phoenix_api::{
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
-    outside::{Options, Sandbox},
+    outside::{LIFECYCLE_LIMIT, Options, Sandbox},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1387,6 +1387,7 @@ fn load_library_sync(code: &Code) -> io::Result<HMODULE> {
         environment: &code.environment,
         ui_thread: code.ui_thread,
         memory: PLUGIN_MEMORY,
+        patience: LIFECYCLE_LIMIT,
         on_exit: Box::new(|| {
             if let Some(signal) = RECONCILE.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                 signal.trigger();
@@ -4021,6 +4022,23 @@ fn ui_text(value: PcStr, what: &str, limit: usize) -> Result<String, Status> {
     Ok(text.to_owned())
 }
 
+/// What a row says, as the page can show it: a control character is a space
+/// and what is longer than `limit` bytes is cut. It is often somebody else's
+/// words, such as a game's name, and one row must not cost the page.
+fn ui_words(value: PcStr, what: &str, limit: usize) -> Result<String, Status> {
+    let mut text = pc_str(value, what).map_err(|_| INVALID_ARGUMENT)?.replace(|letter: char| letter.is_control() && letter != '\n', " ");
+    if text.len() > limit {
+        const MORE: char = '\u{2026}';
+        let mut end = limit - MORE.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push(MORE);
+    }
+    Ok(text)
+}
+
 /// An item ID: 1 to 64 printable ASCII bytes.
 fn ui_id(value: PcStr) -> Result<String, Status> {
     let id = ui_text(value, "settings item id", 64)?;
@@ -4060,8 +4078,8 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
     if (item.struct_size as usize) < size_of::<SettingsItemV1>() {
         return Err(INVALID_ARGUMENT);
     }
-    let title = ui_text(item.title, "settings item title", 200)?;
-    let subtitle = ui_text(item.subtitle, "settings item subtitle", 4096)?;
+    let title = ui_words(item.title, "settings item title", 200)?;
+    let subtitle = ui_words(item.subtitle, "settings item subtitle", 4096)?;
     let kind = item.kind & !(SETTINGS_ITEM_UNDER | SETTINGS_ITEM_SEARCH);
     let mut look = settings::Look {
         under: item.kind & SETTINGS_ITEM_UNDER != 0,
@@ -4105,10 +4123,10 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
             let mut lines = text.split('\n');
             let mut line = || lines.next().unwrap_or_default();
             let (value, hint, shape, menu) = (line(), line(), line(), line());
-            if hint.len() > MAX_HINT || lines.next().is_some() || [hint, shape, menu].concat().contains(char::is_control) {
+            if lines.next().is_some() || [shape, menu].concat().contains(char::is_control) {
                 return Err(INVALID_ARGUMENT);
             }
-            look.hint = hint.to_owned();
+            look.hint = ui_words(PcStr::from_borrowed(hint), "settings input hint", MAX_HINT)?;
             // A shape this host does not know is refused, not typed in.
             look.shape = settings::shaped::Shape::parse(shape).ok_or(UNSUPPORTED)?;
             let table = matches!(look.shape, settings::shaped::Shape::Table(_));

@@ -55,11 +55,18 @@ fn joined(files: Vec<(&str, String)>) -> String {
 fn copy(host: Host, target: &str) -> Result<String, String> {
     let channel = clicked_message(target).and_then(|message| id_field(&message, "channel_id")).ok_or("no message")?;
     let attachments = clicked_attachments(target);
-    let wanted: Vec<&Attachment> = attachments.iter().filter(|attachment| attachment.is_text()).collect();
+    let mut wanted: Vec<&Attachment> = attachments.iter().filter(|attachment| attachment.is_text()).collect();
     if wanted.is_empty() {
         return Err("that message has no text file".into());
     }
-    if wanted.iter().fold(0u64, |all, file| all.saturating_add(file.size)) > MAX_BYTES {
+    // One too large leaves room for those after it.
+    let mut room = MAX_BYTES;
+    wanted.retain(|file| {
+        let fits = file.size <= room;
+        room -= if fits { file.size } else { 0 };
+        fits
+    });
+    if wanted.is_empty() {
         return Err("that message's text files are larger than 1 MB".into());
     }
     let messaging = host.messaging().map_err(|status| format!("cannot download: {status}"))?;

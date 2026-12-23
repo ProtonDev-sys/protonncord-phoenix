@@ -16,6 +16,7 @@
     "description": "Hides chosen games and activities from your status.",
     "items": [
       {"kind": "section", "title": "Hide"},
+      {"kind": "text", "title": "What you play or listen to shows here"},
       {"kind": "input", "id": "another", "title": "Another", "hint": "Its name"},
       {"kind": "section", "title": "Hide every"},
       {"kind": "switch", "id": "playing", "title": "Playing", "checked": false},

@@ -302,8 +302,8 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A text option is a field on the plugin's page, and its manifest
-    /// declares it as one: no plugin keeps the Change button that opened a
+    /// An option the user writes or sets by hand is a field on the plugin's
+    /// page, and its manifest declares it as one: no plugin keeps the Change button that opened a
     /// window for it, or asks to show windows it never shows.
     #[test]
     fn every_text_option_is_a_field_on_the_page() {
@@ -311,7 +311,8 @@ mod tests {
         let (mut checked, mut wrong) = (0, Vec::new());
         for folder in folders(&plugins, "plugin.json") {
             let source = fs::read_to_string(folder.join("src").join("lib.rs")).unwrap_or_default();
-            if !source.contains("Opt::text(") {
+            let written = ["text", "field", "number", "slider", "colour", "font", "people", "list", "table"];
+            if !written.iter().any(|kind| source.contains(&format!("Opt::{kind}("))) {
                 continue;
             }
             checked += 1;
@@ -327,7 +328,7 @@ mod tests {
                 wrong.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned());
             }
         }
-        assert!(checked > 5, "only {checked} plugins with text options found in {}", plugins.display());
+        assert!(checked > 40, "only {checked} plugins with text options found in {}", plugins.display());
         assert!(wrong.is_empty(), "text options that are not fields, or windows asked for and never shown, in: {wrong:?}");
     }
 }

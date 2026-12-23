@@ -13,6 +13,7 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::{
     commands::{self, CommandSet, OwnedCommand, OwnedOption, command_name},
     one_line,
+    saved::that_fit,
     serde_json::{self, Value},
 };
 use std::{
@@ -89,7 +90,7 @@ impl Tags {
         if MANAGE.iter().any(|(manage, ..)| *manage == name) {
             Some("That is one of the commands for tags themselves.".into())
         } else if !command_name(name) {
-            Some("A name is up to 32 letters without accents, digits, - and _.".into())
+            Some("A name is up to 32 characters: a to z, 0 to 9, - and _.".into())
         } else if self.get(name).is_some() {
             Some("You have a tag of that name.".into())
         } else if message.len() > MOST_TEXT {
@@ -267,14 +268,18 @@ impl Shared {
     fn import(&self, folder: &Path) {
         let file = folder.join(FILE);
         let Ok(text) = fs::read_to_string(&file) else { return };
-        let Some(mut rows) = from_file(&text) else {
+        let Some(rows) = from_file(&text) else {
             self.host.log(LogLevel::WARN, "tags.json cannot be read; its tags are not used");
             return;
         };
-        if self.options.rows(TAGS).is_empty() {
-            // More than the table holds: the last ones stay in the file.
-            while !rows.is_empty() && self.options.set_text(TAGS, &table_text(&rows)).is_err() {
-                rows.pop();
+        if self.options.rows(TAGS).is_empty() && !rows.is_empty() {
+            let kept = that_fit(&rows);
+            if self.options.set_text(TAGS, &table_text(kept)).is_err() {
+                self.host.log(LogLevel::WARN, "the tags in tags.json could not be kept");
+                return;
+            }
+            if kept.len() < rows.len() {
+                self.options.set_notice(&format!("{} tags did not fit. tags.imported.json has them.", rows.len() - kept.len()));
             }
         }
         let _ = fs::rename(&file, folder.join("tags.imported.json"));

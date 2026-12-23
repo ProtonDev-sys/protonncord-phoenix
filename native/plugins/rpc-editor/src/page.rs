@@ -4,6 +4,7 @@ use crate::edits::{Edit, FIELDS, own};
 use protoncord_phoenix_api::options::Row;
 use protonncord_plugin_kit::{
     known::{Known, List, Setting},
+    one_line,
     presence::{self, STREAMING},
 };
 use serde_json::Value;
@@ -61,7 +62,7 @@ fn under(known: &Known<Edit>, original: &Value) -> Vec<Row> {
         title: title.into(),
         subtitle: String::new(),
         value: value.into(),
-        hint: hint.chars().take(60).collect(),
+        hint: if hint.is_empty() { String::new() } else { one_line(hint, 48) },
         search: false,
     };
     let switch = |part: &str, title: &str, checked: bool| Row::Switch { id: id(part), title: title.into(), subtitle: String::new(), checked };

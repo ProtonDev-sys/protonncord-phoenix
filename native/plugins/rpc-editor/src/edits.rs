@@ -78,10 +78,9 @@ impl Setting for Edit {
 /// named its activity by its application ID or its name. What cannot be
 /// read of the file is left out.
 pub fn from_file(text: &str) -> List<Edit> {
-    let mut list = List::new(RECENT);
+    let mut edits: Vec<(&str, Edit)> = Vec::new();
     let file: Value = serde_json::from_str(text).unwrap_or_default();
-    // The first of two that named the same activity won.
-    for app in file.get("apps").and_then(Value::as_array).into_iter().flatten().rev() {
+    for app in file.get("apps").and_then(Value::as_array).into_iter().flatten() {
         let named = app.get("app").and_then(Value::as_str).unwrap_or_default();
         let mut edit = Edit::read(app);
         edit.on = app.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -100,9 +99,19 @@ pub fn from_file(text: &str) -> List<Edit> {
             "null".clone_into(text);
         }
         // The file began with an edit of nothing.
-        if edit != (Edit { on: edit.on, ..Edit::default() }) {
-            list.set(named, edit);
+        if edit == (Edit { on: edit.on, ..Edit::default() }) {
+            continue;
         }
+        // Of two for the same activity the last won, unless it was off.
+        match edits.iter_mut().find(|(own, _)| own.trim().eq_ignore_ascii_case(named.trim())) {
+            Some((_, before)) if edit.on || !before.on => *before = edit,
+            Some(_) => {}
+            None => edits.push((named, edit)),
+        }
+    }
+    let mut list = List::new(RECENT);
+    for (named, edit) in edits.into_iter().rev() {
+        list.set(named, edit);
     }
     list
 }
@@ -188,6 +197,19 @@ mod tests {
 
     fn edits(apps: Value) -> List<Edit> {
         from_file(&json!({ "apps": apps }).to_string())
+    }
+
+    #[test]
+    fn of_two_edits_of_a_file_the_last_that_was_on_is_taken() {
+        let of = |first: bool, second: bool| {
+            let list = edits(json!([
+                { "app": "Chess", "enabled": first, "name": "one" },
+                { "app": "chess", "enabled": second, "name": "two" },
+            ]));
+            assert_eq!(list.known.len(), 1);
+            list.known[0].setting.name.clone()
+        };
+        assert_eq!((of(true, true), of(false, true), of(true, false), of(false, false)), ("two".into(), "two".into(), "one".into(), "two".into()));
     }
 
     #[test]

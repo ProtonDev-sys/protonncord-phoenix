@@ -237,7 +237,7 @@ fn search(service: &str, song: &Song) -> Option<String> {
 fn lines(song: &Song, source: &str, title: bool, chosen: impl Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
     if title && let Some((name, artist)) = &song.title {
-        lines.push(format!("♪ {} — {}", plain(name), plain(artist)));
+        lines.push(format!("♪ {} by {}", plain(name), plain(artist)));
     }
     let mut line = String::new();
     for (switch, service, shown) in SERVICES {
@@ -466,7 +466,7 @@ mod tests {
             links: SERVICES.iter().map(|(_, service, _)| (service.to_string(), format!("https://example.org/{}", "x".repeat(60)))).collect(),
         };
         let all = lines(&song, "", true, |_| true);
-        assert_eq!(all[0], "♪ A \\*bold\\* \\[song\\] — Artist");
+        assert_eq!(all[0], "♪ A \\*bold\\* \\[song\\] by Artist");
         assert!(all.len() > 2, "the links need more than one line");
         assert!(all.iter().all(|line| line.chars().count() <= MOST_LINE));
         let some = lines(&song, "", false, |switch| switch == "tidal");

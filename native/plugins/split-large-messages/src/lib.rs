@@ -30,23 +30,26 @@ const FENCE: &str = "```";
 /// What closes a code block at the end of a part.
 const CLOSE: &str = "\n```";
 
-/// Where `text`'s first part ends, as a byte index: within `most` UTF-16
-/// units and `most_bytes`, after the last line end if that is past the
-/// middle, else after the last space or line end, else where it is full.
-fn split_at(text: &str, most: usize, most_bytes: usize) -> usize {
+/// Where `text` is `most` UTF-16 units or `most_bytes` long, as a byte
+/// index: after one character at least.
+fn full_at(text: &str, most: usize, most_bytes: usize) -> usize {
     let mut units = 0;
-    let mut end = text.len();
     for (index, c) in text.char_indices() {
         units += c.len_utf16();
-        if units > most || index + c.len_utf8() > most_bytes {
-            end = index;
-            break;
+        if index > 0 && (units > most || index + c.len_utf8() > most_bytes) {
+            return index;
         }
     }
-    let head = &text[..end];
-    let after = |boundary: &[char]| head.rfind(boundary).filter(|&at| at > 0).map(|at| at + 1);
-    let found = after(&['\n']).filter(|&at| at > end / 2).or_else(|| after(&[' ', '\n']));
-    found.unwrap_or(end).max(head.chars().next().map_or(0, char::len_utf8))
+    text.len()
+}
+
+/// Where `text`'s first part ends, as a byte index: before it is full,
+/// after the last line end if that is past the middle, else after the last
+/// space or line end, else where it is full.
+fn split_at(text: &str, most: usize, most_bytes: usize) -> usize {
+    let end = full_at(text, most, most_bytes);
+    let after = |boundary: &[char]| text[..end].rfind(boundary).filter(|&at| at > 0).map(|at| at + 1);
+    after(&['\n']).filter(|&at| at > end / 2).or_else(|| after(&[' ', '\n'])).unwrap_or(end)
 }
 
 /// The code block `part` ends inside of: where it starts, and the line that
@@ -80,7 +83,13 @@ fn split(text: &str, limit: usize) -> Vec<String> {
             parts.push(format!("{opened}{rest}"));
             break;
         }
-        let mut at = split_at(rest, most - room_to_close, most_bytes - room_to_close);
+        let (most, most_bytes) = (most - room_to_close, most_bytes - room_to_close);
+        let mut at = split_at(rest, most, most_bytes);
+        if open_block(&rest[..at]).is_some_and(|(start, opening)| start == 0 && rest[..at].trim() == opening.trim()) {
+            // The line after the one that opens a block is longer than a
+            // part: it is cut, or this would be a block of nothing.
+            at = full_at(rest, most, most_bytes);
+        }
         let mut part = format!("{opened}{}", &rest[..at]);
         // Marks nothing closes are no block.
         let block = open_block(&part).filter(|_| rest[at..].contains(FENCE));
@@ -245,6 +254,13 @@ mod tests {
         assert_eq!(split("a\nbbbbbbbbbb cccccccccc", 20), ["a\nbbbbbbbbbb ", "cccccccccc"]);
         // No boundary: at the limit.
         assert_eq!(split(&"x".repeat(45), 20).iter().map(String::len).collect::<Vec<_>>(), [20, 20, 5]);
+    }
+
+    #[test]
+    fn a_block_of_one_long_line_is_cut_in_the_line() {
+        let parts = split(&format!("```\n{}\n```", "a".repeat(50)), 30);
+        assert!(parts.iter().all(|part| part.contains('a') && units(part) <= 30), "{parts:?}");
+        assert_eq!(parts.concat().matches('a').count(), 50);
     }
 
     #[test]

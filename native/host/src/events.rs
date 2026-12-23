@@ -1151,7 +1151,12 @@ struct Asked {
     ever: HashSet<u64>,
     waiting: Vec<(u64, bool, bool)>,
     working: bool,
+    /// When Discord last could not be asked: not again for a while.
+    failed: Option<Instant>,
 }
+
+/// How long after Discord could not be asked it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
 
 static ASKED: std::sync::LazyLock<Mutex<Asked>> = std::sync::LazyLock::new(Default::default);
 
@@ -1162,7 +1167,7 @@ pub(crate) fn ask_name(id: u64, person: bool, conversation: bool, known: fn()) {
         return;
     }
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if asked.ever.len() >= MOST_ASKED || !asked.ever.insert(id) {
+    if asked.failed.is_some_and(|at| at.elapsed() < ASK_AGAIN) || asked.ever.len() >= MOST_ASKED || !asked.ever.insert(id) {
         return;
     }
     asked.waiting.push((id, person, conversation));
@@ -1177,26 +1182,43 @@ pub(crate) fn ask_name(id: u64, person: bool, conversation: bool, known: fn()) {
             next
         };
         while let Some((id, person, conversation)) = next() {
-            if name_from_discord(id, person, conversation) {
-                known();
+            match name_from_discord(id, person, conversation) {
+                Ok(true) => known(),
+                Ok(false) => {}
+                Err(()) => {
+                    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+                    let asked = &mut *asked;
+                    asked.failed = Some(Instant::now());
+                    asked.ever.remove(&id);
+                    for (id, ..) in asked.waiting.drain(..) {
+                        asked.ever.remove(&id);
+                    }
+                }
             }
         }
     };
     asked.working = std::thread::Builder::new().name("protoncord-names".into()).spawn(work).is_ok();
 }
 
-fn name_from_discord(id: u64, person: bool, conversation: bool) -> bool {
-    let get = |path: String| -> Option<Value> { serde_json::from_slice(&crate::session::json("GET", &path, None).ok()?).ok() };
+/// Whether Discord said who or what `id` is, which the directory then has;
+/// an error where it could not be asked.
+fn name_from_discord(id: u64, person: bool, conversation: bool) -> Result<bool, ()> {
+    const TOO_MANY: u32 = 429;
+    let get = |path: String| match crate::session::api("GET", &path, None) {
+        Ok((200, body)) => Ok(serde_json::from_slice::<Value>(&body).ok()),
+        Ok((TOO_MANY | 500.., _)) | Err(_) => Err(()),
+        Ok(_) => Ok(None),
+    };
     let directory = || DIRECTORY.write().unwrap_or_else(PoisonError::into_inner);
-    if conversation && let Some(channel) = get(format!("/channels/{id}")) {
+    if conversation && let Some(channel) = get(format!("/channels/{id}"))? {
         directory().learn_channel(&channel, 0);
-        return true;
+        return Ok(true);
     }
-    if person && let Some(user) = get(format!("/users/{id}")) {
+    if person && let Some(user) = get(format!("/users/{id}"))? {
         directory().learn(&user);
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 /// The conversations the host knows, by ID and name: the account's DMs, its
@@ -1421,6 +1443,7 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
                     directory.channels.values().filter(|channel| matches!(channel.kind, 1 | 3)).count()
                 ),
             );
+            crate::settings::names_known();
             vec![event(0, 0, 0, 0, String::new())]
         }
         LEARN_GUILD => {

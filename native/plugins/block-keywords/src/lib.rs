@@ -10,6 +10,7 @@ use protoncord_phoenix_api::{
     options::{Opt, Options, Row},
 };
 use protonncord_plugin_kit::{
+    one_line,
     render::{Change, message},
     saved::{table, take_over},
 };
@@ -135,7 +136,7 @@ impl BlockKeywords {
     fn compile(&self) {
         let (set, invalid) = matcher(self.options.rows("blocked").into_iter().flatten());
         *self.matcher.write().unwrap_or_else(PoisonError::into_inner) = set;
-        let problem = |entry: String| Row::Text { title: entry, subtitle: "Not a regex that can be used.".to_owned() };
+        let problem = |entry: String| Row::Text { title: one_line(&entry, 60), subtitle: "Not a regex that can be used.".to_owned() };
         let _ = self.options.set_extra(invalid.into_iter().take(20).map(problem).collect());
     }
 }

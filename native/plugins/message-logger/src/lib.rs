@@ -432,6 +432,7 @@ impl Plugin for MessageLogger {
         if let Ok(events) = self.shared.host.events() {
             let _ = events.unsubscribe();
         }
+        self.shared.save();
         Ok(())
     }
 }

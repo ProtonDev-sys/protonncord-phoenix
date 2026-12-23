@@ -19,8 +19,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The row people are picked in.
 const LIST: &str = "people";
-/// The most people: a page has only so many rows.
-const MOST: usize = 200;
+/// The most people: a field holds 4,000 bytes, which is 190 IDs.
+const MOST: usize = 190;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Who {

@@ -140,9 +140,9 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Arc<Self>) + Send + 'static) {
+    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Arc<Self>) + Send + 'static) -> bool {
         let shared = Arc::clone(self);
-        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || work(&shared))).map(TaskHandle::detach);
+        self.host.tasks().and_then(|tasks| tasks.spawn(move || work(&shared))).map(TaskHandle::detach).is_ok()
     }
 
     /// The face's GIF and the song, fetched the first time. A scare without
@@ -196,11 +196,14 @@ impl Shared {
         if std::mem::replace(&mut self.state().busy, true) {
             return;
         }
-        self.spawn(|shared| {
+        let spawned = self.spawn(|shared| {
             if !shared.show() {
                 shared.state().busy = false;
             }
         });
+        if !spawned {
+            self.state().busy = false;
+        }
     }
 
     /// Puts a scare on the window. `false` when none could be.

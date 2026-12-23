@@ -31,14 +31,10 @@ pub struct Record {
     pub files: String,
 }
 
-/// `text` as it is kept: what a row can show of it. A control character
-/// would have the host refuse the whole page.
+/// `text` as it is kept: as long as a message is, without its control
+/// characters.
 pub fn cut(text: &str) -> String {
-    let mut end = text.len().min(LONGEST);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].chars().map(|letter| if letter.is_control() && letter != '\n' { ' ' } else { letter }).collect()
+    text.chars().take(LONGEST).map(|letter| if letter.is_control() && letter != '\n' { ' ' } else { letter }).collect()
 }
 
 /// The part of an edit that changed, before and after, each on one line with

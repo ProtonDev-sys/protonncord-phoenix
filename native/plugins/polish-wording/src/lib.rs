@@ -151,7 +151,7 @@ fn polish(input: &str, fixes: &Fixes) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut keep = |part: &str| {
         kept.push(part.to_owned());
-        format!("{prefix}{}__", kept.len() - 1)
+        format!("{prefix}{}{END}", kept.len() - 1)
     };
     let mut text = CODE.replace_all(input, |found: &Captures| keep(&found[0])).into_owned();
     text = fixed_parts(&text).into_iter().map(|(fixed, part)| if fixed { keep(part) } else { part.to_owned() }).collect();
@@ -172,6 +172,10 @@ fn polish(input: &str, fixes: &Fixes) -> String {
     put_back(&text, &prefix, &kept)
 }
 
+/// Ends a placeholder: nothing a sentence, a link or a word ends with, so
+/// what comes before it stays whole.
+const END: char = '\u{a7}';
+
 /// `text` with each placeholder made of `prefix` and a number replaced by
 /// what it stands for.
 fn put_back(text: &str, prefix: &str, kept: &[String]) -> String {
@@ -180,7 +184,7 @@ fn put_back(text: &str, prefix: &str, kept: &[String]) -> String {
     while let Some(at) = rest.find(prefix) {
         let after = &rest[at + prefix.len()..];
         out.push_str(&rest[..at]);
-        let part = after.split_once("__").and_then(|(number, next)| {
+        let part = after.split_once(END).and_then(|(number, next)| {
             let number = number.parse::<usize>().ok()?;
             Some((number, kept.get(number)?, next))
         });
@@ -587,6 +591,8 @@ mod tests {
         );
         assert_eq!(polish("i saw https://a.b/c? yes", &CAPITALS), "I saw https://a.b/c? Yes");
         assert_eq!(polish("dont https://a.b/`im`/c", &APOSTROPHES), "don't https://a.b/`im`/c");
+        assert_eq!(polish("dont https://a.b/`im`", &all), "Do not https://a.b/`im`");
+        assert_eq!(polish("dont run `x`, `y`2", &APOSTROPHES), "don't run `x`, `y`2");
         // Text that looks like a placeholder is kept too.
         assert_eq!(polish("__VC_POLISH_CODE_0__ `a`", &APOSTROPHES), "__VC_POLISH_CODE_0__ `a`");
     }

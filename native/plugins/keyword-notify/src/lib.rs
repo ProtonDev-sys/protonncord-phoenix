@@ -17,7 +17,7 @@ use protoncord_phoenix_api::{
     SERVERS, Status, event_bit, export_plugin,
     options::{Opt, Options, Row, table_text},
 };
-use protonncord_plugin_kit::{local_time, one_line, pings, snowflake, user_name};
+use protonncord_plugin_kit::{local_time, one_line, pings, saved::that_fit, snowflake, user_name};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -128,10 +128,6 @@ impl Shared {
         if message["author"]["bot"].as_bool() == Some(true) && !self.options.on("bots") && !only.contains(&event.user) {
             return;
         }
-        // Discord hides what somebody blocked writes.
-        if pings::blocked(self.events, event.user) {
-            return;
-        }
         // An edit of a message already kept is not a second match.
         if self.inbox.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|kept| kept.message == event.message) {
             return;
@@ -216,14 +212,21 @@ impl Shared {
             return;
         };
         if self.options.rows("keywords").is_empty() && !old.keywords.is_empty() {
+            // The keywords last: once they are there, this is not done again.
+            let kept = that_fit(&old.keywords);
             let taken = self
                 .options
-                .set_text("keywords", &table_text(&old.keywords))
-                .and_then(|_| self.options.set_text("only", &old.only))
+                .set_text("only", &old.only)
                 .and_then(|_| self.options.set_text("never", &old.never))
-                .and_then(|_| self.options.set_switch("bots", old.bots));
+                .and_then(|_| self.options.set_switch("bots", old.bots))
+                .and_then(|_| self.options.set_text("keywords", &table_text(kept)));
             if taken.is_err() {
+                self.host.log(LogLevel::WARN, "the keywords in keywords.json could not be kept");
                 return;
+            }
+            if kept.len() < old.keywords.len() {
+                let left = old.keywords.len() - kept.len();
+                self.options.set_notice(&format!("{left} keywords did not fit. keywords.imported.json has them."));
             }
             if old.merged {
                 self.host.log(LogLevel::INFO, "the keywords of keywords.json had lists of their own; they share them now");

@@ -53,7 +53,7 @@ const OPTIONS: &[Opt] = &[
 fn take_over_rows(host: Host) {
     take_over(host, "time", &["elapsed"], time_before);
     take_over(host, "buttons", &["button1", "button2"], buttons_before);
-    take_over(host, "pictures", &["large", "small"], pictures_before);
+    take_over(host, "pictures", &["large", "small", "app"], pictures_before);
 }
 
 fn time_before(old: &Saved) -> Vec<(&'static str, String)> {
@@ -67,7 +67,7 @@ fn buttons_before(old: &Saved) -> Vec<(&'static str, String)> {
 
 fn pictures_before(old: &Saved) -> Vec<(&'static str, String)> {
     let picture = |id: &&str| old.text(id).is_some_and(|link| !link.trim().is_empty());
-    if ["large", "small"].iter().any(picture) { vec![("pictures", ON.to_owned())] } else { Vec::new() }
+    if ["large", "small", "app"].iter().any(picture) { vec![("pictures", ON.to_owned())] } else { Vec::new() }
 }
 
 /// The time now, in milliseconds since 1970.

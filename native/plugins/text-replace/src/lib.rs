@@ -16,7 +16,7 @@ use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options, Row, table_text},
 };
-use protonncord_plugin_kit::{edit_content, one_line};
+use protonncord_plugin_kit::{edit_content, one_line, saved::that_fit};
 use rules::Rules;
 use std::{
     ffi::c_void,
@@ -66,14 +66,18 @@ impl Shared {
         let Ok(text) = fs::read_to_string(&file) else { return };
         let Some(rows) = rules::from_file(&text) else {
             self.host.log(LogLevel::WARN, "rules.json cannot be read; its rules are not used");
+            self.options.set_notice("Your rules.json cannot be read, so its rules are not used.");
             return;
         };
-        if self.options.rows("rules").is_empty()
-            && !rows.is_empty()
-            && let Err(status) = self.options.set_text("rules", &table_text(&rows))
-        {
-            self.host.log(LogLevel::WARN, &format!("the rules in rules.json could not be taken over: status {status}"));
-            return;
+        if self.options.rows("rules").is_empty() && !rows.is_empty() {
+            let kept = that_fit(&rows);
+            if let Err(status) = self.options.set_text("rules", &table_text(kept)) {
+                self.host.log(LogLevel::WARN, &format!("the rules in rules.json could not be taken over: status {status}"));
+                return;
+            }
+            if kept.len() < rows.len() {
+                self.options.set_notice(&format!("{} rules did not fit. rules.imported.json has them.", rows.len() - kept.len()));
+            }
         }
         let _ = fs::rename(&file, folder.join("rules.imported.json"));
     }

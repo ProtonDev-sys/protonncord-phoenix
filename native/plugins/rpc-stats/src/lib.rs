@@ -167,7 +167,6 @@ impl Shared {
     /// once for all that are sent meanwhile.
     fn sent(self: &Arc<Self>) {
         self.stats().count(&local_date());
-        *self.undo() = None;
         self.refresh();
         if self.waiting.swap(true, Ordering::AcqRel) {
             return;
@@ -176,6 +175,9 @@ impl Shared {
         let saves = self.host.tasks().and_then(|tasks| {
             tasks.after(SETTLE, move || {
                 shared.waiting.store(false, Ordering::Release);
+                // Until the page says Reset again, a click still takes the
+                // last one back.
+                *shared.undo() = None;
                 shared.save();
             })
         });

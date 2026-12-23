@@ -14,6 +14,7 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::{
     commands::{command_name, set_untaken},
     one_line,
+    saved::that_fit,
     serde_json::{self, Value},
 };
 use std::{
@@ -52,8 +53,20 @@ fn name_of(typed: &str) -> String {
     typed.trim().trim_start_matches('/').split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
 }
 
+/// The text a cell stands for: `\n` is a line break, and `\\n` those two
+/// characters.
+fn text_of(cell: &str) -> String {
+    cell.split("\\\\n").map(|part| part.replace("\\n", "\n")).collect::<Vec<_>>().join("\\n")
+}
+
+/// The cell that stands for `text`.
+fn cell_of(text: &str) -> String {
+    text.replace("\r\n", "\n").replace("\\n", "\\\\n").replace('\n', "\\n")
+}
+
 /// `text` split at each `{word}` in it: `(option, part)`, the option's name
-/// or the text as it is.
+/// or the text as it is. Braces around more than one word, as code has
+/// them, are text.
 fn parts(text: &str) -> Vec<(bool, String)> {
     let mut parts = Vec::new();
     let mut plain = String::new();
@@ -61,7 +74,10 @@ fn parts(text: &str) -> Vec<(bool, String)> {
     while let Some(open) = rest.find('{') {
         plain.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        let word = after.find('}').map(|close| (name_of(&after[..close]), &after[close + 1..]));
+        let word = after
+            .find('}')
+            .filter(|&close| !after[..close].contains(char::is_whitespace))
+            .map(|close| (name_of(&after[..close]), &after[close + 1..]));
         match word.filter(|(word, _)| command_name(word)) {
             Some((word, next)) => {
                 parts.push((false, std::mem::take(&mut plain)));
@@ -86,7 +102,7 @@ impl Customs {
         let mut customs = Self::default();
         for row in rows {
             let cell = |at: usize| row.get(at).map_or("", |cell| cell.trim());
-            let (name, text) = (name_of(cell(0)), cell(1).replace("\\n", "\n"));
+            let (name, text) = (name_of(cell(0)), text_of(cell(1)));
             if name.is_empty() || text.trim().is_empty() {
                 continue;
             }
@@ -97,7 +113,7 @@ impl Customs {
                 }
             }
             let problem = if !command_name(&name) {
-                "A name is up to 32 letters a to z, digits, - and _"
+                "A name is up to 32 characters: a to z, 0 to 9, - and _"
             } else if customs.commands.iter().any(|command| command.name == name) {
                 "There is another of this name"
             } else if text.len() > MAX_COMMAND_REPLY || options.len() > MAX_COMMAND_OPTIONS {
@@ -138,7 +154,7 @@ fn from_file(text: &str) -> Option<Vec<[String; 3]>> {
     let mut rows = Vec::new();
     for command in file.get("commands").and_then(Value::as_array)? {
         let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-        let row = [text("name"), text("text").replace("\r\n", "\n").replace('\n', "\\n"), text("description")];
+        let row = [text("name"), cell_of(&text("text")), text("description")];
         if command.get("enabled") != Some(&Value::Bool(false)) && !row[0].is_empty() && !row[1].is_empty() {
             rows.push(row);
         }
@@ -229,9 +245,15 @@ impl Shared {
             self.host.log(LogLevel::WARN, "commands.json cannot be read; its commands are not used");
             return;
         };
-        if self.options.rows("commands").is_empty() && !rows.is_empty() && self.options.set_text("commands", &table_text(&rows)).is_err() {
-            self.host.log(LogLevel::WARN, "the commands in commands.json could not be kept");
-            return;
+        if self.options.rows("commands").is_empty() && !rows.is_empty() {
+            let kept = that_fit(&rows);
+            if self.options.set_text("commands", &table_text(kept)).is_err() {
+                self.host.log(LogLevel::WARN, "the commands in commands.json could not be kept");
+                return;
+            }
+            if kept.len() < rows.len() {
+                self.options.set_notice(&format!("{} commands did not fit. commands.imported.json has them.", rows.len() - kept.len()));
+            }
         }
         let _ = fs::rename(&file, folder.join("commands.imported.json"));
     }
@@ -351,6 +373,10 @@ mod tests {
         assert_eq!(rows, [["hello", "Hello,\\n{who}!", "Greets someone"], ["bare", "y", ""]].map(|row| row.map(str::to_owned)));
         let read = Customs::new(&rows.into_iter().map(Vec::from).collect::<Vec<_>>());
         assert_eq!(invoke(&read.commands[0], &[("who", "Sam")]), CommandReply::Send("Hello,\nSam!".into()));
+        for text in ["C:\\new", "one\ntwo", "a\\n\nb"] {
+            assert_eq!(text_of(&cell_of(text)), text);
+        }
+        assert_eq!(parts("{Who} { a } {a b} {c").iter().filter(|(option, _)| *option).map(|(_, word)| word.as_str()).collect::<Vec<_>>(), ["who"]);
         assert_eq!(from_file("nope"), None);
         assert_eq!(from_file("{}"), None);
         assert_eq!(from_file("\u{feff}{\"commands\":[]}"), Some(Vec::new()));

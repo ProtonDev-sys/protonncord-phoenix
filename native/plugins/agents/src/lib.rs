@@ -1274,18 +1274,16 @@ impl State {
             tasks.spawn(move || {
                 match state.find_models(backend) {
                     Ok((models, levels)) => {
-                        // One that has no key yet lists them once it has.
-                        if backend.key_variable().is_none() || state.key(backend).is_some() {
-                            state.set_listed(backend.name());
-                        }
-                        if let Ok(mut write) = state.host.storage().and_then(|storage| storage.begin_write(MODELS)) {
-                            let kept = serde_json::to_vec(&models).unwrap_or_default();
-                            let mut put = write.put(backend.name(), kept);
+                        let kept = state.host.storage().and_then(|storage| storage.begin_write(MODELS)).and_then(|mut write| {
+                            write.put(backend.name(), serde_json::to_vec(&models).unwrap_or_default())?;
                             if !levels.is_empty() {
-                                let kept = serde_json::to_vec(&levels).unwrap_or_default();
-                                put = put.and_then(|()| write.put(levels_key(backend), kept));
+                                write.put(levels_key(backend), serde_json::to_vec(&levels).unwrap_or_default())?;
                             }
-                            let _ = put.and_then(|()| write.commit());
+                            write.commit()
+                        });
+                        // One that has no key yet lists them once it has.
+                        if kept.is_ok() && (backend.key_variable().is_none() || state.key(backend).is_some()) {
+                            state.set_listed(backend.name());
                         }
                         if !levels.is_empty() {
                             state.levels.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, levels);

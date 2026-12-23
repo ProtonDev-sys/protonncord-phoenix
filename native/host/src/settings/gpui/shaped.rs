@@ -132,7 +132,7 @@ fn list(ui: &Builders, key: &'static str, channel: u64, who: Who, words: Div) ->
     let offered = shaped::offered(who, &text);
     // Nobody is known yet, and there is nobody to show: an ID can be typed.
     if offered.is_empty() && listed.is_empty() {
-        return None;
+        return who.blocked.then(|| ui.child(ui.child(ui.row(16.0), words), ui.small("Nobody blocked")));
     }
     let names: Vec<String> = offered.iter().map(|(_, name)| name.clone()).collect();
     let add = |index: usize| Action::List { key, id: offered.get(index).map_or(0, |(id, _)| *id), on: true };

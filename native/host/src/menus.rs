@@ -242,6 +242,20 @@ pub(crate) struct Listing {
     pub(crate) on: bool,
 }
 
+/// Leaves out each item its plugin has listed already: one that is there for
+/// either of two needs is given under each, and a message may meet both.
+fn once_each(shown: &mut Vec<Shown>) {
+    let mut at = 0;
+    while at < shown.len() {
+        let same = |before: &Shown| (before.owner, before.menu, &before.label) == (shown[at].owner, shown[at].menu, &shown[at].label);
+        if shown[..at].iter().any(same) {
+            shown.remove(at);
+        } else {
+            at += 1;
+        }
+    }
+}
+
 /// The items to add to a menu opened on `target` that takes items of these
 /// kinds, in order. Image and link items need an image or a link, and an
 /// item may need the message's text, a sticker, an attachment, a message
@@ -276,6 +290,7 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
                 })
         })
         .collect();
+    once_each(&mut shown);
     if kinds.contains(&MENU_MESSAGE)
         && let Some(message) = &target.message
     {
@@ -806,6 +821,14 @@ mod tests {
         support(MENU_USER);
         assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_some());
         assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), None);
+    }
+
+    #[test]
+    fn an_item_listed_under_two_needs_shows_once() {
+        let item = |owner, id: &str, label: &str| Shown { menu: MENU_MESSAGE, owner, id: id.into(), label: label.into(), icon: 0, row: false, list: None };
+        let mut shown = vec![item(1, "files", "Hide Media"), item(2, "hide", "Hide Media"), item(1, "embeds", "Hide Media"), item(1, "show", "Show Media")];
+        once_each(&mut shown);
+        assert_eq!(shown.iter().map(|shown| shown.id.as_str()).collect::<Vec<_>>(), ["files", "hide", "show"]);
     }
 
     #[test]

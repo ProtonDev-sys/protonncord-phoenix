@@ -15,8 +15,8 @@
 //! mode for the message box and no preview in chat.
 
 use protoncord_phoenix_api::{
-    Actions, Command, CommandOption, CommandReply, DENIED, Host, INVALID_ARGUMENT, INVALID_STATE, Invocation, LogLevel, PcStr,
-    Plugin, Status, TaskHandle, export_plugin,
+    Actions, Command, CommandOption, CommandReply, DENIED, Host, INVALID_ARGUMENT, INVALID_STATE, Invocation, LogLevel, MAX_POST_TEXT,
+    PcStr, Plugin, Status, TaskHandle, export_plugin,
     options::{Options, Row},
 };
 use protonncord_plugin_kit::{
@@ -129,7 +129,11 @@ impl Scheduled {
             None => vec![button(CANCEL, text, format!("{when}, <#{}>", self.channel), "Cancel")],
             Some(why) => vec![button(SEND, text, format!("Not sent {when}, <#{}>: {why}", self.channel), "Send now")],
         };
-        rows.push(field(TEXT, "Message", self.text.chars().map(plain).collect()));
+        let message: String = self.text.chars().map(plain).collect();
+        // One longer than a field holds can still go or be cancelled.
+        if message.len() <= MAX_POST_TEXT {
+            rows.push(field(TEXT, "Message", message));
+        }
         rows.push(field(TIME, "Send at", when));
         if self.failed.is_some() {
             rows.push(button(CANCEL, "Delete it".to_owned(), String::new(), "Delete").under());
@@ -285,6 +289,9 @@ impl Shared {
         let text = invocation.text("message").unwrap_or_default().trim().to_owned();
         if text.is_empty() {
             return CommandReply::Notice("Write the message to send.".into());
+        }
+        if text.len() > MAX_POST_TEXT {
+            return CommandReply::Notice("That message is too long to send later.".into());
         }
         let now = now_millis();
         let at = match asked(invocation, now) {

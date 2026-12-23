@@ -1257,13 +1257,14 @@ impl Settings {
 fn encode_settings_rows(rows: &[SettingsRow<'_>]) -> (Vec<SettingsItemV1>, Vec<String>) {
     // A choice's names, or a field's text and hint, joined into one label,
     // kept alive with the rows.
+    let line = |hint: &str| hint.replace('\n', " ");
     let joined: Vec<String> = rows
         .iter()
         .map(|row| match row.item {
             SettingsItem::Choice { options, .. } => options.join("\n"),
-            SettingsItem::Field { value, hint, .. } if !hint.is_empty() => format!("{value}\n{hint}"),
+            SettingsItem::Field { value, hint, .. } if !hint.is_empty() => format!("{value}\n{}", line(hint)),
             SettingsItem::Field { value, .. } => value.to_owned(),
-            SettingsItem::Shaped { value, hint, shape, .. } => format!("{value}\n{hint}\n{}", shape.lines()),
+            SettingsItem::Shaped { value, hint, shape, .. } => format!("{value}\n{}\n{}", line(hint), shape.lines()),
             _ => String::new(),
         })
         .collect();

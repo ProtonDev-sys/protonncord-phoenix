@@ -173,8 +173,53 @@ pub(super) fn is_past(key: &str, text: &str) -> bool {
     before.iter().any(|(own, past, _)| own == key && past == text)
 }
 
+/// What plugins published for a field while [`is_past`] held it back, and
+/// when.
+static HELD: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+/// Keeps `text`, which `key`'s plugin published and [`is_past`] holds back.
+/// Where the plugin says nothing newer it was its answer, a change it did
+/// not take, and the field goes back to it.
+pub(super) fn hold(key: &str, text: &str) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let waiting = held.iter().any(|(own, ..)| own == key);
+    held.retain(|(own, ..)| own != key);
+    held.push((key.to_owned(), text.to_owned(), Instant::now()));
+    drop(held);
+    if waiting {
+        return;
+    }
+    let key = key.to_owned();
+    let settle = move || {
+        let mut wait = ANSWERS;
+        loop {
+            std::thread::sleep(wait);
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(at) = held.iter().position(|(own, ..)| *own == key) else { return };
+            wait = ANSWERS.saturating_sub(held[at].2.elapsed());
+            if wait.is_zero() {
+                let (_, text, _) = held.remove(at);
+                drop(held);
+                field::set_text(&key, &text);
+                if let Some(Shape::Table(columns)) = shape_of(&key) {
+                    fill(&key, &text, columns.len());
+                }
+                super::native::redraw_soon();
+                return;
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("protoncord-field".into()).stack_size(128 * 1024).spawn(settle);
+}
+
+/// The field `key` has something newer than what [`hold`] keeps for it.
+pub(super) fn let_go(key: &str) {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner).retain(|(own, ..)| own != key);
+}
+
 /// Has the plugin read `text` from its field `key`.
 fn give(key: &str, text: &str) {
+    let_go(key);
     let was = field::text(key);
     if was != text {
         let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);

@@ -60,10 +60,13 @@ fn password(options: &Options) -> String {
     if typed.trim().is_empty() { USUAL.to_owned() } else { typed }
 }
 
-/// Every password that opens one, that one first.
+/// Every password that opens one, that one first. With the usual one goes
+/// the other that messages were hidden with before any was typed.
 fn passwords(options: &Options) -> Vec<String> {
+    let hides = password(options);
+    let before = (hides == USUAL).then(|| "Password".to_owned());
     let others = options.rows("others").into_iter().filter_map(|row| row.into_iter().next());
-    std::iter::once(password(options)).chain(others.map(|other| other.trim().to_owned())).collect()
+    std::iter::once(hides).chain(before).chain(others.map(|other| other.trim().to_owned())).collect()
 }
 
 /// What messages were found to hide: by a hash of the message's text and

@@ -70,7 +70,7 @@ impl SendTimestamps {
     /// box of `channel`.
     fn insert(&self, channel: u64) -> Result<(), Status> {
         let desktop = self.host.desktop()?;
-        let mut title = "When? Such as 18:30 or tomorrow 9:00";
+        let mut title = "When? Such as now, 18:30 or tomorrow 9:00";
         let (unix, shown) = loop {
             let Some(text) = desktop.ask(title, "Next", None)? else { return Ok(()) };
             match typed(&text) {

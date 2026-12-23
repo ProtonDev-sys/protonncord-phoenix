@@ -298,7 +298,7 @@ pub fn local_date() -> String {
 
 /// `text` on one line and at most `most` characters, for a settings row.
 pub fn one_line(text: &str, most: usize) -> String {
-    let mut words = text.split_whitespace();
+    let mut words = text.split(|letter: char| letter.is_whitespace() || letter.is_control()).filter(|word| !word.is_empty());
     let Some(first) = words.next() else { return "(no text)".to_owned() };
     let mut line = first.chars().chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())));
     let mut cut: String = line.by_ref().take(most).collect();

@@ -34,7 +34,7 @@ const NAMESPACE: &str = "options";
 /// The longest text option kept.
 const MAX_TEXT: usize = 4000;
 /// The longest table, in bytes: what the host takes.
-const MAX_TABLE: usize = 32 * 1024;
+pub const MAX_TABLE: usize = 32 * 1024;
 
 /// One option on the page.
 #[derive(Clone, Copy)]

@@ -2,7 +2,10 @@
 //! plugin saved under other names is taken over once, so an update keeps
 //! what the user set.
 
-use protoncord_phoenix_api::{Host, Status, options::table_text};
+use protoncord_phoenix_api::{
+    Host, Status,
+    options::{MAX_TABLE, table_text},
+};
 
 /// Where `Options` keeps a plugin's values.
 const NAMESPACE: &str = "options";
@@ -48,6 +51,17 @@ pub fn write(host: Host, id: &str, text: &str) -> Result<(), Status> {
 /// nothing for no rows.
 pub fn table<R: AsRef<[C]>, C: AsRef<str>>(id: &'static str, rows: &[R]) -> Vec<(&'static str, String)> {
     if rows.is_empty() { Vec::new() } else { vec![(id, table_text(rows))] }
+}
+
+/// As many of `rows`, from the first, as one table holds.
+pub fn that_fit<R: AsRef<[C]>, C: AsRef<str>>(rows: &[R]) -> &[R] {
+    let mut size = 0;
+    let over = rows.iter().position(|row| {
+        // And what parts it from the next.
+        size += table_text(std::slice::from_ref(row)).len() + 1;
+        size > MAX_TABLE + 1
+    });
+    &rows[..over.unwrap_or(rows.len())]
 }
 
 /// What a text option listed with commas, as a table's rows of one cell.
@@ -98,6 +112,16 @@ mod tests {
         assert_eq!((saved.text("name"), saved.text("other")), (Some("me"), None));
         assert_eq!((saved.on("on"), saved.on("off"), saved.on("other")), (Some(true), Some(false), None));
         assert_eq!(Saved::of(&[("on", ON.as_bytes())]).on("on"), Some(true));
+    }
+
+    #[test]
+    fn a_table_takes_the_rows_it_has_room_for() {
+        let rows = vec![["a".repeat(9_999), "b".repeat(5_999)]; 3];
+        assert_eq!(that_fit(&rows).len(), 2);
+        assert!(table_text(that_fit(&rows)).len() <= MAX_TABLE);
+        assert_eq!(that_fit(&rows[..2]).len(), 2);
+        let full = [[ "a".repeat(MAX_TABLE) ]];
+        assert_eq!(that_fit(&full).len(), 1);
     }
 
     #[test]
