@@ -20,18 +20,12 @@
     "title": "ToastNotifications",
     "description": "Shows messages for you in a corner of Phoenix's window.",
     "items": [
-      {"kind": "section", "title": "Notify for"},
       {"kind": "switch", "id": "mentions", "title": "Mentions of you", "checked": true},
       {"kind": "switch", "id": "dms", "title": "Direct messages", "checked": true},
       {"kind": "switch", "id": "friends", "title": "Friends in servers", "checked": false},
-      {"kind": "section", "title": "Leave out"},
-      {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true},
-      {"kind": "switch", "id": "open", "title": "The conversation you have open", "checked": true},
-      {"kind": "section", "title": "Cards"},
-      {"kind": "switch", "id": "top", "title": "At the top", "checked": false},
-      {"kind": "switch", "id": "left", "title": "On the left", "checked": false},
-      {"kind": "input", "id": "seconds", "title": "Seconds shown", "value": "5"},
-      {"kind": "button", "id": "example", "title": "Show an example", "label": "Show"}
+      {"kind": "choice", "id": "corner", "title": "Corner", "options": ["Bottom right", "Bottom left", "Top right", "Top left"], "chosen": 0},
+      {"kind": "input", "id": "seconds", "title": "Time shown", "value": "5", "shape": "slider 1 30 1 s"},
+      {"kind": "button", "id": "example", "title": "Try it", "label": "Show"}
     ]
   }
 }

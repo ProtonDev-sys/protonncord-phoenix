@@ -1,43 +1,42 @@
 //! Moyai: Equicord's plugin of the same name for Phoenix. Plays the 🗿
 //! boom for each 🗿 in a message sent to the conversation you have open,
-//! custom moyai emoji included, at most ten booms 300 ms apart.
+//! custom moyai emoji included, at most ten booms 300 ms apart. Bots and
+//! people you blocked make none.
 //!
-//! The boom is Equicord's own, fetched from its Equibored repository: the
-//! MP3, or with HD the WAV. The original also booms for 🗿 reactions and
-//! voice channel effects; events has neither yet.
+//! The boom is Equicord's own, fetched once from its Equibored repository.
+//! The original also booms for 🗿 reactions and voice channel effects;
+//! events has neither yet.
 
 use protoncord_phoenix_api::{
-    EVENT_MESSAGE_CREATE, Event, Host, LogLevel, NAMED_USER, PcStr, Plugin, SOUND_FOCUSED_ONLY, Status, TaskHandle,
-    event_bit,
+    EVENT_MESSAGE_CREATE, Event, Host, LogLevel, PcStr, Plugin, SOUND_FOCUSED_ONLY, Status, TaskHandle, event_bit,
     export_plugin,
     options::{Opt, Options},
 };
 use protonncord_plugin_kit::{
-    Named,
+    pings::blocked,
     sounds::{Clips, percent},
 };
 use serde_json::Value;
-use std::{ffi::c_void, sync::Arc, time::Duration};
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Boom", ""),
-    Opt::number("volume", "Volume (%)", 0.0, 100.0, "50"),
-    Opt::switch("hd", "HD", "A bigger download", false),
-    Opt::switch("unfocused", "While Phoenix is behind", "", true),
-    Opt::section("Leave out", ""),
-    Opt::switch("bots", "Bots", "", true),
-    Opt::switch("blocked", "Blocked users", "", true),
+    Opt::slider("volume", "Volume", (0.0, 100.0, 1.0), "%", "50"),
+    Opt::switch("unfocused", "While Phoenix is in the background", "", true),
 ];
 
+/// The boom, under Equibored's sounds.
+const BOOM: &str = "moyai/moyai.mp3";
 const MOYAI: &str = "🗿";
 /// The most booms for one message.
 const MOST: usize = 10;
 const APART: Duration = Duration::from_millis(300);
-
-/// The boom's path under Equibored's sounds.
-fn boom_path(hd: bool) -> &'static str {
-    if hd { "moyai/moyai.wav" } else { "moyai/moyai.mp3" }
-}
 
 /// Whether `text` starts with a custom moyai emoji, `<:moyai:id>` or
 /// `<a:name_moai_x:id>`: a name holding "moyai" or "moai" and an ID of 17 to
@@ -80,6 +79,8 @@ struct Shared {
     host: Host,
     options: Options,
     clips: Clips,
+    /// Whether the page says that the boom could not be fetched.
+    told: AtomicBool,
 }
 
 impl Shared {
@@ -94,24 +95,41 @@ impl Shared {
             return;
         }
         let message: Value = serde_json::from_str(event.json).unwrap_or(Value::Null);
-        if self.options.on("bots") && message["author"]["bot"].as_bool() == Some(true) {
+        if message["author"]["bot"].as_bool() == Some(true) {
             return;
         }
-        if self.options.on("blocked") && event.user != event.account && blocked(&self.host, event.user) {
+        if event.user != event.account && self.host.events().is_ok_and(|events| blocked(events, event.user)) {
             return;
         }
+        self.spawn(move |shared| shared.boom(count));
+    }
+
+    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) {
         let shared = Arc::clone(self);
-        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.boom(count))).map(TaskHandle::detach);
+        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || work(&shared))).map(TaskHandle::detach);
+    }
+
+    /// The boom, fetched the first time. The page says when it cannot be,
+    /// until it can.
+    fn clip(&self) -> Option<Vec<u8>> {
+        match self.clips.get(BOOM) {
+            Ok(clip) => {
+                if self.told.swap(false, Ordering::AcqRel) {
+                    self.options.set_notice("");
+                }
+                Some(clip)
+            }
+            Err(why) => {
+                self.host.log(LogLevel::WARN, &format!("no boom: {why}"));
+                self.told.store(true, Ordering::Release);
+                self.options.set_notice("The boom could not be downloaded. The next 🗿 tries again.");
+                None
+            }
+        }
     }
 
     fn boom(&self, count: usize) {
-        let clip = match self.clips.get(boom_path(self.options.on("hd"))) {
-            Ok(clip) => clip,
-            Err(why) => {
-                self.host.log(LogLevel::WARN, &format!("no boom: {why}"));
-                return;
-            }
-        };
+        let Some(clip) = self.clip() else { return };
         let Ok(sound) = self.host.sound() else { return };
         let volume = percent(&self.options.text("volume"), 50);
         let flags = if self.options.on("unfocused") { 0 } else { SOUND_FOCUSED_ONLY };
@@ -128,22 +146,14 @@ impl Shared {
     }
 }
 
-/// Whether the account blocked the user.
-fn blocked(host: &Host, user: u64) -> bool {
-    host.events()
-        .ok()
-        .and_then(|events| events.lookup(NAMED_USER, user).ok())
-        .and_then(|json| Named::parse(&json))
-        .is_some_and(|user| user.kind == 2)
-}
-
 struct Moyai {
     shared: Arc<Shared>,
 }
 
 impl Plugin for Moyai {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)?, clips: Clips::new(host) }) })
+        let shared = Shared { host, options: Options::load(host, OPTIONS)?, clips: Clips::new(host), told: AtomicBool::new(false) };
+        Ok(Self { shared: Arc::new(shared) })
     }
 
     fn start(&mut self) -> Result<(), Status> {
@@ -154,16 +164,7 @@ impl Plugin for Moyai {
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         // The boom is fetched now, so the first plays at once.
-        let fetch = Arc::clone(shared);
-        shared
-            .host
-            .tasks()?
-            .spawn(move || {
-                if let Err(why) = fetch.clips.get(boom_path(fetch.options.on("hd"))) {
-                    fetch.host.log(LogLevel::WARN, &format!("no boom yet: {why}"));
-                }
-            })?
-            .detach();
+        shared.spawn(|shared| _ = shared.clip());
         let events = Arc::clone(shared);
         shared.host.events()?.subscribe(event_bit(EVENT_MESSAGE_CREATE), move |event| events.event(event))
     }
@@ -183,8 +184,12 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = shared.options.handle(id, value);
+        if let Ok(id) = unsafe { id.as_str() }
+            && shared.options.handle(id, value) == Ok(true)
+            && id == "volume"
+        {
+            // The new volume is heard as it is set.
+            shared.spawn(|shared| shared.boom(1));
         }
     });
 }
@@ -222,11 +227,5 @@ mod tests {
         assert_eq!(custom_moyai("<@123456789012345678>"), None);
         assert_eq!(custom_moyai("<b:moyai:123456789012345678>"), None);
         assert_eq!(booms("<<:moyai:123456789012345678>"), 1);
-    }
-
-    #[test]
-    fn hd_takes_the_wav() {
-        assert_eq!(boom_path(true), "moyai/moyai.wav");
-        assert_eq!(boom_path(false), "moyai/moyai.mp3");
     }
 }

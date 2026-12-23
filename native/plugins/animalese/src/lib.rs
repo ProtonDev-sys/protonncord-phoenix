@@ -3,28 +3,32 @@
 //! Crossing voice: a clip a letter, pitched up and laid out on a fixed beat,
 //! rising at the end of a question.
 //!
-//! The 30 letter clips are Equicord's own, fetched from its Equibored
-//! repository in the voice chosen: high, med, low or lowest. Messages with links, longer ones and
-//! bots' are left out, as in the original.
+//! The 30 letter clips are Equicord's own, fetched once from its Equibored
+//! repository in the voice chosen: high, med, low or lowest. Messages with
+//! links, longer ones and those of bots and people you blocked are left out.
 
 use protoncord_phoenix_api::{
     EVENT_MESSAGE_CREATE, Event, Host, LogLevel, PcStr, Plugin, Status, TaskHandle, event_bit, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::sounds::{Clips, Mono, Random, number, percent, read_wav, write_wav};
+use protonncord_plugin_kit::{
+    pings::blocked,
+    sounds::{Clips, Mono, Random, number, percent, read_wav, write_wav},
+};
 use serde_json::Value;
 use std::{
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Voice", ""),
-    Opt::number("volume", "Volume (%)", 0.0, 100.0, "50"),
-    Opt::number("speed", "Speed", 0.5, 1.5, "1"),
-    Opt::number("pitch", "Pitch", 0.75, 1.5, "1"),
     Opt::choice("voice", "Voice", "", &["High", "Medium", "Low", "Lowest"], "High"),
-    Opt::section("Messages", ""),
+    Opt::slider("speed", "Speed", (0.5, 1.5, 0.05), "×", "1"),
+    Opt::slider("pitch", "Pitch", (0.75, 1.5, 0.05), "×", "1"),
+    Opt::slider("volume", "Volume", (0.0, 100.0, 1.0), "%", "50"),
     Opt::number("length", "Longest message (characters)", 1.0, 2000.0, "50"),
     Opt::switch("own", "Your own messages", "", true),
 ];
@@ -35,6 +39,8 @@ const CLIPS: usize = 30;
 const SH: usize = 27;
 const TH: usize = 28;
 const PAUSE: usize = 30;
+/// Read out when how the voice sounds is changed, to hear what it became.
+const SAMPLE: &str = "Hello there";
 /// Each letter's slot in the output, in seconds at speed 1, and the room
 /// the output has for each.
 const BEAT: f64 = 0.09;
@@ -85,7 +91,8 @@ struct Voice {
     pitch: f64,
 }
 
-/// Speaks `letters` with `clips` (index 0 is sound 1) at `rate`. Each letter
+/// Speaks `letters` with `clips` (index 0 is sound 1, and one no letter
+/// needs is empty) at `rate`. Each letter
 /// is its clip sped up about 2.8 times, `random` adding a little, more at
 /// the end of a question, placed on a beat; the whole is then played
 /// `pitch` times faster, as the original's playback rate.
@@ -114,68 +121,85 @@ fn speak(letters: &[usize], clips: &[Vec<f32>], rate: u32, voice: Voice, questio
     (0..played).filter_map(|at| output.get((at as f64 * voice.pitch) as usize).copied()).collect()
 }
 
-/// Whether the message is read: short enough, without a link, not a bot's,
-/// and the account's own only if those are read.
-fn readable(text: &str, longest: usize, bot: bool, own: bool, read_own: bool) -> bool {
+/// Whether a message's text is read out: short enough and without a link.
+fn readable(text: &str, longest: usize) -> bool {
     !text.is_empty()
-        && !bot
-        && !(own && !read_own)
-        && text.chars().count() <= longest
+        && text.chars().nth(longest).is_none()
         && !text.contains("http://")
         && !text.contains("https://")
 }
-
-/// The letter clips decoded, with their voice and rate.
-type Decoded = (&'static str, u32, Vec<Vec<f32>>);
 
 struct Shared {
     host: Host,
     options: Options,
     clips: Clips,
-    decoded: Mutex<Option<Decoded>>,
     random: Mutex<Random>,
+    /// Whether the page says that the voice could not be fetched.
+    told: AtomicBool,
 }
 
 impl Shared {
-    /// The letter clips in the voice chosen, fetched once.
-    fn letter_clips(&self) -> Result<(u32, Vec<Vec<f32>>), String> {
+    /// The clips of `letters` in the voice chosen, and their rate. They are
+    /// read from the disk each time: a voice whole is over a megabyte.
+    fn letter_clips(&self, letters: &[usize]) -> Result<(u32, Vec<Vec<f32>>), String> {
         let voice = voice_named(&self.options.text("voice"));
-        if let Some((decoded, rate, clips)) = self.decoded.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-            && *decoded == voice
-        {
-            return Ok((*rate, clips.clone()));
-        }
         let mut rate = 0;
-        let mut clips = Vec::with_capacity(CLIPS);
-        for number in 1..=CLIPS {
-            let path = format!("animalese/{voice}/sound{number:02}.wav");
+        let mut clips = vec![Vec::new(); CLIPS];
+        for (at, clip) in clips.iter_mut().enumerate().filter(|(at, _)| letters.contains(&(at + 1))) {
+            let path = format!("animalese/{voice}/sound{:02}.wav", at + 1);
             let Mono { rate: clip_rate, samples } =
                 read_wav(&self.clips.get(&path)?).ok_or_else(|| format!("{path} is not WAV the plugin reads"))?;
             if rate != 0 && clip_rate != rate {
                 return Err(format!("{path} has another rate"));
             }
             rate = clip_rate;
-            clips.push(samples);
+            *clip = samples;
         }
-        *self.decoded.lock().unwrap_or_else(PoisonError::into_inner) = Some((voice, rate, clips.clone()));
         Ok((rate, clips))
     }
 
+    /// The same, and the page says when they cannot be had, until they can.
+    fn voice(&self, letters: &[usize]) -> Option<(u32, Vec<Vec<f32>>)> {
+        match self.letter_clips(letters) {
+            Ok(clips) => {
+                if self.told.swap(false, Ordering::AcqRel) {
+                    self.options.set_notice("");
+                }
+                Some(clips)
+            }
+            Err(why) => {
+                self.host.log(LogLevel::WARN, &format!("no voice: {why}"));
+                self.told.store(true, Ordering::Release);
+                self.options.set_notice("The voice could not be downloaded. The next message tries again.");
+                None
+            }
+        }
+    }
+
     fn event(self: &Arc<Self>, event: &Event<'_>) {
+        let longest = number(&self.options.text("length"), 50.0, 1.0, 2000.0) as usize;
+        let own = event.account != 0 && event.user == event.account;
+        if !readable(event.text, longest) || (own && !self.options.on("own")) {
+            return;
+        }
+        // Only the conversation open now.
         let open = self.host.navigation().ok().and_then(|navigation| navigation.current().ok().flatten());
         if open != Some(event.channel) {
             return;
         }
         let message: Value = serde_json::from_str(event.json).unwrap_or(Value::Null);
-        let longest = number(&self.options.text("length"), 50.0, 1.0, 2000.0) as usize;
-        let bot = message["author"]["bot"].as_bool() == Some(true);
-        let own = event.account != 0 && event.user == event.account;
-        if !readable(event.text, longest, bot, own, self.options.on("own")) {
+        if message["author"]["bot"].as_bool() == Some(true)
+            || (!own && self.host.events().is_ok_and(|events| blocked(events, event.user)))
+        {
             return;
         }
         let text = event.text.to_owned();
+        self.spawn(move |shared| shared.read_out(&text));
+    }
+
+    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) {
         let shared = Arc::clone(self);
-        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.read_out(&text))).map(TaskHandle::detach);
+        let _ = self.host.tasks().and_then(|tasks| tasks.spawn(move || work(&shared))).map(TaskHandle::detach);
     }
 
     fn read_out(&self, text: &str) {
@@ -183,13 +207,7 @@ impl Shared {
         if letters.is_empty() {
             return;
         }
-        let (rate, clips) = match self.letter_clips() {
-            Ok(clips) => clips,
-            Err(why) => {
-                self.host.log(LogLevel::WARN, &format!("no voice: {why}"));
-                return;
-            }
-        };
+        let Some((rate, clips)) = self.voice(&letters) else { return };
         let voice = Voice {
             speed: number(&self.options.text("speed"), 1.0, 0.5, 1.5),
             pitch: number(&self.options.text("pitch"), 1.0, 0.75, 1.5),
@@ -218,8 +236,8 @@ impl Plugin for Animalese {
                 host,
                 options: Options::load(host, OPTIONS)?,
                 clips: Clips::new(host),
-                decoded: Mutex::default(),
                 random: Mutex::default(),
+                told: AtomicBool::new(false),
             }),
         })
     }
@@ -232,16 +250,7 @@ impl Plugin for Animalese {
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
         // The letters are fetched now, so the first message is read at once.
-        let fetch = Arc::clone(shared);
-        shared
-            .host
-            .tasks()?
-            .spawn(move || {
-                if let Err(why) = fetch.letter_clips() {
-                    fetch.host.log(LogLevel::WARN, &format!("no voice yet: {why}"));
-                }
-            })?
-            .detach();
+        shared.spawn(|shared| _ = shared.voice(&Vec::from_iter(1..=CLIPS)));
         let events = Arc::clone(shared);
         shared.host.events()?.subscribe(event_bit(EVENT_MESSAGE_CREATE), move |event| events.event(event))
     }
@@ -261,8 +270,11 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
-        if let Ok(id) = unsafe { id.as_str() } {
-            let _ = shared.options.handle(id, value);
+        if let Ok(id) = unsafe { id.as_str() }
+            && shared.options.handle(id, value) == Ok(true)
+            && matches!(id, "voice" | "speed" | "pitch" | "volume")
+        {
+            shared.spawn(|shared| shared.read_out(SAMPLE));
         }
     });
 }
@@ -315,13 +327,19 @@ mod tests {
     }
 
     #[test]
-    fn links_long_messages_and_bots_are_left_out() {
-        assert!(readable("hello", 50, false, false, true));
-        assert!(!readable("see https://example.com", 50, false, false, true));
-        assert!(!readable(&"a".repeat(51), 50, false, false, true));
-        assert!(!readable("hello", 50, true, false, true));
-        assert!(!readable("hello", 50, false, true, false));
-        assert!(readable("hello", 50, false, true, true));
-        assert!(!readable("", 50, false, false, true));
+    fn links_and_long_messages_are_left_out() {
+        assert!(readable("hello", 50));
+        assert!(!readable("see https://example.com", 50));
+        assert!(readable(&"é".repeat(50), 50));
+        assert!(!readable(&"é".repeat(51), 50));
+        assert!(!readable("", 50));
+    }
+
+    #[test]
+    fn a_letter_without_its_clip_is_silent() {
+        let mut clips = vec![Vec::new(); CLIPS];
+        clips[0] = vec![0.5; 2800];
+        let spoken = speak(&[2, 1], &clips, 1000, Voice { speed: 1.0, pitch: 1.0 }, false, &mut Random::new());
+        assert_eq!((spoken[0], spoken[90]), (0.0, 0.5));
     }
 }

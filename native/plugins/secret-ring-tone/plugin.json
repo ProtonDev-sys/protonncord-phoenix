@@ -8,14 +8,14 @@
   "enabled": false,
   "capabilities": ["audio", "settings", "storage"],
   "permissions": { "discord": ["notifications"] },
-  "description": "Incoming calls always ring with Discord's secret ringtone.",
+  "description": "Incoming calls always ring with one of Discord's secret ringtones.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications", "Fun"],
   "settings": {
     "title": "SecretRingTone",
-    "description": "Incoming calls always ring with Discord's secret ringtone.",
+    "description": "Incoming calls always ring with one of Discord's secret ringtones.",
     "items": [
-      {"kind": "switch", "id": "snow", "title": "Snow Halation", "checked": false}
+      {"kind": "choice", "id": "snow", "title": "Ringtone", "options": ["Beat", "Snow Halation"], "chosen": 0}
     ]
   }
 }

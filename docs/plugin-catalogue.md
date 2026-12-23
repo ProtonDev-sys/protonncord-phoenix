@@ -201,7 +201,7 @@ Needs: `events`, which has notifications
 | Plugin | What it does | Status |
 |---|---|---|
 | KeywordNotify | A notification and an inbox for messages that match your keywords | done |
-| MessageNotifier | Comma separated list of user ids to get message toasts for | done |
+| MessageNotifier | A notification for each message of the people you pick | done |
 | PingNotifications | Notify when friends send messages in servers | done |
 | RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | done |
 | BetterSessions | New sign-in alerts | done: a notification for each device that signs in, read every ten minutes; renaming devices is not ported |
@@ -322,7 +322,7 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned: the events are there, but plugins have no speech output |
 | CallTimer | How long you have been in a call | planned: the events are there, but plugins cannot draw in the call panel |
 | FollowVoiceUser | Only follow the user when you are in a voice channel | planned: joins voice by design, which checks may not do |
-| VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | done |
+| VoiceChannelLog | Lists who joined, left and moved between voice channels, the latest 100 changes | done |
 | VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned: the buttons are on the voice call panel: needs a call to prove, and checks may not join voice |
 | VoiceChatUtils | Mute, move or disconnect everyone at once | planned: mutes, moves or disconnects others in voice: needs a call to prove, and checks may not join voice |
 | VoiceRejoin | Rejoin voice after a disconnect | planned: joins voice by design, which checks may not do |

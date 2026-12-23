@@ -8,15 +8,14 @@
   "enabled": false,
   "capabilities": ["events", "settings", "storage"],
   "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"] },
-  "description": "Notifies you when the users you list send a message.",
+  "description": "Notifies you whenever the people you pick send a message.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "MessageNotifier",
-    "description": "Notifies you when the users you list send a message.",
+    "description": "Notifies you whenever the people you pick send a message.",
     "items": [
-      {"kind": "section", "title": "Notify for"},
-      {"kind": "input", "id": "users", "title": "Users", "hint": "User IDs"}
+      {"kind": "input", "id": "users", "title": "People", "shape": "people", "menu": "Always Notify Me"}
     ]
   }
 }

@@ -9,11 +9,14 @@
 //! friend already there may be announced once, at their first change.
 
 use protoncord_phoenix_api::{
-    EVENT_VOICE_STATE, Event, Events, Host, LogLevel, NAMED_CHANNEL, NAMED_GUILD, NAMED_USER, PcStr, Plugin, Status,
-    event_bit, export_plugin,
+    EVENT_VOICE_STATE, Event, Events, Host, LogLevel, NAMED_CHANNEL, NAMED_USER, PcStr, Plugin, Status, event_bit,
+    export_plugin,
     options::{Opt, Options, Row},
 };
-use protonncord_plugin_kit::{Named, ids, local_time};
+use protonncord_plugin_kit::{
+    Named, local_time,
+    voice::{Change, Place, change},
+};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -24,14 +27,10 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Show", ""),
-    Opt::switch("members", "Who else is there", "", true),
-    Opt::switch("count", "How many others", "", false),
-    Opt::switch("same", "When you are there too", "", false),
-    Opt::switch("leaves", "When they leave", "", true),
-    Opt::section("Friends", ""),
-    Opt::field("allowed", "Only these", "User IDs, or all friends", ""),
-    Opt::field("ignored", "Never these", "User IDs", ""),
+    Opt::switch("leaves", "When they leave too", "", true),
+    Opt::switch("same", "While you are in the same channel", "", false),
+    Opt::people("allowed", "Only these people", ""),
+    Opt::people("ignored", "Never these people", "Ignore Voice Joins"),
 ];
 
 /// The most joins listed on the settings page.
@@ -39,62 +38,38 @@ const RECENT: usize = 20;
 /// The most names written out in one notification.
 const NAMED: usize = 5;
 
-/// What a voice change is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Change {
-    /// Into a channel, from none or from one the host has not seen.
-    Joined(u64),
-    /// Out of the channel the host saw them in.
-    Left(u64),
-    /// A move between channels, or nothing the plugin tells.
-    Other,
+/// Whether somebody is announced: anybody picked, or else every friend,
+/// but for those left out.
+fn announced(user: u64, only: &[u64], never: &[u64], friend: impl FnOnce() -> bool) -> bool {
+    !never.contains(&user) && if only.is_empty() { friend() } else { only.contains(&user) }
 }
 
-fn change(channel: u64, previous: Option<&str>) -> Change {
-    let previous = previous.and_then(|previous| previous.parse::<u64>().ok());
-    match (channel, previous) {
-        (0, Some(before)) if before != 0 => Change::Left(before),
-        (0, _) => Change::Other,
-        (_, None | Some(0)) => Change::Joined(channel),
-        _ => Change::Other,
+/// " with Ann, Bo and 2 more", or nothing for nobody the host has seen
+/// there.
+fn with_others(others: &[String]) -> String {
+    let more = others.len().saturating_sub(NAMED);
+    let mut names: Vec<String> = others.iter().take(NAMED).cloned().collect();
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => format!(" with {one}"),
+        [rest @ .., last] => format!(" with {} and {last}", rest.join(", ")),
     }
 }
 
-/// Whether the options let this friend be announced.
-fn allowed(user: u64, allowed: &str, ignored: &str) -> bool {
-    let allowed = ids(allowed);
-    !ids(ignored).contains(&user) && (allowed.is_empty() || allowed.contains(&user))
-}
-
-/// "with Ann, Bo and 2 others", or what the options ask for.
-fn with_others(others: &[String], names: bool, count: bool) -> String {
-    if others.is_empty() {
-        return if names || count { ", nobody else is there".to_owned() } else { String::new() };
-    }
-    let mut text = String::new();
-    if count {
-        text += &format!(" with {} other{}", others.len(), if others.len() == 1 { "" } else { "s" });
-    }
-    if names {
-        let shown: Vec<&str> = others.iter().take(NAMED).map(String::as_str).collect();
-        let mut list = match shown.as_slice() {
-            [one] => (*one).to_owned(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-            [] => String::new(),
-        };
-        if others.len() > NAMED {
-            list = format!("{}, and {} more", shown.join(", "), others.len() - NAMED);
-        }
-        text += if count { ": " } else { " with " };
-        text += &list;
-    }
-    text
+/// `text` with its first letter a capital, to start a notification.
+fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 struct Shared {
     host: Host,
     options: Options,
-    recent: Mutex<VecDeque<String>>,
+    /// What happened, and when, newest last.
+    recent: Mutex<VecDeque<(String, String)>>,
     /// Logged once, when the first voice change arrives.
     seen: AtomicBool,
 }
@@ -104,48 +79,38 @@ impl Shared {
         if !self.seen.swap(true, Ordering::AcqRel) {
             self.host.log(LogLevel::INFO, "voice changes are arriving");
         }
-        let (voice, joined) = match change(event.channel, event.previous) {
-            Change::Joined(channel) => (channel, true),
-            Change::Left(channel) if self.options.on("leaves") => (channel, false),
+        let (voice, joined) = match change(event) {
+            Some(Change::Joined(channel)) => (channel, true),
+            Some(Change::Left(channel)) if self.options.on("leaves") => (channel, false),
             _ => return,
         };
         if event.user == event.account {
             return;
         }
         let Ok(events) = self.host.events() else { return };
-        let friend = named(&events, NAMED_USER, event.user);
-        if friend.as_ref().map(|friend| friend.kind) != Some(1)
-            || !allowed(event.user, &self.options.text("allowed"), &self.options.text("ignored"))
-        {
+        let person = named(&events, NAMED_USER, event.user);
+        let friend = || person.as_ref().is_some_and(|person| person.kind == 1);
+        if !announced(event.user, &self.options.ids("allowed"), &self.options.ids("ignored"), friend) {
             return;
         }
-        let channel = named(&events, NAMED_CHANNEL, voice);
-        let others: Vec<u64> =
-            channel.as_ref().map(|channel| channel.voice.clone()).unwrap_or_default().into_iter().filter(|&user| user != event.user).collect();
+        let there = named(&events, NAMED_CHANNEL, voice).map(|channel| channel.voice).unwrap_or_default();
+        let others: Vec<u64> = there.into_iter().filter(|&user| user != event.user).collect();
         if others.contains(&event.account) && !self.options.on("same") {
             return;
         }
-        let names: Vec<String> = others
-            .iter()
-            .map(|&user| named(&events, NAMED_USER, user).map_or_else(|| format!("User {user}"), |user| user.shown("User")))
-            .collect();
-        let name = friend.map_or_else(|| event.text.to_owned(), |friend| friend.shown("User"));
-        let place = match (&channel, named(&events, NAMED_GUILD, event.guild)) {
-            (Some(channel), Some(guild)) if !channel.name.is_empty() => format!("{} in {}", channel.name, guild.name),
-            (Some(channel), None) if !channel.name.is_empty() => channel.name.clone(),
-            (_, Some(guild)) => format!("a voice channel in {}", guild.name),
-            _ => "a call".to_owned(),
-        };
-        let (body, verb) = if joined {
-            (format!("Joined {place}{}", with_others(&names, self.options.on("members"), self.options.on("count"))), "joined")
-        } else {
-            (format!("Left {place}"), "left")
-        };
-        if let Err(status) = events.notify(&format!("{name} {verb} voice"), &body, "", 0) {
+        let name_of = |user: u64, known: Option<Named>| known.map_or_else(|| format!("User {user}"), |known| known.shown("User"));
+        let name = name_of(event.user, person);
+        let mut place = Place::of(events, voice, event.guild).to_string();
+        let verb = if joined { "joined" } else { "left" };
+        if joined {
+            let names: Vec<String> = others.iter().map(|&user| name_of(user, named(&events, NAMED_USER, user))).collect();
+            place += &with_others(&names);
+        }
+        if let Err(status) = events.notify(&format!("{name} {verb} voice"), &capitalised(&place), "", 0) {
             self.host.log(LogLevel::WARN, &format!("could not show a notification: status {status}"));
         }
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        recent.push_back(format!("{} · {name} · {body}", local_time()));
+        recent.push_back((format!("{name} {verb} {place}"), local_time()));
         while recent.len() > RECENT {
             recent.pop_front();
         }
@@ -157,9 +122,9 @@ impl Shared {
         let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rows = vec![Row::Section { title: "Recent".into(), subtitle: String::new() }];
         if recent.is_empty() {
-            rows.push(Row::Text { title: "No friend has joined or left voice yet".into(), subtitle: String::new() });
+            rows.push(Row::Text { title: "Nobody has joined or left yet".into(), subtitle: String::new() });
         }
-        rows.extend(recent.iter().rev().map(|line| Row::Text { title: line.clone(), subtitle: String::new() }));
+        rows.extend(recent.iter().rev().map(|(what, time)| Row::Text { title: what.clone(), subtitle: time.clone() }));
         drop(recent);
         let _ = self.options.set_extra(rows);
     }
@@ -223,35 +188,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joins_and_leaves_are_told_from_moves() {
-        assert_eq!(change(11, Some("0")), Change::Joined(11));
-        assert_eq!(change(11, None), Change::Joined(11));
-        assert_eq!(change(11, Some("12")), Change::Other);
-        assert_eq!(change(11, Some("11")), Change::Other);
-        assert_eq!(change(0, Some("11")), Change::Left(11));
-        // A leave from where the host never saw them is not told.
-        assert_eq!(change(0, None), Change::Other);
-        assert_eq!(change(0, Some("0")), Change::Other);
-    }
-
-    #[test]
-    fn the_friend_lists_filter() {
-        assert!(allowed(40, "", ""));
-        assert!(!allowed(40, "", "40"));
-        assert!(allowed(40, "40, 41", ""));
-        assert!(!allowed(42, "40, 41", ""));
+    fn friends_or_those_picked_are_announced() {
+        assert!(announced(40, &[], &[], || true));
+        assert!(!announced(40, &[], &[], || false));
+        assert!(!announced(40, &[], &[40], || true));
+        // Somebody picked need not be a friend.
+        assert!(announced(40, &[40, 41], &[], || false));
+        assert!(!announced(42, &[40, 41], &[], || true));
+        assert!(!announced(40, &[40], &[40], || true));
     }
 
     #[test]
     fn others_are_written_out() {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
-        assert_eq!(with_others(&[], true, false), ", nobody else is there");
-        assert_eq!(with_others(&[], false, false), "");
-        assert_eq!(with_others(&names(&["Ann"]), true, false), " with Ann");
-        assert_eq!(with_others(&names(&["Ann", "Bo", "Cy"]), true, false), " with Ann, Bo and Cy");
-        assert_eq!(with_others(&names(&["Ann", "Bo"]), true, true), " with 2 others: Ann and Bo");
-        assert_eq!(with_others(&names(&["Ann"]), false, true), " with 1 other");
+        assert_eq!(with_others(&[]), "");
+        assert_eq!(with_others(&names(&["Ann"])), " with Ann");
+        assert_eq!(with_others(&names(&["Ann", "Bo", "Cy"])), " with Ann, Bo and Cy");
         let many = names(&["A", "B", "C", "D", "E", "F", "G"]);
-        assert_eq!(with_others(&many, true, false), " with A, B, C, D, E, and 2 more");
+        assert_eq!(with_others(&many), " with A, B, C, D, E and 2 more");
+        assert_eq!(capitalised("a call"), "A call");
+        assert_eq!(capitalised(""), "");
     }
 }

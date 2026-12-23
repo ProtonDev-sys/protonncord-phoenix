@@ -258,11 +258,11 @@ Keeps what deleted messages said, and what edited ones said before. Its settings
 
 ## KeywordNotify
 
-Shows a notification for each message that matches one of your keywords, and keeps the last 50 in an inbox on its settings page. The keywords are regular expressions in `keywords.json` in the plugin's data folder: **Edit keywords** opens it. Each keyword can ignore case, leave out bots, and look only in, or never in, the channels, users or servers whose IDs it lists, as in Equicord. Your own messages never notify you.
+Shows a notification for each message that has one of your keywords, and keeps the last 50 under **Matches** on its page. The keywords are a table on the page. A word or a few are found as whole words, whatever their capitals; between slashes a keyword is a regular expression, `/proton\w*/i`, with the flags `i` (any capitals), `m` and `s`. A message's embeds are looked in too. **Only from** and **Never from** take people, conversations, channels and servers, and **Ignore Keywords** in the menu of any of them adds it to the second. Bots are left out unless you switch **From bots too** on or pick one under **Only from**. Your own messages never notify you. Keywords of an earlier version's `keywords.json` are moved to the table once.
 
 ## CustomIdle
 
-Choose how many minutes without input pass before Discord shows you as idle, from Discord's own 10 up to a day, or switch on **Never go idle**.
+Choose how long without input Discord waits before it shows you as idle: 30 minutes at first, from its own 10 minutes up to a day, or never.
 
 ## DisableCallIdle
 
@@ -286,15 +286,15 @@ Typing `:name` in the message box offers only standard emojis, as many as before
 
 ## MessageNotifier
 
-Shows a notification when one of the users you list sends a message anywhere you can see it, saying where. **Users** takes their IDs, separated by commas.
+Shows a notification whenever one of the people you pick sends a message anywhere you can see it: who and where, and what it says. Pick them on its page, or with **Always Notify Me** in their menu.
 
 ## PingNotifications
 
-Shows a notification for mentions of you and for direct messages, with mentions written out as names. It can also notify for anything your friends send in servers, and leaves out blocked users. Phoenix's own notifications still show; this plugin cannot change or stop them.
+Shows a notification for mentions of you and for direct messages, and if you want for anything your friends send in servers, with mentions written out as names. People you blocked and messages sent with `@silent` never notify. Phoenix's own notifications still show; this plugin cannot change or stop them.
 
 ## ToastNotifications
 
-Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card moves chat to the message when its conversation is the one open, and otherwise closes it, since Phoenix cannot be switched to another conversation yet; the cross closes it. A card closes by itself after the seconds you set (5 at first) and waits while the mouse is on it. At most three show at once, newest nearest the corner. It leaves out blocked users and, while Phoenix is in front, the conversation you have open. The cards go at the bottom or top, right or left, and **Show an example** on its page shows one. Phoenix's own notifications still show.
+Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card moves chat to the message when its conversation is the one open, and otherwise closes it, since Phoenix cannot be switched to another conversation yet; the cross closes it. **Corner** says where the cards go, and **Time shown** how long each stays, not counting while the mouse is on it. At most three show at once, newest nearest the corner. People you blocked, messages sent with `@silent` and, while Phoenix is in front, the conversation you have open show none. **Try it** shows a card. Phoenix's own notifications still show.
 
 ## CommandPalette
 
@@ -302,7 +302,7 @@ Ctrl+Shift+P (or the keys you set on its page) opens a palette near the top of P
 
 ## Jumpscare
 
-Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpscare: the troll face grows over the whole window and shrinks away in 0.7 seconds while its song plays, at the volume you set (100 at first). Clicks go through it. **Try it** on its page shows one now. The face and song are Equicord's, downloaded once when it starts.
+Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpscare: the troll face grows over the whole window and shrinks away in 0.7 seconds while its song plays, at the **Volume** you set. Clicks go through it. **Try it** shows one now. The face and song are Equicord's, downloaded once.
 
 ## CursorBuddy
 
@@ -310,7 +310,7 @@ A pet follows your mouse over Phoenix's window: Oneko the cat, who naps or scrat
 
 ## RelationshipNotifier
 
-Shows a notification when a friend, a friend request, a server or a group DM is gone. When Discord connects, it also compares what you have with what it saw last time and tells you what went while Discord was closed; more than three at once become one notification. Its settings page counts what it watches and lists the latest notices. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
+Shows a notification when a friend, a friend request, a server or a group DM is gone; switch off those you do not want to hear of. When Discord connects, it also compares what your account has with what it had last time and tells you what went while Discord was closed; more than three at once become one notification. Its page lists the latest under **Recent**. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
 
 ## NoProfileThemes
 
@@ -322,15 +322,15 @@ Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's
 
 ## VoiceJoinMessages
 
-Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave. You can choose to see a count instead of names, to be told when you are in the channel too, and to list only some friends or leave some out. Vencord posts these in your DM with the friend; Phoenix has no such messages, so they are notifications and lines on the settings page. A friend already in voice when Discord started may be told about once, at their first change.
+Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave unless you switch **When they leave too** off. It says nothing while you are in the same channel unless you switch that on. **Only these people** are told of if you pick any, friends or not, and **Never these people** are not; **Ignore Voice Joins** in someone's menu adds them to the second. The page lists the latest under **Recent**. Vencord posts these in your DM with the friend; Phoenix has no such messages. A friend already in voice when Discord started may be told about once, at their first change.
 
 ## IRememberYou
 
-Keeps the names and IDs of your friends and of everyone in your DMs and group DMs, so you still have them if a friend, a DM or a server is lost. Nobody is forgotten; a new name replaces the old one. Its settings page lists them. Bots are left out unless you switch them on.
+Keeps the names and IDs of your friends and of everyone in your DMs and group DMs, so you still have them if a friend, a DM or a server is lost. Nobody is forgotten; a new name replaces the old one. Its page lists them, and finds them by name or ID. Bots are left out unless you switch **Bots too** on.
 
 ## Ghosted
 
-Counts the DMs whose last message is from the other person. Its settings page lists them, each with **Done** to take it off; answering takes it off by itself. Group DMs and bots are left out unless you switch them on, and you can list users never to count. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
+Counts the DMs whose last message is from the other person. Its page lists them, newest first, each with since when it waits and **Done** to take it off; answering takes it off by itself, and so does closing the DM. Group DMs and bots are left out unless you switch them on, and so is anybody under **Never count**, which **Ignore Unanswered DMs** in their menu adds them to. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
 
 ## ShowMeYourName
 
@@ -366,7 +366,7 @@ A DM or group DM notifies you for its first message, then stays quiet until you 
 
 ## VoiceChannelLog
 
-Logs who joins, leaves and moves between voice channels you can see, keeping the latest 1000 changes in each of the 100 most recently active channels while Discord is open. Its settings page lists the newest. A leave is logged only for someone the plugin saw in voice.
+Logs who joins, leaves and moves between voice channels you can see while Discord is open. Its page lists the latest 100 changes, newest first, of every server or only of those you pick under **Only in**. A leave is logged only for someone the plugin saw in voice.
 
 ## Husk
 
@@ -480,7 +480,7 @@ An author's name that Phoenix draws without a colour is drawn in the colour of t
 
 ## NotificationVolume
 
-Discord's notification sounds play at the **Volume** you set, from 0 to 100 percent of their usual volume: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
+Discord's notification sounds play at the **Volume** you set, half of their usual one at first: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
 
 ## IgnoreCalls
 
@@ -528,7 +528,7 @@ A channel's menu and a message's menu get **Jump to First Message**, which moves
 
 ## LastActive
 
-A channel's menu gets **Your Last Message**, and a message's menu **Author's Last Message**: each finds the newest message by that person in the conversation with Discord's search and moves the chat to it. Discord's search finds a message some seconds after it is sent.
+A channel's menu gets **Jump to My Last Message**, and a message's menu **Jump to Their Last Message**: each finds the newest message by that person in the conversation with Discord's search and moves the chat to it. Discord's search finds a message some seconds after it is sent.
 
 ## FindReply
 
@@ -568,7 +568,7 @@ A profile with a GitHub account connected shows the account's most starred repos
 
 ## CustomSounds
 
-Plays sound files of your own in place of Phoenix's sounds. Each sound on the page has **Choose**, which opens a sound file (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB), and once one is chosen, the file's name and **Reset**. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
+Plays sound files of your own in place of Phoenix's sounds. Pick a sound under **Replace a sound** and choose a sound file for it (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB). The page lists each sound that plays a file, with **Reset** to have Phoenix's again; picking the sound once more takes another file. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
 
 The sounds: New Message (`message1`), New Message in the channel you are reading (`message3`), Incoming Ring (`call_ringing`), and for voice and video Deafen, Undeafen, Mute, Unmute, Camera On, Camera Off, Voice Disconnected, PTT Activate, PTT Deactivate, User Join, User Leave, User Moved, Outgoing Ring, Stream Started, Stream Stopped, Viewer Join, Viewer Leave, Activity Start, Activity End, Activity User Join, Activity User Leave and Invited to Speak.
 
@@ -602,15 +602,15 @@ The button beside the message box asks for a hidden message and the message ever
 
 ## Moyai
 
-Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count. **Volume** is from 0 to 100; **HD** plays the boom from a WAV file instead of the MP3; with **While Phoenix is behind** off, it booms only while Phoenix is the window in front. Bots and blocked users are left out unless you switch those off. The boom is Equicord's, fetched from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
+Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count; those of bots and people you blocked do not. With **While Phoenix is in the background** off, it booms only while Phoenix is the window in front. The boom is Equicord's, downloaded once from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
 
 ## Animalese
 
-Reads each short message sent to the conversation you have open out loud in an Animal Crossing voice: a sound a letter, "sh" and "th" as one, a letter repeated once, a pause for commas and question marks, and a rise at the end of a question. Messages with links, messages longer than **Longest message** (50 characters) and bots' are left out, and your own too if you switch **Your own messages** off. **Voice** is high, med, low or lowest; **Speed** and **Pitch** go from 0.5 to 1.5 and from 0.75 to 1.5. The letter sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Reads each short message sent to the conversation you have open out loud in an Animal Crossing voice: a sound a letter, "sh" and "th" as one, a letter repeated once, a pause for commas and question marks, and a rise at the end of a question. Set the **Voice**, its **Speed**, **Pitch** and **Volume**: each change is read out, to hear it. Messages with links, those longer than **Longest message** and those of bots and people you blocked are left out, and your own too if you switch **Your own messages** off. The letter sounds are Equicord's, downloaded once from its Equibored repository on GitHub.
 
 ## KeyboardSounds
 
-Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu!, not Opera GX** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Plays a sound for each key you press in Phoenix's window: Opera GX's clicks, or osu!'s, which also has its own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, downloaded once from its Equibored repository on GitHub.
 
 ## ServerInfo
 
@@ -644,7 +644,7 @@ An author's profile badges go after their name on the author line as short names
 
 ## FriendshipRanks
 
-A friend's profile shows the rank of the friendship under the bio, by how long you have been friends: Sprout, Blooming after a month, Burning after three, Fighter after six, Star after a year, Royal after two and Besties after five, each with Equicord's line about it. Equicord shows the rank as a badge..
+A friend's profile shows the rank of the friendship under the bio, and how long you have been friends: Sprout, Blooming after a month, Burning after three, Fighter after six, Star after a year, Royal after two and Besties after five. Equicord shows the rank as a badge.
 
 ## Experiments
 
@@ -656,7 +656,7 @@ Every ten minutes while Discord is open, the plugin reads the devices signed in 
 
 ## SecretRingTone
 
-Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`), which Phoenix otherwise plays only now and then. **Snow Halation** rings with that theme (`call_ringing_snow_halation`) instead. Phoenix's holiday ringtones are left as they are. The preview of Incoming Ring in **Settings → Notifications** plays it too.
+Incoming calls always ring with one of Discord's secret ringtones: Beat, which Phoenix otherwise plays only now and then, or the Snow Halation theme. Phoenix's holiday ringtones are left as they are. The preview of Incoming Ring in **Settings → Notifications** plays it too.
 
 ## AnonymiseFileNames
 

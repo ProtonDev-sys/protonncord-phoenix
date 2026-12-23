@@ -367,7 +367,7 @@ const CHECKS: &[Check] = &[Check {
     action: Some(show_what_is_watched),
 }, Check {
     // Only the account's own messages can be sent in a check, so the
-    // check lists the account itself and sends a line.
+    // check picks the account itself, from its own menu, and sends a line.
     folder: "message-notifier",
     lines: &["[protonncord.message-notifier] active", "MessageNotifier showed a notification"],
     environment: &[],
@@ -454,17 +454,18 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(crate::code::tab_complete_installs),
 }, Check {
-    // Its page's Try it shows the scare, at 5% volume.
+    // Its page's Try it shows the scare, at 5% volume, and the number on it
+    // is held to its range.
     folder: "jumpscare",
     lines: &[
         "[protonncord.jumpscare] active",
-        "[protonncord.jumpscare] the scare is ready: ",
+        "[protonncord.jumpscare] the scare is ready",
         "showed the surface \"scare\"",
         "[protonncord.jumpscare] jumpscared",
         "ms of MP3 (44100 Hz, 2 channels) at 5%",
     ],
     environment: &[],
-    within: Duration::from_secs(150),
+    within: Duration::from_secs(210),
     action: Some(show_the_jumpscare),
 }, Check {
     // The mouse is posted to the test Phoenix's window, never moved.
@@ -593,11 +594,11 @@ const CHECKS: &[Check] = &[Check {
     lines: &[
         "[protonncord.custom-idle] active",
         "custom-idle is on, as a plugin asked",
-        "Phoenix read the last input; idle after 10 minutes",
+        "Phoenix read the last input; idle after 30 minutes",
     ],
     environment: &[],
     within: Duration::from_secs(90),
-    action: Some(hold_a_number),
+    action: Some(go_idle_later),
 }, Check {
     // No call is made: the check reads that the idle call end was changed
     // and changed back.
@@ -4592,22 +4593,24 @@ fn send_with_a_rule(phoenix: &Phoenix, captures: &Path) -> Result {
     if shown.contains("be right back check") { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", not replaced")) }
 }
 
-/// Gives KeywordNotify a keyword and sends a line that has it.
+/// Writes KeywordNotify a keyword in the table on its page and sends a line
+/// that has it.
 fn send_a_keyword(phoenix: &Phoenix, captures: &Path) -> Result {
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let keywords = home.join("data").join("protonncord.keyword-notify").join("keywords.json");
-    let text = r#"{"keywords":[{"regex":"keyword ?check","ignore_case":true}]}"#;
-    std::fs::write(&keywords, text).map_err(|error| format!("{}: {error}", keywords.display()))?;
-    // The plugin looks at the file every two seconds.
-    thread::sleep(Duration::from_secs(5));
-    let (line, lines) = send_a_line(phoenix, captures, "keyword", "Keyword check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let shown = |text: &str| text.starts_with("Keyword, or");
+    crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", shown, "keyword-page")?;
+    crate::e2e::type_in_cell(phoenix, window, captures, "Keyword, or", "keyword check", "keyword-cell")?;
+    // It is told to the plugin a moment after it is typed.
+    thread::sleep(Duration::from_secs(2));
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    let (line, lines) = send_a_line(phoenix, captures, "keyword", "Keyword Check")?;
     stamped_line(&lines, &line)?;
     phoenix.wait_for_log("a keyword matched one of your own messages", 1, Duration::from_secs(30))?;
-    // The page counts the keyword; the account's own message is not kept.
-    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", |text| text == "Inbox", "keyword-page")?;
-    if !lines.iter().any(|shown| shown.text.contains("1 active")) || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
-        return Err("the page does not show one keyword and an empty inbox; see keyword-page.bmp".into());
+    // The page has the keyword; the account's own message is not kept.
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", |text| text == "Matches", "keyword-matches")?;
+    if !lines.iter().any(|shown| shown.text == "keyword check") || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
+        return Err("the page does not show the keyword and no matches; see keyword-matches.bmp".into());
     }
     Ok(())
 }
@@ -4656,15 +4659,30 @@ fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, 
     Ok(())
 }
 
-/// Types a number past its range in CustomIdle's option, which the field
-/// then shows the end of, and a word, which leaves it; then a number whose
-/// first digit alone is under the range, stopping after that digit.
-fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
-    const ROW: &str = "Idle after (minutes)";
-    phoenix.wait_for_log("idle after 10 minutes", 1, Duration::from_secs(90))?;
+/// Chooses other times on CustomIdle's page, and waits for Phoenix to read
+/// the last input with each.
+fn go_idle_later(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ROW: &str = "Go idle after";
+    phoenix.wait_for_log("idle after 30 minutes", 1, Duration::from_secs(90))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown.starts_with("Idle after"), "idle-page")?;
-    for (typed, wanted, name) in [("5000", "1440", "idle-most"), ("soon", "1440", "idle-word"), ("3", "10", "idle-least")] {
+    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown == ROW, "idle-page")?;
+    for (option, said, name) in [("45 minutes", "idle after 45 minutes", "idle-45"), ("Never", "idle never", "idle-never")] {
+        crate::e2e::choose_in_row(phoenix, window, captures, ROW, option, option, name)?;
+        phoenix.wait_for_log(said, 1, Duration::from_secs(40))?;
+        let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
+        if shown != option {
+            return Err(format!("the dropdown shows {shown:?} after {option} was chosen; see {name}.bmp"));
+        }
+    }
+    Ok(())
+}
+
+/// Types a number past its range in Jumpscare's option on the page that is
+/// open, which the field then shows the end of, and a word, which leaves it;
+/// then a number whose first digit alone is another, stopping after it.
+fn hold_a_number(phoenix: &Phoenix, window: HWND, captures: &Path) -> Result {
+    const ROW: &str = "One in this many channels";
+    for (typed, wanted, name) in [("5000000", "1000000", "chance-most"), ("soon", "1000000", "chance-word"), ("0", "1", "chance-least")] {
         crate::e2e::type_in_row(phoenix, window, captures, ROW, typed, name)?;
         thread::sleep(Duration::from_secs(2));
         let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
@@ -4672,21 +4690,30 @@ fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err(format!("the field shows {shown:?} after \"{typed}\" was typed, not {wanted}; see {name}.bmp"));
         }
     }
-    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "idle-slow")?;
+    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "chance-slow")?;
     thread::sleep(Duration::from_secs(2));
-    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "idle-slow")?;
+    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "chance-slow")?;
     if shown != "120" {
-        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see idle-slow.bmp"));
+        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see chance-slow.bmp"));
     }
-    println!("CustomIdle: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
+    println!("Jumpscare: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
     Ok(())
 }
 
-/// Lists the account itself in MessageNotifier and sends a line.
+/// Puts the account itself on MessageNotifier's list and sends a line. It is
+/// on no list of people the page has, but its picture beside its messages has
+/// a menu as anybody's does: every message in the test DM is the account's.
 fn notify_for_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "MessageNotifier", "Users", &account, "notifier")?;
-    let (line, lines) = send_a_line(phoenix, captures, "notifier", "Message notifier check")?;
+    let (line, lines) = send_a_line(phoenix, captures, "notifier", "Message notifier first")?;
+    stamped_line(&lines, &line)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let capture = screen::capture(window)?;
+    let (_, picture) = author_names(&capture, &screen::read_text(&capture)?)
+        .pop()
+        .ok_or("no author line is shown to open the account's menu on; see notifier-sent.bmp")?;
+    click_in_menu(window, captures, "notifier-own", picture, None, "Always Notify Me")?;
+    thread::sleep(Duration::from_secs(2));
+    let (line, lines) = send_in_the_open_dm(window, captures, "notifier-again", "Message notifier check")?;
     stamped_line(&lines, &line)?;
     Ok(())
 }
@@ -4706,8 +4733,8 @@ fn show_a_toast(phoenix: &Phoenix, captures: &Path) -> Result {
     let (line, lines) = send_a_line(phoenix, captures, "toast", "Toast notifications check")?;
     stamped_line(&lines, &line)?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "ToastNotifications", |text| text == "Show an example", "toast-page")?;
-    press_in_row(window, captures, "Show an example", "Show", "toast-show")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "ToastNotifications", |text| text == "Try it", "toast-page")?;
+    press_in_row(window, captures, "Try it", "Show", "toast-show")?;
     phoenix.wait_for_log("showed a card in toast-1", 1, Duration::from_secs(15))?;
     phoenix.wait_for_log("drew an avatar on a card", 1, Duration::from_secs(30))?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -4859,6 +4886,7 @@ fn show_the_jumpscare(phoenix: &Phoenix, captures: &Path) -> Result {
     if !screen::overlays(window).is_empty() {
         return Err("the scare is still over the window after 0.7 seconds".into());
     }
+    hold_a_number(phoenix, window, captures)?;
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(1));
     Ok(())
@@ -4964,8 +4992,9 @@ fn preview_sound(phoenix: &Phoenix, captures: &Path, logged: &str) -> Result {
 }
 
 /// CustomSounds with a silent file kept for New Message: the preview plays
-/// it; the page names it; Choose on Mute takes another silent file from the
-/// Open dialog; Reset gives New Message back to Phoenix.
+/// it; the page names it; Mute, picked under Replace a sound, takes another
+/// silent file from the Open dialog; Reset gives New Message back to
+/// Phoenix.
 fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     preview_sound(phoenix, captures, "Phoenix plays a plugin's file")?;
     thread::sleep(Duration::from_secs(2));
@@ -4977,7 +5006,7 @@ fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     let file = captures.join("mute-check.wav");
     std::fs::write(&file, silent_wav(200)).map_err(|error| error.to_string())?;
-    press_in_row(window, captures, "Mute", "Choose", "sounds-mute")?;
+    crate::e2e::choose_in_row(phoenix, window, captures, "Replace a sound", "Mute", "Mute", "sounds-mute")?;
     let (dialog, _) = plugin_window(phoenix, captures, "Open", "sounds-open")?;
     let Some(name_box) = screen::file_name_box(dialog) else {
         screen::press_button(dialog, "Cancel");
@@ -5239,7 +5268,7 @@ fn show_the_ping_page(phoenix: &Phoenix, captures: &Path) -> Result {
 /// lists them.
 fn show_the_voice_log(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("logging voice changes", 1, Duration::from_secs(240))?;
-    // The page is drawn again every two seconds.
+    // The page is drawn again two seconds after a change.
     thread::sleep(Duration::from_secs(5));
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "VoiceChannelLog", |text| text == "Recent", "voice-log-page")?;
@@ -5913,9 +5942,9 @@ fn pick_from_a_shown_message(window: HWND, captures: &Path, name: &str, lines: &
     picked
 }
 
-/// Sends a line, scrolls up, picks Author's Last Message on a message shown
-/// there and checks the chat moved back to the line: every message in the
-/// test DM is the account's.
+/// Sends a line, scrolls up, picks Jump to Their Last Message on a message
+/// shown there and checks the chat moved back to the line: every message in
+/// the test DM is the account's.
 fn jump_to_a_last_message(phoenix: &Phoenix, captures: &Path) -> Result {
     let (line, _) = send_a_line(phoenix, captures, "last-active", "last active check")?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
@@ -5933,12 +5962,12 @@ fn jump_to_a_last_message(phoenix: &Phoenix, captures: &Path) -> Result {
     if scrolled.iter().any(|shown| shown.text.contains(&stamp)) {
         return Err("the sent line is still shown after scrolling up; see last-active-scrolled.bmp".into());
     }
-    pick_from_a_shown_message(window, captures, "last-active", &scrolled, "Author's Last Message")?;
+    pick_from_a_shown_message(window, captures, "last-active", &scrolled, "Jump to Their Last Message")?;
     capture_until(window, captures, "last-active-moved", |capture| {
         screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp)))
     })
-    .map_err(|_| "the sent line is not shown after Author's Last Message; see last-active-moved.bmp".to_owned())?;
-    println!("Author's Last Message moved the chat back to the line just sent.");
+    .map_err(|_| "the sent line is not shown after Jump to Their Last Message; see last-active-moved.bmp".to_owned())?;
+    println!("Jump to Their Last Message moved the chat back to the line just sent.");
     Ok(())
 }
 
