@@ -35,9 +35,9 @@ fn check_selected_history_page_read_only() {
     let mut opened_files = 0;
     for row in &accepted {
         let record = row.incoming(&channel).unwrap();
-        let envelope = pcem::Envelope::parse(&row.content, &channel, &row.author.id).unwrap();
+        let envelope = state.parse(&row.content, &channel, &row.author.id).unwrap();
         assert!(state.current_record(&record, &envelope));
-        let plain = Zeroizing::new(state.open_message(&account, &record, &envelope).unwrap());
+        let plain = state.open_message(&account, &record, &envelope).unwrap();
         if let Ok(content) = attachment::parse(&plain) {
             renderable += 1;
             bundles += usize::from(content.bundle.is_some());
@@ -146,9 +146,10 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     let path = temp.path().join("pcem").join(user).join("state.bin");
     std::fs::rename(&path, path.with_extension("bak")).unwrap();
     std::fs::create_dir(&path).unwrap();
-    account.history = Some((channel.parse().unwrap(), Vec::new()));
+    account.pending_history.verified =
+        Some((channel.parse().unwrap(), [0; 32], Default::default(), std::time::Instant::now()));
     assert!(account.seal_text(channel, caption).is_err());
-    assert!(account.history.is_none(), "failed save invalidates verified history");
+    assert!(account.pending_history.verified.is_none(), "failed save invalidates verified history");
     assert!(account.write_failed && account.seal_text(channel, caption).is_err());
     // A failed opt-in must not enable previews in the published snapshot.
     let mut attempted = account.state.clone();
@@ -219,6 +220,37 @@ fn a_group_send_goes_to_who_is_still_there_and_never_to_a_newcomer() {
     let stored = stored.unwrap();
     assert!(stored.conversations[channel].selected_recipients.is_empty() && stored.conversations[channel].protected());
     assert!(stored.send_counter >= counter);
+}
+
+/// Discord's largest group, each of the others mentioned in a long text.
+#[test]
+fn a_full_group_is_mentioned_as_far_as_the_envelope_has_room() {
+    let (user, channel) = ("1250000000000000001", "1250000000000000009");
+    let temp = tempfile::tempdir().unwrap();
+    let (vault, _) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let now = pcem::now();
+    let mut state = State::new(pcem::Identity::generate(now).unwrap());
+    let others: Vec<String> = (0..9).map(|index| format!("12500000000000001{index:02}")).collect();
+    for id in &others {
+        let key = pcem::Identity::generate(now).unwrap().public(id).unwrap();
+        state.observe_announcement(key.clone(), now, now, now);
+        state.verify(id, &key.fingerprint).unwrap();
+    }
+    let group = Snapshot { kind: Kind::GroupDm, participant_user_ids: others.clone() };
+    state.configure(channel, group, &others).unwrap();
+    let mut account = Account::new(user.parse().unwrap(), vault, state, Default::default(), LegacyVaultStatus::NotFound);
+    let long: String = others.iter().map(|id| format!("<@{id}> ")).chain(["x".repeat(5000)]).collect();
+    assert_eq!(account.seal_text(channel, &long), Err(crate::TOO_LONG), "it is for a file");
+    let counter = account.state.send_counter;
+    let (body, _) = attachment::seal_detached(channel, user, &long, &[]).unwrap();
+    let wire = account.seal_body(channel, &body, &others).unwrap();
+    assert!(wire.encode_utf16().count() <= pcem::MAX_TEXT);
+    let envelope = pcem::Envelope::parse(&wire, channel, user).unwrap();
+    let mentioned = envelope.mentions();
+    eprintln!("{} of 9 mentioned in {} characters", mentioned.len(), wire.len());
+    assert!((7..=9).contains(&mentioned.len()) && mentioned.iter().all(|id| others.contains(id)));
+    assert_eq!(envelope.recipient_ids().count(), 9);
+    assert_eq!(account.state.send_counter, counter + 1);
 }
 
 #[test]
@@ -356,6 +388,63 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     assert_eq!(read(&wire).1, format!("PCER2:{}", json!(["", null, stickers])));
     assert_eq!(open(&account.state, 1250000000000000012, &rich).as_deref(), Some("hi"));
     assert_eq!(open(&account.state, 1250000000000000012, &wire).as_deref(), Some(""));
+
+    // A text that does not fit in an envelope says so, spends no counter and
+    // goes as the bundle's file. Its edit is one or the other.
+    let long = "long \u{1f512} ".repeat(300);
+    let counter = account.state.send_counter;
+    assert_eq!(account.seal_text(channel, &long).err(), Some(crate::TOO_LONG));
+    assert_eq!(account.seal_edit(channel, &original, &long, dm).err(), Some(crate::TOO_LONG));
+    let nearly = "x".repeat(1900);
+    assert_eq!(account.seal_text(channel, &nearly).err(), Some(crate::TOO_LONG), "its envelope is what is too long");
+    assert_eq!(account.state.send_counter, counter);
+    let (bundle, files) = attachment::seal_detached(channel, user, &long, &[]).unwrap();
+    let sent_long = account.seal_body(channel, &bundle, &[]).unwrap();
+    let original_long = row("1250000000000000018", user, &sent_long, 1);
+    let opened = |wire: &str, blobs: &[Vec<u8>]| {
+        let content = attachment::parse(&read(wire).1).unwrap();
+        assert_eq!(content.detached, Some(0));
+        let files = content.bundle.unwrap().open(channel, user, blobs).unwrap();
+        String::from_utf8(files[0].data.to_vec()).unwrap()
+    };
+    assert_eq!(opened(&sent_long, &files), long);
+    // Its editor's text is not in the envelope: it is looked up by the bundle.
+    assert_eq!(open(&account.state, 1250000000000000018, &sent_long), None);
+    let editable = crate::editable_content(&account.state, user, channel, 1250000000000000018, &sent_long).unwrap();
+    assert_eq!(editable.bundle.unwrap().root_hash(), attachment::parse(&bundle).unwrap().bundle.unwrap().root_hash());
+    // Keeping its file, it cannot be changed; sealed whole, it can.
+    assert_eq!(account.seal_edit(channel, &original_long, "short", dm).err(), Some(crate::LONG_TEXT));
+    let short = account.reseal_edit(channel, &original_long, "short", "short", dm).unwrap();
+    assert_eq!(read(&short).1, "short");
+    assert!(read(&short).0.counter() > read(&sent_long).0.counter());
+    let (again, blobs) = attachment::seal_detached(channel, user, &nearly, &[]).unwrap();
+    for before in [&original, &original_long] {
+        let wire = account.reseal_edit(channel, before, &nearly, &again, dm).unwrap();
+        assert_eq!(opened(&wire, &blobs), nearly);
+    }
+    // The files of a message with files are not given up for it, and a
+    // message is not emptied.
+    let file = attachment::File { name: "a.txt", mime: "text/plain", data: b"x", spoiler: false };
+    let (beside, _) = attachment::seal_detached(channel, user, &long, &[file]).unwrap();
+    let beside = row("1250000000000000019", user, &account.seal_body(channel, &beside, &[]).unwrap(), 2);
+    let counter = account.state.send_counter;
+    for (before, text) in [(&original_file, "text"), (&beside, "text"), (&original_long, ""), (&original, "")] {
+        assert!(account.reseal_edit(channel, before, text, &again, dm).is_err(), "{text}");
+    }
+    assert_eq!(account.state.send_counter, counter);
+    // Sealed again with its files, it takes a longer text and a shorter one.
+    assert!(crate::editable_content(&account.state, user, channel, 1250000000000000019, &beside.content).is_some());
+    assert_eq!(account.seal_edit(channel, &beside, "short", dm).err(), Some(crate::LONG_TEXT));
+    let (longer, longer_blobs) = attachment::seal_detached(channel, user, &long, &[file]).unwrap();
+    let (shorter, shorter_blobs) = attachment::seal(channel, user, "short", &[file]).unwrap();
+    for before in [&original_file, &beside] {
+        for (body, blobs, text) in [(&longer, &longer_blobs, ""), (&shorter, &shorter_blobs, "short")] {
+            let wire = account.reseal_edit(channel, before, "new text", body, dm).unwrap();
+            let content = attachment::parse(&read(&wire).1).unwrap();
+            assert_eq!(content.text, text);
+            assert_eq!(content.bundle.unwrap().open(channel, user, blobs).unwrap()[0].name, "a.txt");
+        }
+    }
 
     // Refused edits spend no counter.
     let counter = account.state.send_counter;

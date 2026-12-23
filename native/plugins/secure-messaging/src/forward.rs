@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 
 const GONE: &str = "The forwarded content is no longer available";
 const UNAUTHENTICATED: &str = "The encrypted message could not be authenticated for forwarding";
-const UNLOADED: &str = "A forwarded file could not be loaded from Discord";
+const UNLOADED: &str = "A file of the message could not be loaded from Discord";
+const UNREADABLE: &str = "This message could not be authenticated, so it cannot be edited";
 
 /// Keep the same sticker labels as the decrypted row, even for a sticker-only copy.
 fn copy_text(mut text: Zeroizing<String>, stickers: &[String]) -> Zeroizing<String> {
@@ -35,19 +36,30 @@ fn plain_text(body: &Value) -> Zeroizing<String> {
 /// The text of a message sent as a file. Only the file the Electron client
 /// writes for it is read as text, as its row reads it (`files.rs`): a copy
 /// never shows as the message's text a file the row refuses.
-fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
-    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
+pub(super) fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
+    if file.name != pcem::attachment::DETACHED_NAME || file.mime != pcem::attachment::DETACHED_MIME {
         return None;
     }
     std::str::from_utf8(&file.data).ok()
 }
 
 /// A file of the copy, as it is sealed again.
-struct Copied {
+pub(super) struct Copied {
     name: String,
     mime: String,
     data: Zeroizing<Vec<u8>>,
     spoiler: bool,
+}
+
+impl Copied {
+    fn of(file: pcem::attachment::OpenFile) -> Self {
+        let mime = effective_mime(&file.mime, &file.name, &file.data);
+        Self { name: file.name, mime, data: file.data, spoiler: file.spoiler }
+    }
+
+    pub(super) fn to_seal(&self) -> FileToSeal<'_> {
+        FileToSeal { name: &self.name, mime: &self.mime, data: &self.data, spoiler: self.spoiler }
+    }
 }
 
 /// What a forwarded message says, and where its text and files are from.
@@ -174,19 +186,19 @@ impl Shared {
         };
         let copy = Zeroizing::new(forward::compose(&original.label, original.timestamp_ms(), &text, &embeds, &resolve));
         if files.is_empty() {
-            let envelope = self.seal(target, &copy)?;
-            return Ok(SealedFiles { envelope, files: Vec::new() });
+            match self.seal(&target, &copy) {
+                // Sent as a file, below.
+                Err(TOO_LONG) => {}
+                sealed => return sealed.map(|envelope| SealedFiles { envelope, files: Vec::new() }),
+            }
         }
-        let files: Vec<FileToSeal> = files
-            .iter()
-            .map(|file| FileToSeal { name: &file.name, mime: &file.mime, data: &file.data, spoiler: file.spoiler })
-            .collect();
-        self.seal_files(target, &copy, &files)
+        let files: Vec<FileToSeal> = files.iter().map(Copied::to_seal).collect();
+        self.seal_files(&target, &copy, &files)
     }
 
-    /// The text and files of an encrypted message, opened as what its author
-    /// wrote in its conversation.
-    fn opened_original(&self, user: u64, original: &Original, wire: &str) -> Result<(Zeroizing<String>, Vec<Copied>)> {
+    /// The body of an encrypted message, opened as what its author wrote in
+    /// its conversation.
+    fn opened_body(&self, user: u64, channel: u64, author: &str, id: u64, wire: &str) -> Result<pcem::attachment::Content> {
         let state = match self.keys.get(user) {
             Some(state) => state,
             None => {
@@ -196,31 +208,64 @@ impl Shared {
                 self.keys.get(user).ok_or(UNAUTHENTICATED)?
             }
         };
-        let Some(Row::Opened(plain)) =
-            open_row(&state, &user.to_string(), original.channel, original.author, original.id, wire)
-        else {
+        let Some(Row::Opened(plain)) = open_row(&state, &user.to_string(), channel, author, id, wire) else {
             return Err(UNAUTHENTICATED);
         };
-        drop(state);
-        let content = pcem::attachment::parse(&plain).map_err(|_| UNAUTHENTICATED)?;
+        pcem::attachment::parse(&plain).map_err(|_| UNAUTHENTICATED)
+    }
+
+    /// The files the account's own encrypted message `original` has beside
+    /// its text, for an edit that seals them again: as they were kept when
+    /// it was sent, or else from Discord.
+    pub(super) fn files_of(&self, user: u64, channel: u64, original: &DiscordMessage) -> Result<Vec<Copied>> {
+        let id = original.id.parse().map_err(|_| UNREADABLE)?;
+        let author = &original.author.id;
+        let content = self.opened_body(user, channel, author, id, &original.content).map_err(|_| UNREADABLE)?;
+        let Some(bundle) = &content.bundle else { return Ok(Vec::new()) };
+        if bundle.count() == usize::from(content.detached.is_some()) {
+            return Ok(Vec::new());
+        }
+        let kept = self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).get(channel, bundle.id(), bundle.root_hash());
+        let files = match kept.filter(|files| files.len() == bundle.count()) {
+            Some(files) => files,
+            None => self.download_bundle(bundle, &original.attachments, channel, author)?,
+        };
+        let others = files.into_iter().enumerate().filter(|(index, _)| content.detached != Some(*index));
+        Ok(others.map(|(_, file)| Copied::of(file)).collect())
+    }
+
+    /// The files of `bundle`, downloaded and opened, in its order.
+    fn download_bundle(
+        &self,
+        bundle: &pcem::attachment::Bundle,
+        rows: &[reader::RemoteFile],
+        channel: u64,
+        author: &str,
+    ) -> Result<Vec<pcem::attachment::OpenFile>> {
+        let download = |id: u64, url: &str, size: usize| {
+            self.messaging.download_attachment(channel, id, url, size).map_err(|_| UNLOADED)
+        };
+        let opened = reader::download_files_parallel(bundle, rows, channel, author, &download)?;
+        Ok(opened.into_iter().map(|(_, file)| file).collect())
+    }
+
+    /// The text and files of an encrypted message.
+    fn opened_original(&self, user: u64, original: &Original, wire: &str) -> Result<(Zeroizing<String>, Vec<Copied>)> {
+        let content = self.opened_body(user, original.channel, original.author, original.id, wire)?;
         let mut text = Zeroizing::new(content.text);
         let Some(bundle) = &content.bundle else {
             return Ok((copy_text(text, &content.stickers), Vec::new()));
         };
         let rows: Vec<reader::RemoteFile> =
             serde_json::from_value(original.body["attachments"].clone()).map_err(|_| UNAUTHENTICATED)?;
-        let download = |id: u64, url: &str, size: usize| {
-            self.messaging.download_attachment(original.channel, id, url, size).map_err(|_| UNLOADED)
-        };
-        let opened = reader::download_files_parallel(bundle, &rows, original.channel, original.author, &download)?;
+        let opened = self.download_bundle(bundle, &rows, original.channel, original.author)?;
         let mut files = Vec::with_capacity(opened.len());
-        for (index, (_, file)) in opened.into_iter().enumerate() {
+        for (index, file) in opened.into_iter().enumerate() {
             if content.detached == Some(index) {
                 text = Zeroizing::new(detached_text(&file).ok_or(UNAUTHENTICATED)?.to_owned());
                 continue;
             }
-            let mime = effective_mime(&file.mime, &file.name, &file.data);
-            files.push(Copied { name: file.name, mime, data: file.data, spoiler: file.spoiler });
+            files.push(Copied::of(file));
         }
         Ok((copy_text(text, &content.stickers), files))
     }

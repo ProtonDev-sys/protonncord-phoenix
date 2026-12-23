@@ -54,12 +54,13 @@ impl Keys {
             return None;
         }
         let (envelope, plain) = open_exact_row(&state, &user.to_string(), channel, &author.to_string(), message, wire)?;
-        if state.live_conflict(message, &envelope, wire) {
+        if state.live_conflict(message, &envelope) {
             return None;
         }
         let content = pcem::attachment::parse(&plain).ok()?;
         if content.detached.is_some() {
-            return None;
+            // Its text is in a file nobody waits for here.
+            return Some("Encrypted message".into());
         }
         let text = zeroize::Zeroizing::new(files::with_stickers(content.text, &content.stickers));
         if text.trim().is_empty() && content.bundle.is_some() {
@@ -159,7 +160,7 @@ mod tests {
         }
         let own = pcem::encrypt(&alice.identity, ALICE, CHANNEL, &[], "mine", &[], now, 2).unwrap();
         assert_eq!(keys.notification_preview(user, channel, message, user, &own), None);
-        let envelope = pcem::Envelope::parse(&wire, CHANNEL, BOB).unwrap();
+        let envelope = parsed::Parsed::parse(&wire, CHANNEL, BOB).unwrap();
         let row = Incoming {
             channel: CHANNEL,
             author: BOB,
@@ -213,7 +214,7 @@ mod tests {
         assert_eq!(preview(&bare).as_deref(), Some("Encrypted attachment"));
         let parts: serde_json::Value = serde_json::from_str(&descriptor[6..]).unwrap();
         let detached = format!("PCET1:{}", serde_json::json!([parts[1], 0]));
-        assert_eq!(preview(&detached), None);
+        assert_eq!(preview(&detached).as_deref(), Some("Encrypted message"));
         assert_eq!(preview("PCEA2:broken"), None);
         assert_eq!(preview("Please hide ||this spoiler||"), None);
     }

@@ -827,6 +827,26 @@ impl Inner {
                     (table.set_forwarder)(table.context, set.then_some(remote_forward as ForwardFn), user)
                 }));
             }
+            host::MESSAGING_SET_EDIT_SEALER => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_edit_sealer)(table.context, set.then_some(remote_seal_edit as SealEditFn), user)
+                }));
+            }
+            host::MESSAGING_SET_FILE_PREPARER => {
+                let (prepare, finish, user) = (call.u64()?, call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    let user = if prepare != 0 && finish != 0 { self.remember([finish, prepare], user) } else { null_mut() };
+                    (table.set_file_preparer)(
+                        table.context,
+                        (prepare != 0).then_some(remote_prepare_files as SealFilesFn),
+                        (finish != 0).then_some(remote_rewrite as EditFn),
+                        user,
+                    )
+                }));
+            }
             host::MESSAGING_SET_EDITOR => {
                 let (open, seal, user) = (call.u64()?, call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
@@ -857,6 +877,15 @@ impl Inner {
                 let sink = output.sink();
                 let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
                     (table.channel_info_as)(table.context, account, channel, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::MESSAGING_ATTACHMENTS => {
+                let (channel, message) = (call.u64()?, call.u64()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.attachments)(table.context, channel, message, &sink)
                 });
                 reply.i32(status).str(&output.0);
             }
@@ -2303,8 +2332,8 @@ unsafe fn rewrite(
     })
 }
 
-/// A projector, or the hook that seals an edit: a registration's first
-/// function.
+/// A projector, the hook that seals an edit, or the one that finishes a
+/// message whose files were prepared: a registration's first function.
 unsafe extern "C" fn remote_rewrite(
     user: *mut c_void,
     first: u64,
@@ -2556,6 +2585,36 @@ unsafe extern "C" fn remote_seal_files(
     names: *const TextSinkV1,
     blobs: *const BytesSinkV1,
 ) -> u8 {
+    // SAFETY: as in `remote_encrypt`.
+    unsafe { seal_files(0, user, [account, channel], message, (files, count), names, blobs) }
+}
+
+/// The preparer of a message's files: a registration's second function.
+unsafe extern "C" fn remote_prepare_files(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: PcStr,
+    files: *const PcFileV1,
+    count: usize,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    // SAFETY: as in `remote_encrypt`.
+    unsafe { seal_files(1, user, [account, channel], message, (files, count), names, blobs) }
+}
+
+/// # Safety
+/// As [`remote_encrypt`], for the message, the files and both sinks.
+unsafe fn seal_files(
+    which: usize,
+    user: *mut c_void,
+    [account, channel]: [u64; 2],
+    message: PcStr,
+    (files, count): (*const PcFileV1, usize),
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
     contained(0, || {
         // SAFETY: the host passes back what was registered, and lends the
         // message, `count` files and both sinks for this call.
@@ -2576,7 +2635,7 @@ unsafe extern "C" fn remote_seal_files(
                 lent.push((name, mime, data, file.spoiler));
             }
             let Some(reply) = remote.ask(plugin::SEAL_FILES, |request| {
-                request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(channel).str(message);
+                request.u64(remote.functions[which]).u64(remote.user).u64(account).u64(channel).str(message);
                 request.u32(lent.len() as u32);
                 for (name, mime, data, spoiler) in &lent {
                     request.str(name).str(mime).bytes(data).u8(*spoiler);
@@ -2637,6 +2696,34 @@ unsafe extern "C" fn remote_forward(
             }
             let Some(reply) = remote.ask(plugin::FORWARD, |request| {
                 request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(destination).str(source);
+            }) else {
+                return 0;
+            };
+            sealed_reply(&reply, names, blobs)
+        }
+    })
+}
+
+unsafe extern "C" fn remote_seal_edit(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    text: PcStr,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_forward`.
+        unsafe {
+            let (Some(remote), Ok(text)) = (remote(user), text.as_str()) else {
+                return 0;
+            };
+            if names.is_null() || blobs.is_null() {
+                return 0;
+            }
+            let Some(reply) = remote.ask(plugin::SEAL_EDIT, |request| {
+                request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(channel).u64(message).str(text);
             }) else {
                 return 0;
             };

@@ -484,6 +484,31 @@ typedef struct pc_messaging_api_v1 {
     pc_status (PC_CALL *channel_info_as)(
         void *context, uint64_t account, uint64_t channel, const pc_text_sink_v1 *sink);
     pc_status (PC_CALL *post_as)(void *context, uint64_t account, uint64_t channel, pc_str text);
+    /* Appended after post_as: check struct_size first. The attachments of a
+     * message whose row the projector was asked for, as Phoenix holds them:
+     * a JSON array of {"id", "filename", "size", "url"}. Nothing is asked of
+     * Discord. PC_NOT_FOUND for a message whose row was not drawn, or long
+     * ago. */
+    pc_status (PC_CALL *attachments)(void *context, uint64_t channel, uint64_t message, const pc_text_sink_v1 *sink);
+    /* Registers what seals a message's files as soon as the user has added
+     * them (see MessagingSetFilePreparerFn in the Rust SDK), so that they
+     * are uploaded by the time it is sent. `prepare` is a SealFilesFn given
+     * an empty text, and writes a number of its own for the sealed files, in
+     * decimal and not 0, where a file sealer writes the envelope. `finish`
+     * is an EditFn given that number in the message's place and the text of
+     * the message, and writes its envelope. A message whose files are not
+     * the ones prepared, or that `finish` returns 0 for, goes to the file
+     * sealer whole. Only the plugin that holds the file sealer may. Pass
+     * NULL for both to clear. */
+    pc_status (PC_CALL *set_file_preparer)(void *context, void *prepare, void *finish, void *user);
+    /* Registers what seals an edit that changes the files of its message
+     * (SealEditFn in the Rust SDK): asked for an edit that the editor's
+     * sealing hook returned 0 for. It is given the account, channel, message
+     * and new text and answers as a file sealer does, and the message then
+     * has exactly those files, or none. A text too long for an envelope can
+     * so become a file, and one that fits again none. Only the plugin that
+     * holds the editor may. Pass NULL to clear. */
+    pc_status (PC_CALL *set_edit_sealer)(void *context, void *seal, void *user);
 } pc_messaging_api_v1;
 
 #define PC_MAX_OPENED_PREFIX (1u << 20)
@@ -1774,7 +1799,9 @@ static_assert(offsetof(pc_messaging_api_v1, set_forwarder) == 152, "unexpected m
 static_assert(offsetof(pc_messaging_api_v1, open_sealed) == 160, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 224, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
+static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
@@ -1840,7 +1867,9 @@ _Static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout
 _Static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
 _Static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
 _Static_assert(offsetof(pc_messaging_api_v1, recipients_as) == 200, "unexpected messaging v1 prefix size");
-_Static_assert(sizeof(pc_messaging_api_v1) == 224, "unexpected pc_messaging_api_v1 layout");
+_Static_assert(offsetof(pc_messaging_api_v1, attachments) == 224, "unexpected messaging v1 prefix size");
+_Static_assert(offsetof(pc_messaging_api_v1, set_edit_sealer) == 240, "unexpected messaging v1 prefix size");
+_Static_assert(sizeof(pc_messaging_api_v1) == 248, "unexpected pc_messaging_api_v1 layout");
 _Static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 _Static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 _Static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

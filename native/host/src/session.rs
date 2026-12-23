@@ -49,6 +49,12 @@ const API: &str = "/api/v9";
 /// Discord's own default when the client's user agent is not found.
 const FALLBACK_AGENT: &str = "Discord-Native";
 
+/// How long a conversation's member list is believed: Discord says at once
+/// when it changes, unless Phoenix is not connected just then.
+const ROSTER_LIFE: Duration = Duration::from_secs(5 * 60);
+/// The most conversations whose member list is kept.
+const MOST_ROSTERS: usize = 32;
+
 /// DM and group DM: the only conversations plugins may reach.
 pub(crate) const DM: u64 = 1;
 pub(crate) const GROUP_DM: u64 = 3;
@@ -787,15 +793,122 @@ pub(crate) fn json_as(account: Option<u64>, method: &str, path: &str, body: Opti
 /// `api` picks does, and its kind. The members Discord lists in it are the
 /// others: whoever asks is not one.
 pub(crate) fn dm_channel(account: Option<u64>, channel: u64) -> Result<(u64, Value), String> {
-    let body = json_as(account, "GET", &format!("/channels/{channel}"), None)?;
+    let asker = account.or_else(|| account_for(channel));
+    let changes = rosters().changes;
+    let body = json_as(asker, "GET", &format!("/channels/{channel}"), None)?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid channel JSON")?;
     let kind = value["type"].as_u64().ok_or("channel has no type")?;
     store().kinds.insert(channel, kind);
-    if kind == DM || kind == GROUP_DM {
-        Ok((kind, value))
-    } else {
-        Err("not a DM or group DM".into())
+    if kind != DM && kind != GROUP_DM {
+        return Err("not a DM or group DM".into());
     }
+    if let Some(asker) = asker
+        && crate::events::watches_members()
+    {
+        rosters().keep((asker, channel), (kind, listed(&value)), changes, Instant::now());
+    }
+    Ok((kind, value))
+}
+
+/// The members Discord lists in a channel object.
+fn listed(channel: &Value) -> Vec<u64> {
+    channel["recipients"].as_array().into_iter().flatten().filter_map(|user| user["id"].as_str()?.parse().ok()).collect()
+}
+
+/// A conversation's kind and members, as Discord listed them to an account.
+type Roster = (u64, Vec<u64>);
+
+/// The member lists Discord gave lately: a message to a group is sealed for
+/// its members, and asking who they are each time would keep it waiting.
+#[derive(Default)]
+struct Rosters {
+    known: HashMap<(u64, u64), (Instant, Roster)>,
+    /// How often any conversation changed: a list asked for before a change
+    /// and answered after it may lack it, and is not kept.
+    changes: u64,
+}
+
+static ROSTERS: LazyLock<Mutex<Rosters>> = LazyLock::new(Default::default);
+/// Held while a member list is asked for, so whoever needs it meanwhile
+/// waits for that answer rather than asking again.
+static ASKING: Mutex<()> = Mutex::new(());
+
+fn rosters() -> MutexGuard<'static, Rosters> {
+    ROSTERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Rosters {
+    fn get(&self, key: (u64, u64), now: Instant) -> Option<&Roster> {
+        let (at, roster) = self.known.get(&key)?;
+        (now.saturating_duration_since(*at) < ROSTER_LIFE).then_some(roster)
+    }
+
+    fn keep(&mut self, key: (u64, u64), roster: Roster, changes: u64, now: Instant) {
+        if changes != self.changes {
+            return;
+        }
+        if self.known.len() >= MOST_ROSTERS && !self.known.contains_key(&key) {
+            let oldest = self.known.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| *key);
+            oldest.map(|oldest| self.known.remove(&oldest));
+        }
+        self.known.insert(key, (now, roster));
+    }
+
+    /// Forgets the conversations whose ID is anywhere in `event`.
+    fn changed(&mut self, event: &[u8]) {
+        self.changes += 1;
+        self.known.retain(|(_, channel), _| memchr::memmem::find(event, channel.to_string().as_bytes()).is_none());
+    }
+}
+
+/// Called with the gateway's event for a conversation that was made, was
+/// changed, gained or lost a member or is gone, before Phoenix applies it.
+pub(crate) fn members_changed(event: &[u8]) {
+    rosters().changed(event);
+}
+
+/// The kind of a DM or group DM and its members as `account` sees them, or
+/// as the one `api` picks does: from Discord's last answer where nothing
+/// changed since.
+pub(crate) fn members(account: Option<u64>, channel: u64) -> Result<(u64, Vec<u64>), String> {
+    let Some(asker) = account.or_else(|| account_for(channel)) else {
+        return Err(crate::send::SESSION_UNAVAILABLE.into());
+    };
+    // An account that signed out is asked for nothing, and told nothing.
+    let known = || rosters().get((asker, channel), Instant::now()).cloned().filter(|_| store().of_account(asker).is_some());
+    if let Some(roster) = known() {
+        return Ok(roster);
+    }
+    let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(roster) = known() {
+        return Ok(roster);
+    }
+    dm_channel(Some(asker), channel).map(|(kind, value)| (kind, listed(&value)))
+}
+
+/// Called with the routes of a request `client` made. Where it says that the
+/// user types in a group that is protected, the group's members are asked
+/// for now, so the message does not wait for them.
+pub(crate) fn expect_message(client: usize, paths: &[String]) {
+    let Some((channel, _)) = paths.iter().filter_map(|path| channel_route(path)).find(|(_, typing)| *typing) else {
+        return;
+    };
+    let account = {
+        let store = store();
+        if store.kinds.get(&channel) == Some(&DM) {
+            return;
+        }
+        store.sessions.iter().find(|session| session.client == client).map(|session| session.account)
+    };
+    let Some(account) = account else { return };
+    if crate::policy::try_is_protected(account, channel) != Some(true)
+        || rosters().get((account, channel), Instant::now()).is_some()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("protoncord-roster".into()).spawn(move || {
+        let _ = members(Some(account), channel);
+    });
 }
 
 /// Whether `channel` is a DM or group DM, from the cache when known, else
@@ -856,6 +969,32 @@ mod tests {
         assert_eq!(token_account(b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Discord"), None);
         let short = format!("{}.GbCdEf.short", encode("123456789012345678"));
         assert_eq!(token_account(short.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_member_list_is_kept_until_its_conversation_changes() {
+        let (mut rosters, start) = (Rosters::default(), Instant::now());
+        let (mine, theirs, other) = ((7, 991), (8, 991), (7, 992));
+        for key in [mine, theirs, other] {
+            rosters.keep(key, (GROUP_DM, vec![1, 2]), 0, start);
+        }
+        assert_eq!(rosters.get(mine, start), Some(&(GROUP_DM, vec![1, 2])));
+        assert_eq!(rosters.get(mine, start + ROSTER_LIFE), None, "believed only so long");
+        assert_eq!(rosters.get((9, 991), start), None, "each account is told its own");
+        // Someone joined one of them: every account's list of it goes.
+        rosters.changed(br#"{"user":{"id":"3"},"channel_id":"991"}"#);
+        assert!(rosters.get(mine, start).is_none() && rosters.get(theirs, start).is_none());
+        assert!(rosters.get(other, start).is_some());
+        // An answer asked for before that is not kept.
+        rosters.keep(mine, (GROUP_DM, vec![1, 2]), 0, start);
+        assert!(rosters.get(mine, start).is_none());
+        rosters.keep(mine, (GROUP_DM, vec![1, 2, 3]), 1, start);
+        assert_eq!(rosters.get(mine, start), Some(&(GROUP_DM, vec![1, 2, 3])));
+        for channel in 0..MOST_ROSTERS as u64 {
+            rosters.keep((7, 1000 + channel), (DM, vec![1]), 1, start + Duration::from_secs(1));
+        }
+        assert_eq!(rosters.known.len(), MOST_ROSTERS);
+        assert!(rosters.get(mine, start).is_none(), "the oldest made room");
     }
 
     #[test]

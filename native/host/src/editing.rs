@@ -120,9 +120,6 @@ unsafe extern "C" fn editable_text(out: usize, message: usize, c: usize, d: usiz
 /// the encrypting plugin opens it to, if it is the account's own message
 /// `message` in a protected conversation.
 fn open(out: usize, message: usize) {
-    let Some((capacity, pointer, _)) = send::string_at(out) else {
-        return;
-    };
     let Some(envelope) = send::text_at(out).filter(|text| send::looks_encrypted(text)) else {
         return;
     };
@@ -149,17 +146,11 @@ fn open(out: usize, message: usize) {
             "an encrypted message could not be opened for editing: its editor holds the envelope",
         );
     };
-    // The text replaces the envelope in the buffer Phoenix allocated, which
-    // only Phoenix's allocator may resize.
-    if text.len() > capacity {
-        return log("editing", "WARN", "an encrypted message's text does not fit its editor's buffer");
+    // The text of a long message is longer than its envelope.
+    if !send::replace(out, &text) {
+        return log("editing", "WARN", "an encrypted message's text cannot be written to its editor");
     }
-    // SAFETY: `pointer` is the buffer of `capacity` bytes of the `String`
-    // this thread was just given, and `text` fits it.
-    unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), pointer as *mut u8, text.len());
-        ((out + LENGTH) as *mut usize).write(text.len());
-    }
+    crate::send_wait::editor_opened(crate::send_wait::Edited { account, channel, message: id });
     log("editing", "INFO", "opened an encrypted message for editing");
 }
 

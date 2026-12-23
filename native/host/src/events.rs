@@ -480,6 +480,10 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
     // on the thread applying it, before the handler has started.
     unsafe { crate::local_messages::apply(address, effects) };
     let _ = std::panic::catch_unwind(|| {
+        if !dispatch.is_null() {
+            // SAFETY: as below; the handler has not started yet.
+            unsafe { note_members(&*dispatch) };
+        }
         if !dispatch.is_null() && crate::notifications::ignores_calls() {
             // SAFETY: as below; the handler has not started yet.
             unsafe { ignore_call(&*dispatch) };
@@ -526,6 +530,32 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
         raw.push_back(Raw { kind, data, previous });
         queue.ready.notify_one();
     });
+}
+
+/// Whether every event that changes who is in a conversation is seen here.
+pub(crate) fn watches_members() -> bool {
+    MEMBERS_CHANGE.iter().all(|name| handler(name).is_some())
+}
+
+/// The events after which a conversation's members may be others.
+const MEMBERS_CHANGE: [&str; 5] =
+    ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE"];
+
+/// Has the member lists the host remembers forget a conversation the
+/// dispatch says changed.
+///
+/// # Safety
+/// `dispatch` must be a live dispatch of Phoenix's.
+unsafe fn note_members(dispatch: &Dispatch) {
+    if dispatch.name.is_null() || dispatch.name_len > 64 || dispatch.data.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    let name = unsafe { std::slice::from_raw_parts(dispatch.name, dispatch.name_len) };
+    if name.starts_with(b"CHANNEL_") && MEMBERS_CHANGE.iter().any(|known| known.as_bytes() == name) {
+        // SAFETY: as above.
+        crate::session::members_changed(unsafe { std::slice::from_raw_parts(dispatch.data, dispatch.data_len) });
+    }
 }
 
 /// Keeps a call a plugin ignores from ringing the account: takes the
