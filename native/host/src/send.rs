@@ -772,7 +772,8 @@ fn hook_files(
     names: &[String],
     files: Vec<Option<crate::drafts::File>>,
 ) -> Result<usize, String> {
-    let account = sender(channel).unwrap_or(0);
+    let from = sender(channel);
+    let account = from.unwrap_or(0);
     let mut hooked = Vec::new();
     for (index, data) in files.into_iter().enumerate() {
         let Some(data) = data else { continue };
@@ -787,7 +788,7 @@ fn hook_files(
     }
     let files: Vec<(String, Vec<u8>)> =
         hooked.iter().map(|(_, file)| (file.name.clone(), file.bytes.clone())).collect();
-    let uploaded = crate::drafts::upload(channel, &files)?;
+    let uploaded = crate::drafts::upload(from, channel, &files)?;
     for ((index, file), uploaded) in hooked.iter().zip(uploaded) {
         let entry = entries[*index];
         if !replace(entry + FILENAME, &file.name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
@@ -842,7 +843,7 @@ fn encrypt_files(
     files: Vec<Option<crate::drafts::File>>,
 ) -> Result<usize, String> {
     let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
-    if !policy::is_protected(account, channel) {
+    if !policy::channel_protected(channel) {
         return Err("the files were added in a protected conversation that no longer is".into());
     }
     let text = text_at(message + content()).ok_or("cannot read the message text")?;
@@ -873,7 +874,7 @@ fn encrypt_files(
     if sealed.files.len() != entries.len() || !looks_encrypted(&sealed.envelope) {
         return Err("Secure Messaging returned an invalid sealed message".into());
     }
-    let uploaded = crate::drafts::upload(channel, &sealed.files)?;
+    let uploaded = crate::drafts::upload(Some(account), channel, &sealed.files)?;
     if SEALER
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1702,10 +1703,9 @@ fn seal_text(
     text: &str,
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<usize, String> {
+    // One that is protected for another account signed in here is asked for
+    // all the same: the plugin refuses it, and tells its sender why.
     let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
-    if !policy::is_protected(account, channel) {
-        return Err("the conversation is protected for another account".into());
-    }
     // The envelope made while the request waited, if the plugin that made
     // it still encrypts; one is made now otherwise.
     let current = PREPARER.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|preparer| preparer.generation);
@@ -1844,9 +1844,6 @@ fn forward(
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<usize, String> {
     let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
-    if !policy::is_protected(account, channel) {
-        return Err("the conversation is protected for another account".into());
-    }
     let source = forwarded_message(from, message)?;
     let (generation, sealed) = {
         let slot = FORWARDER.read().unwrap_or_else(PoisonError::into_inner);
@@ -1857,7 +1854,7 @@ fn forward(
     if !looks_encrypted(&sealed.envelope) || sealed.files.len() > protonncord_pcem::attachment::MAX_FILES {
         return Err("Secure Messaging returned an invalid sealed message".into());
     }
-    let uploaded = if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(channel, &sealed.files)? };
+    let uploaded = if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(Some(account), channel, &sealed.files)? };
     if FORWARDER
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2141,12 +2138,7 @@ fn guard_edit(value: usize, request: usize) {
     if text.is_empty() || looks_encrypted(&text) {
         return;
     }
-    let sealed = sender(channel).and_then(|account| {
-        if !policy::is_protected(account, channel) {
-            return None;
-        }
-        edit(account, channel, message, &text)
-    });
+    let sealed = sender(channel).and_then(|account| edit(account, channel, message, &text));
     match sealed {
         Some((generation, ciphertext)) if looks_encrypted(&ciphertext) && replace(content, &ciphertext) => {
             let current = EDITOR.read().unwrap_or_else(PoisonError::into_inner);

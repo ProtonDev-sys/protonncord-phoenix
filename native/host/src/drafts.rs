@@ -301,10 +301,10 @@ pub(crate) fn claim(uploaded: &[String]) -> Option<Claimed> {
     Some(Claimed { channel, held, files })
 }
 
-/// Reserves upload slots for encrypted files in `channel` and uploads them,
-/// returning each file's uploaded name. The bytes go only to Discord's
-/// upload bucket, without credentials.
-pub(crate) fn upload(channel: u64, files: &[(String, Vec<u8>)]) -> Result<Vec<String>, String> {
+/// Reserves upload slots for encrypted files in `channel` as `account`, who
+/// sends their message, and uploads them, returning each file's uploaded
+/// name. The bytes go only to Discord's upload bucket, without credentials.
+pub(crate) fn upload(account: Option<u64>, channel: u64, files: &[(String, Vec<u8>)]) -> Result<Vec<String>, String> {
     let request: Vec<_> = files
         .iter()
         .enumerate()
@@ -313,7 +313,7 @@ pub(crate) fn upload(channel: u64, files: &[(String, Vec<u8>)]) -> Result<Vec<St
         })
         .collect();
     let body = serde_json::json!({ "files": request }).to_string();
-    let response = session::json("POST", &format!("/channels/{channel}/attachments"), Some(&body))?;
+    let response = session::json_as(account, "POST", &format!("/channels/{channel}/attachments"), Some(&body))?;
     let slots: serde_json::Value =
         serde_json::from_slice(&response).map_err(|_| "Discord's upload reservation is unreadable")?;
     let mut uploaded = Vec::with_capacity(files.len());

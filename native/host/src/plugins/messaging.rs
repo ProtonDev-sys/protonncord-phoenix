@@ -83,6 +83,32 @@ pub(super) unsafe extern "C" fn recipients(
     capacity: usize,
     required: *mut usize,
 ) -> Status {
+    members(context, None, channel, group, ids, capacity, required)
+}
+
+pub(super) unsafe extern "C" fn recipients_as(
+    context: *mut c_void,
+    account: u64,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    members(context, Some(account), channel, group, ids, capacity, required)
+}
+
+/// The other members of `channel` as `account`, or the account it is asked
+/// about as, sees them.
+fn members(
+    context: *mut c_void,
+    account: Option<u64>,
+    channel: u64,
+    group: *mut u8,
+    ids: *mut u64,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
     catch_host_status(|| {
         if group.is_null() || required.is_null() || (ids.is_null() && capacity != 0) {
             return INVALID_ARGUMENT;
@@ -91,11 +117,11 @@ pub(super) unsafe extern "C" fn recipients(
             Ok(entered) => entered,
             Err(status) => return status,
         };
-        let (kind, value) = match session::dm_channel(channel) {
+        let (kind, value) = match session::dm_channel(account, channel) {
             Ok(found) => found,
             Err(error) => return failed(context, "read the members of", channel, &error),
         };
-        // Discord lists the other members; the signed-in account is not one.
+        // Discord lists the other members; the account asking is not one.
         let members: Vec<u64> = value["recipients"]
             .as_array()
             .into_iter()
@@ -357,6 +383,21 @@ pub(super) unsafe extern "C" fn channel_info(
     channel: u64,
     sink: *const TextSinkV1,
 ) -> Status {
+    describe(context, None, channel, sink)
+}
+
+pub(super) unsafe extern "C" fn channel_info_as(
+    context: *mut c_void,
+    account: u64,
+    channel: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    describe(context, Some(account), channel, sink)
+}
+
+/// Writes the channel object `account`, or the account it is asked about
+/// as, is given.
+fn describe(context: *mut c_void, account: Option<u64>, channel: u64, sink: *const TextSinkV1) -> Status {
     catch_host_status(|| {
         if sink.is_null() {
             return INVALID_ARGUMENT;
@@ -365,7 +406,7 @@ pub(super) unsafe extern "C" fn channel_info(
             Ok(entered) => entered,
             Err(status) => return status,
         };
-        match session::dm_channel(channel) {
+        match session::dm_channel(account, channel) {
             Ok((_, value)) => {
                 write_text(sink, &value.to_string());
                 OK
@@ -389,7 +430,7 @@ pub(super) unsafe extern "C" fn fetch(
             Ok(entered) => entered,
             Err(status) => return status,
         };
-        match session::is_dm(channel) {
+        match session::is_dm(None, channel) {
             Ok(true) => {}
             Ok(false) => return DENIED,
             Err(error) => return failed(context, "read", channel, &error),
@@ -438,6 +479,16 @@ pub(super) unsafe extern "C" fn reveal(
 }
 
 pub(super) unsafe extern "C" fn post(context: *mut c_void, channel: u64, text: PcStr) -> Status {
+    post_text(context, None, channel, text)
+}
+
+pub(super) unsafe extern "C" fn post_as(context: *mut c_void, account: u64, channel: u64, text: PcStr) -> Status {
+    post_text(context, Some(account), channel, text)
+}
+
+/// Posts ciphertext as `account`, or as the account `channel` is asked
+/// about as.
+fn post_text(context: *mut c_void, account: Option<u64>, channel: u64, text: PcStr) -> Status {
     catch_host_status(|| {
         let Ok((context, _guard)) = enter(context, &["messages:send"]) else {
             return DENIED;
@@ -450,7 +501,7 @@ pub(super) unsafe extern "C" fn post(context: *mut c_void, channel: u64, text: P
         if !send::looks_encrypted(text) {
             return DENIED;
         }
-        match session::is_dm(channel) {
+        match session::is_dm(account, channel) {
             Ok(true) => {}
             Ok(false) => return DENIED,
             Err(error) => return failed(context, "post to", channel, &error),
@@ -462,7 +513,7 @@ pub(super) unsafe extern "C" fn post(context: *mut c_void, channel: u64, text: P
             "flags": 0,
         })
         .to_string();
-        match session::json("POST", &format!("/channels/{channel}/messages"), Some(&body)) {
+        match session::json_as(account, "POST", &format!("/channels/{channel}/messages"), Some(&body)) {
             Ok(_) => OK,
             Err(error) => failed(context, "post to", channel, &error),
         }
@@ -512,7 +563,7 @@ pub(super) unsafe extern "C" fn post_file(
         let Some(account) = send::sender(channel) else {
             return session::absent();
         };
-        match session::is_dm(channel) {
+        match session::is_dm(None, channel) {
             Ok(true) => {}
             Ok(false) => return DENIED,
             Err(error) => return failed(context, "upload to", channel, &error),

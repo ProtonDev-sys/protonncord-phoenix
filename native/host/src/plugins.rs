@@ -593,6 +593,9 @@ impl PluginContext {
                 discard_opened: messaging::discard_opened,
                 reproject: messaging::reproject,
                 set_notification_preview: messaging::set_notification_preview,
+                recipients_as: messaging::recipients_as,
+                channel_info_as: messaging::channel_info_as,
+                post_as: messaging::post_as,
             },
             translation: TranslationApiV1 {
                 struct_size: size_of::<TranslationApiV1>() as u32,

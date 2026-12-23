@@ -596,11 +596,14 @@ pub type ForwardFn =
 pub type MessagingAccountFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> Status;
 pub type MessagingRecipientsFn =
     unsafe extern "C" fn(*mut c_void, u64, *mut u8, *mut u64, usize, *mut usize) -> Status;
+pub type MessagingRecipientsAsFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, *mut u8, *mut u64, usize, *mut usize) -> Status;
 pub type MessagingSetProtectedFn = unsafe extern "C" fn(*mut c_void, u64, u64, u8) -> Status;
 pub type MessagingIsProtectedFn = unsafe extern "C" fn(*mut c_void, u64, u64, *mut u8) -> Status;
 pub type MessagingSetEncryptorFn =
     unsafe extern "C" fn(*mut c_void, Option<EncryptFn>, *mut c_void) -> Status;
 pub type MessagingPostFn = unsafe extern "C" fn(*mut c_void, u64, PcStr) -> Status;
+pub type MessagingPostAsFn = unsafe extern "C" fn(*mut c_void, u64, u64, PcStr) -> Status;
 pub type MessagingFetchFn = unsafe extern "C" fn(*mut c_void, u64, u64, *const TextSinkV1) -> Status;
 pub type MessagingRevealFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type MessagingPostFileFn =
@@ -609,6 +612,8 @@ pub type MessagingDownloadAttachmentFn =
     unsafe extern "C" fn(*mut c_void, u64, u64, PcStr, usize, *const BytesSinkV1) -> Status;
 pub type MessagingChannelInfoFn =
     unsafe extern "C" fn(*mut c_void, u64, *const TextSinkV1) -> Status;
+pub type MessagingChannelInfoAsFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, *const TextSinkV1) -> Status;
 pub type MessagingSetDecryptorFn =
     unsafe extern "C" fn(*mut c_void, Option<DecryptFn>, *mut c_void) -> Status;
 pub type MessagingSetProjectorFn =
@@ -696,6 +701,11 @@ pub struct MessagingApiV1 {
     pub reproject: MessagingReprojectFn,
     /// Appended after `reproject`. Check `struct_size` first.
     pub set_notification_preview: MessagingSetNotificationPreviewFn,
+    /// `recipients`, `channel_info` and `post` as the account given first.
+    /// Appended after `set_notification_preview`: check `struct_size` first.
+    pub recipients_as: MessagingRecipientsAsFn,
+    pub channel_info_as: MessagingChannelInfoAsFn,
+    pub post_as: MessagingPostAsFn,
 }
 
 #[repr(C)]
@@ -2625,6 +2635,39 @@ unsafe extern "C" fn edit_trampoline(
     unsafe { run_edit(|editor| &editor.seal, user, (account, channel, message), text, sink) }
 }
 
+/// Asks `call` for a conversation's kind and members until they fit the
+/// room it is given: `(group, ids, capacity, required)`.
+fn members(call: impl Fn(*mut u8, *mut u64, usize, *mut usize) -> Status) -> Result<(bool, Vec<u64>), Status> {
+    let (mut group, mut required) = (0u8, 0usize);
+    let mut ids = vec![0u64; 16];
+    loop {
+        let status = call(&mut group, ids.as_mut_ptr(), ids.len(), &mut required);
+        if status == BUFFER_TOO_SMALL && required > ids.len() {
+            ids.resize(required, 0);
+            continue;
+        }
+        status_result(status)?;
+        ids.truncate(required);
+        return Ok((group != 0, ids));
+    }
+}
+
+/// The text `call` writes to the sink it is given.
+fn written(call: impl FnOnce(&TextSinkV1) -> Status) -> Result<String, Status> {
+    unsafe extern "C" fn collect(context: *mut c_void, text: PcStr) {
+        // SAFETY: `context` is the String below; the host keeps `text` alive
+        // for this call.
+        let output = unsafe { &mut *context.cast::<String>() };
+        if let Ok(text) = unsafe { text.as_str() } {
+            output.push_str(text);
+        }
+    }
+    let mut output = String::new();
+    let sink = TextSinkV1 { context: (&raw mut output).cast(), write: collect };
+    status_result(call(&sink))?;
+    Ok(output)
+}
+
 impl Messaging {
     fn table(self) -> &'static MessagingApiV1 {
         // SAFETY: created only after a successful host interface lookup.
@@ -2639,30 +2682,28 @@ impl Messaging {
         Ok(account)
     }
 
-    /// Whether a DM or group DM is a group, and its other members.
+    /// Whether a DM or group DM is a group, and its members other than the
+    /// account it is asked as: the one Phoenix's window shows it for, or that
+    /// last reached it. With several accounts signed in, name the one meant:
+    /// see [`Messaging::recipients_as`].
     pub fn recipients(self, channel: u64) -> Result<(bool, Vec<u64>), Status> {
-        let (mut group, mut required) = (0u8, 0usize);
-        let mut ids = vec![0u64; 16];
-        loop {
-            // SAFETY: the buffers are valid for their announced capacity.
-            let status = unsafe {
-                (self.table().recipients)(
-                    self.table().context,
-                    channel,
-                    &mut group,
-                    ids.as_mut_ptr(),
-                    ids.len(),
-                    &mut required,
-                )
-            };
-            if status == BUFFER_TOO_SMALL && required > ids.len() {
-                ids.resize(required, 0);
-                continue;
-            }
-            status_result(status)?;
-            ids.truncate(required);
-            return Ok((group != 0, ids));
+        // SAFETY: the buffers are valid for their announced capacity.
+        members(|group, ids, capacity, required| unsafe {
+            (self.table().recipients)(self.table().context, channel, group, ids, capacity, required)
+        })
+    }
+
+    /// Whether a DM or group DM is a group, and its members other than
+    /// `account`, which must be signed in. Older hosts return `UNSUPPORTED`.
+    pub fn recipients_as(self, account: u64, channel: u64) -> Result<(bool, Vec<u64>), Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, recipients_as) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
         }
+        // SAFETY: the table holds the field; the buffers are valid for their
+        // announced capacity.
+        members(|group, ids, capacity, required| unsafe {
+            (self.table().recipients_as)(self.table().context, account, channel, group, ids, capacity, required)
+        })
     }
 
     /// Adds or removes a conversation from the host's protected list. In a
@@ -2749,14 +2790,17 @@ impl Messaging {
     }
 
     /// Registers a background message projector invoked when Phoenix renders a
-    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only, quote, link_previews }`.
+    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only, quote, link_previews, account }`.
     /// Set `row_only` to true for private text so it stays on the authenticated
     /// row, including captions and files. A `row_only` row may set `quote`,
     /// the message's own text, shown where that very message is quoted (a
     /// reply's header, Copy Text). Text is limited to 256 KiB. Set
     /// `link_previews` to true only when the user asked for previews: the host
     /// then sends the links in `text` to Discord's link preview service and
-    /// shows the embeds it makes. Legacy `embed_urls` are ignored.
+    /// shows the embeds it makes. Legacy `embed_urls` are ignored. Set
+    /// `account` to the shown account's ID when another account signed in here
+    /// would see the row otherwise: it is projected again when one is switched
+    /// to.
     pub fn set_projector(
         self,
         projector: impl Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync + 'static,
@@ -3028,23 +3072,22 @@ impl Messaging {
         status_result(unsafe { (self.table().invalidate_projections)(self.table().context) })
     }
 
-    /// The channel's JSON object from Discord's API (type, name, recipients with usernames).
+    /// The channel's JSON object from Discord's API (type, name, recipients
+    /// with usernames), asked as `recipients` asks.
     pub fn channel_info(self, channel: u64) -> Result<String, Status> {
-        unsafe extern "C" fn collect(context: *mut c_void, text: PcStr) {
-            // SAFETY: `context` is the String below; the host keeps `text` alive for this call.
-            let output = unsafe { &mut *context.cast::<String>() };
-            if let Ok(text) = unsafe { text.as_str() } {
-                output.push_str(text);
-            }
+        // SAFETY: the sink outlives the call.
+        written(|sink| unsafe { (self.table().channel_info)(self.table().context, channel, sink) })
+    }
+
+    /// The channel's JSON object as Discord gives it to `account`, which must
+    /// be signed in: its recipients are the others. Older hosts return
+    /// `UNSUPPORTED`.
+    pub fn channel_info_as(self, account: u64, channel: u64) -> Result<String, Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, channel_info_as) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
         }
-        let mut output = String::new();
-        let sink = TextSinkV1 {
-            context: (&raw mut output).cast(),
-            write: collect,
-        };
-        // SAFETY: the sink and its String outlive the call.
-        status_result(unsafe { (self.table().channel_info)(self.table().context, channel, &sink) })?;
-        Ok(output)
+        // SAFETY: the table holds the field; the sink outlives the call.
+        written(|sink| unsafe { (self.table().channel_info_as)(self.table().context, account, channel, sink) })
     }
 
     /// Up to 50 of a conversation's newest messages after `after` (0 for the
@@ -3087,6 +3130,20 @@ impl Messaging {
         // SAFETY: the borrowed text outlives the call.
         status_result(unsafe {
             (self.table().post)(self.table().context, channel, PcStr::from_borrowed(text))
+        })
+    }
+
+    /// Posts ciphertext to a conversation as `account`, which must be signed
+    /// in: a key or an envelope is worth nothing posted by anyone else. Older
+    /// hosts return `UNSUPPORTED`.
+    pub fn post_as(self, account: u64, channel: u64, text: &str) -> Result<(), Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, post_as) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the table holds the field; the borrowed text outlives the
+        // call.
+        status_result(unsafe {
+            (self.table().post_as)(self.table().context, account, channel, PcStr::from_borrowed(text))
         })
     }
 
@@ -3156,6 +3213,19 @@ mod tests {
     #[test]
     fn abi_version_is_major_minor_packed() {
         assert_eq!(ABI_VERSION, 0x0001_0009);
+    }
+
+    #[test]
+    fn calls_as_an_account_need_a_host_that_has_them() {
+        // Only the size is read: every call is refused before the rest is.
+        let mut raw = std::mem::MaybeUninit::<MessagingApiV1>::zeroed();
+        let table = raw.as_mut_ptr();
+        // SAFETY: the storage covers the entire table.
+        unsafe { (&raw mut (*table).struct_size).write(std::mem::offset_of!(MessagingApiV1, recipients_as) as u32) };
+        let messaging = Messaging { table };
+        assert_eq!(messaging.recipients_as(1, 2), Err(UNSUPPORTED));
+        assert_eq!(messaging.channel_info_as(1, 2), Err(UNSUPPORTED));
+        assert_eq!(messaging.post_as(1, 2, "PCEK1:x"), Err(UNSUPPORTED));
     }
 
     #[test]
@@ -3247,7 +3317,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MessagingApiV1, open_sealed), 160);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, reproject), 184);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_notification_preview), 192);
-        assert_eq!(size_of::<MessagingApiV1>(), 200);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, recipients_as), 200);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, channel_info_as), 208);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, post_as), 216);
+        assert_eq!(size_of::<MessagingApiV1>(), 224);
         assert_eq!(size_of::<TranslationApiV1>(), 40);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, hide_bar), 16);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, account), 24);

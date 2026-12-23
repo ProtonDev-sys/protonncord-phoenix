@@ -4,8 +4,11 @@
 //!
 //! Phoenix keeps every signed-in account connected, and each has its own
 //! REST client making requests at any time. The host keeps one session per
-//! account and tells which one Phoenix's window shows by what the window
-//! itself asks for (see `note`); another account's requests never change it.
+//! account and tells which one Phoenix's window shows by the client the
+//! message rows on screen are drawn with (see `drawn`), and until it knows
+//! whose that is, by what the window itself asks for (see `note`). Two
+//! accounts can be in one conversation, and switching between them there
+//! asks Discord for nothing: only the rows tell.
 //!
 //! The token is found by content, never by offset: a string within a few
 //! pointers of the request builder's client argument, shaped like a user
@@ -18,8 +21,11 @@ use crate::net;
 use protoncord_hook::memory;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex, PoisonError},
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -35,6 +41,10 @@ const RETRY: Duration = Duration::from_secs(30);
 const MOST_SESSIONS: usize = 8;
 /// The most channels whose account is remembered.
 const MOST_CHANNELS: usize = 4096;
+/// How long a window's rows must have been one client's before what is typed
+/// there says whose client it is: what was typed just before another account
+/// was switched to may be sent after it.
+const SETTLED: Duration = Duration::from_secs(1);
 const API: &str = "/api/v9";
 /// Discord's own default when the client's user agent is not found.
 const FALLBACK_AGENT: &str = "Discord-Native";
@@ -66,6 +76,17 @@ struct Store {
     scanning: bool,
     /// The account Phoenix's window shows, as `note` last learned it.
     focused: Option<u64>,
+    /// The client the chat pane's rows were last drawn with.
+    window: Option<Window>,
+    /// The account of each client rows were drawn with, once known. None
+    /// for one that was said to be two accounts': it tells nothing.
+    owners: HashMap<usize, Option<u64>>,
+    /// Clients whose account was looked for in what they hold.
+    traced: HashSet<usize>,
+    /// A client is being looked through on its own thread.
+    tracing: bool,
+    /// The account the rows were last told Phoenix's window shows.
+    viewer: Option<u64>,
     /// The accounts whose sessions the log has reported.
     announced: HashSet<u64>,
     /// Channel kinds never change, so each is fetched once.
@@ -74,25 +95,55 @@ struct Store {
     channels: HashMap<u64, u64>,
 }
 
+/// The client of the signed-in account whose window draws rows, by the
+/// address of its `ArcInner`: an identity, looked through only for which
+/// REST client it holds.
+#[derive(Clone, Copy)]
+struct Window {
+    client: usize,
+    /// The conversation whose rows it drew last.
+    channel: u64,
+    /// Since when every row has been drawn with this client.
+    since: Instant,
+}
+
 impl Store {
-    /// The session of the account Phoenix's window shows: the one that
-    /// reaches the conversation in its chat pane, else the one `note` last
-    /// saw the window ask for, else the one found last.
+    /// The session of the account Phoenix's window shows.
     fn shown(&self) -> Option<&Session> {
-        crate::chat::shown()
-            .and_then(|channel| self.channels.get(&channel))
-            .or(self.focused.as_ref())
-            .and_then(|&account| self.of_account(account))
+        self.viewing(crate::chat::shown())
+    }
+
+    /// The session of the account whose window shows `channel` in its chat
+    /// pane: the one whose rows these are, else the one that last reached
+    /// that conversation, else the one `note` last saw the window ask for,
+    /// else the one found last.
+    fn viewing(&self, channel: Option<u64>) -> Option<&Session> {
+        channel
+            .and_then(|channel| self.drawn_for(channel).or_else(|| self.channels.get(&channel).copied()))
+            .or(self.focused)
+            .and_then(|account| self.of_account(account))
             .or_else(|| self.sessions.last())
+    }
+
+    /// The account the rows of `channel` were last drawn for, if the last
+    /// rows drawn were `channel`'s and their client is known.
+    fn drawn_for(&self, channel: u64) -> Option<u64> {
+        let window = self.window.filter(|window| window.channel == channel)?;
+        self.owners.get(&window.client).copied().flatten()
     }
 
     fn of_account(&self, account: u64) -> Option<&Session> {
         self.sessions.iter().find(|session| session.account == account)
     }
 
-    /// The session of the account Phoenix's own requests about `channel`
-    /// were last made for, else the one Phoenix's window shows.
+    /// The session of the account Phoenix's window shows if `channel` is the
+    /// conversation in its chat pane, else of the one Phoenix's own requests
+    /// about it were last made for, else the one the window shows.
     fn of_channel(&self, channel: u64) -> Option<&Session> {
+        let shown = crate::chat::shown();
+        if shown == Some(channel) {
+            return self.viewing(shown);
+        }
         self.channels
             .get(&channel)
             .and_then(|&account| self.of_account(account))
@@ -112,12 +163,220 @@ impl Store {
         if self.focused.is_none() {
             self.focused = Some(account);
         }
+        // A client made since may be where one signed out was.
+        self.owners.clear();
+        self.traced.clear();
+        self.count();
     }
+
+    fn count(&self) {
+        SEVERAL.store(self.sessions.len() > 1, Ordering::Release);
+    }
+
+    /// Rows of `channel`, the conversation in the chat pane, are drawn with
+    /// the client at `client`.
+    fn drew(&mut self, client: usize, channel: u64, now: Instant) {
+        let since = self.window.filter(|window| window.client == client).map_or(now, |window| window.since);
+        self.window = Some(Window { client, channel, since });
+        self.focus_window();
+    }
+
+    /// The window shows the account its last rows were drawn for, if known,
+    /// in whatever conversation it goes on to show.
+    fn focus_window(&mut self) {
+        if let Some(account) = self.window.and_then(|window| self.drawn_for(window.channel)) {
+            self.focused = Some(account);
+        }
+    }
+
+    /// `account` made a request about each of `routes`, while the chat pane
+    /// shows `shown`.
+    fn asked(&mut self, account: u64, routes: &[(u64, bool)], shown: Option<u64>, now: Instant) {
+        if self.channels.len() >= MOST_CHANNELS {
+            self.channels.clear();
+        }
+        for &(channel, _) in routes {
+            self.channels.insert(channel, account);
+        }
+        if let Some(&(channel, _)) = routes.iter().find(|(_, typing)| *typing) {
+            self.typed(account, channel, now);
+            self.focused = Some(account);
+        } else if let Some(channel) = shown.filter(|shown| routes.iter().any(|(channel, _)| channel == shown))
+            && self.drawn_for(channel).is_none_or(|drawn| drawn == account)
+        {
+            self.focused = Some(account);
+        }
+    }
+
+    /// Learns whose the window's client is from what is typed in the
+    /// conversation it draws, once rows were drawn with two clients: only
+    /// then do they tell accounts apart. One said to be another account's
+    /// before tells nothing any more.
+    fn typed(&mut self, account: u64, channel: u64, now: Instant) {
+        let settled = |window: &Window| {
+            window.channel == channel && now.saturating_duration_since(window.since) >= SETTLED
+        };
+        let Some(window) = self.window.filter(settled) else { return };
+        match self.owners.get_mut(&window.client) {
+            Some(owner) if *owner != Some(account) => *owner = None,
+            Some(_) => {}
+            None if self.traced.len() > 1 => {
+                self.owners.insert(window.client, Some(account));
+            }
+            None => {}
+        }
+    }
+
+    /// The window's client, if its account is not known and was not looked
+    /// for yet, and the sessions it may be one of.
+    fn next_trace(&mut self) -> Option<(usize, Vec<(usize, u64)>)> {
+        if self.tracing || self.sessions.len() < 2 {
+            return None;
+        }
+        let client = self.window?.client;
+        if self.owners.contains_key(&client) || !self.traced.insert(client) {
+            return None;
+        }
+        self.tracing = true;
+        Some((client, self.sessions.iter().map(|session| (session.client, session.account)).collect()))
+    }
+
+    /// The account Phoenix's window shows, if the rows were last told
+    /// another. Nothing to tell while only one was ever signed in.
+    fn changed(&mut self) -> Option<u64> {
+        if self.viewer.is_none() && self.sessions.len() < 2 {
+            return None;
+        }
+        let account = self.shown()?.account;
+        (self.viewer.replace(account) != Some(account)).then_some(account)
+    }
+}
+
+/// Whether more than one account is signed in.
+static SEVERAL: AtomicBool = AtomicBool::new(false);
+/// What `drawn` was last given, so that the same again costs nothing.
+static DRAWN: (AtomicUsize, AtomicU64) = (AtomicUsize::new(0), AtomicU64::new(0));
+
+/// Called on Phoenix's UI thread for each row drawn in the conversation the
+/// chat pane shows, while several accounts are signed in: `client` is the
+/// `ArcInner` of the client the row is drawn with, which every account has
+/// its own of. A switch of accounts is seen here before the first row of the
+/// other account is drawn.
+pub(crate) fn drawn(client: usize, channel: u64) {
+    if DRAWN.0.load(Ordering::Relaxed) == client && DRAWN.1.load(Ordering::Relaxed) == channel {
+        return;
+    }
+    if !plausible(client) {
+        return;
+    }
+    DRAWN.0.store(client, Ordering::Relaxed);
+    DRAWN.1.store(channel, Ordering::Relaxed);
+    let mut store = store();
+    store.drew(client, channel, Instant::now());
+    trace(&mut store);
+    settle(store);
+}
+
+/// Looks for whose the window's client is, on a thread of its own.
+fn trace(store: &mut Store) {
+    let Some((client, sessions)) = store.next_trace() else { return };
+    let spawned = std::thread::Builder::new()
+        .name("protoncord-account".into())
+        .spawn(move || {
+            let found = holder(client, &sessions);
+            let mut store = self::store();
+            store.tracing = false;
+            let still = |account: &u64| {
+                store.sessions.iter().any(|session| sessions.contains(&(session.client, *account)))
+            };
+            match found.filter(still) {
+                Some(account) => {
+                    store.owners.entry(client).or_insert(Some(account));
+                    if crate::chat::shown() == store.window.map(|window| window.channel) {
+                        store.focus_window();
+                    }
+                    crate::log("session", "INFO", &format!("Phoenix's window for account {account} is known by its client"));
+                }
+                None => crate::log(
+                    "session",
+                    "WARN",
+                    "Phoenix's window does not say whose it is; what it asks Discord for does",
+                ),
+            }
+            // The window may be another account's by now.
+            trace(&mut store);
+            settle(store);
+        });
+    if spawned.is_err() {
+        store.tracing = false;
+    }
+}
+
+/// Tells the rows if Phoenix's window now shows another account than they
+/// were last told.
+fn settle(mut store: MutexGuard<'static, Store>) {
+    let Some(account) = store.changed() else { return };
+    drop(store);
+    crate::log("session", "INFO", &format!("Phoenix shows account {account}"));
+    crate::projection::account_shown(account);
+}
+
+/// The account among `clients`, REST clients and their accounts, whose REST
+/// client is the fewest pointers away from the client whose `ArcInner` is at
+/// `arc`. None if there is none near. Nothing is read but which addresses it
+/// holds.
+///
+/// How large the client is is not known, so what is read of it may run on
+/// into the next one's, which is laid out alike: of two as many pointers
+/// away, the one reached from nearer its start is its own. None if both are
+/// reached from the same place, such as a list of every client.
+fn holder(arc: usize, clients: &[(usize, u64)]) -> Option<u64> {
+    /// The client itself is larger than what it points at.
+    const ROOT: usize = 0x2000;
+    const STEPS: usize = 3;
+    // Held as an `Arc`, whose counts come first, or as a plain reference.
+    let named = |word: usize| {
+        clients.iter().find(|&&(client, _)| word == client || word + 16 == client).map(|&(_, account)| account)
+    };
+    let mut seen = HashSet::from([arc]);
+    // Each block, and where in the client the way to it starts.
+    let mut level = vec![(arc, None)];
+    let mut blocks = 0;
+    for step in 0..=STEPS {
+        let (mut found, mut next) = (BTreeSet::new(), Vec::new());
+        for (address, start) in std::mem::take(&mut level) {
+            blocks += 1;
+            if blocks > MAX_BLOCKS {
+                return None;
+            }
+            let size = if step == 0 { ROOT } else { WINDOW };
+            let parts = (0..size).step_by(WINDOW).map_while(|offset| Some((offset, block(address + offset)?)));
+            for (offset, part) in parts {
+                for (index, word) in part.chunks_exact(8).enumerate() {
+                    let word = usize::from_le_bytes(word.try_into().unwrap());
+                    if !plausible(word) {
+                        continue;
+                    }
+                    let start = start.unwrap_or(offset + index * 8);
+                    if let Some(account) = named(word) {
+                        found.insert((start, account));
+                    } else if seen.insert(word) {
+                        next.push((word, Some(start)));
+                    }
+                }
+            }
+        }
+        if let Some((nearest, account)) = found.pop_first() {
+            return found.first().is_none_or(|&(start, _)| start != nearest).then_some(account);
+        }
+        level = next;
+    }
+    None
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
-fn store() -> std::sync::MutexGuard<'static, Store> {
+fn store() -> MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -138,6 +397,7 @@ pub(crate) fn observe(client: usize) {
         }
         // Signed out, or signed in again with a new token.
         guard.sessions.remove(index);
+        guard.count();
     }
     if guard.scanning || guard.failed.get(&client).is_some_and(|at| at.elapsed() < RETRY) {
         return;
@@ -158,6 +418,8 @@ pub(crate) fn observe(client: usize) {
                 }
             }
             announce(&mut store);
+            trace(&mut store);
+            settle(store);
         });
     if spawned.is_err() {
         store().scanning = false;
@@ -167,37 +429,26 @@ pub(crate) fn observe(client: usize) {
 /// Whether more than one account is signed in, so that which one Phoenix's
 /// window shows matters.
 pub(crate) fn several() -> bool {
-    store().sessions.len() > 1
+    SEVERAL.load(Ordering::Acquire)
 }
 
 /// Notes the routes of a request `client` made: each channel it is about
-/// is one `client`'s account reaches. Only Phoenix's window asks about the
-/// conversation its chat pane shows, and only it sends typing indicators:
-/// the account such a request is made for is the one the window shows.
+/// is one `client`'s account reaches. Only Phoenix's window sends typing
+/// indicators, and it asks about the conversation its chat pane shows: the
+/// account such a request is made for is the one the window shows, unless
+/// the rows there are known to be another's.
 pub(crate) fn note(client: usize, paths: &[String]) {
     let routes: Vec<(u64, bool)> = paths.iter().filter_map(|path| channel_route(path)).collect();
     if routes.is_empty() {
         return;
     }
-    let shown = crate::chat::shown();
     let mut store = store();
     let Some(account) = store.sessions.iter().find(|session| session.client == client).map(|session| session.account)
     else {
         return;
     };
-    if store.channels.len() >= MOST_CHANNELS {
-        store.channels.clear();
-    }
-    for &(channel, _) in &routes {
-        store.channels.insert(channel, account);
-    }
-    let window = routes.iter().any(|&(channel, typing)| typing || Some(channel) == shown);
-    if window && store.focused.replace(account) != Some(account) {
-        drop(store);
-        crate::log("session", "INFO", &format!("Phoenix shows account {account}"));
-        // Rows another account could not open may be this one's.
-        crate::projection::retry_unopened();
-    }
+    store.asked(account, &routes, crate::chat::shown(), Instant::now());
+    settle(store);
 }
 
 /// The channel a request for `path` is about, and whether it is a typing
@@ -261,8 +512,9 @@ pub(crate) fn absent() -> protoncord_phoenix_api::Status {
     }
 }
 
-/// The account a request about `channel` is made as: the one Phoenix's own
-/// requests about it were last made for, else the one its window shows.
+/// The account a request about `channel` is made as: the one Phoenix's
+/// window shows if it shows `channel`, else the one Phoenix's own requests
+/// about it were last made for.
 pub(crate) fn account_for(channel: u64) -> Option<u64> {
     store().of_channel(channel).map(|session| session.account)
 }
@@ -462,11 +714,18 @@ fn base64(text: &[u8]) -> Option<Vec<u8>> {
 /// It is sent in its turn and waits out rate limits (see [`crate::pace`]);
 /// the response body is returned for any status.
 pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, Vec<u8>), String> {
+    api_as(None, method, path, body)
+}
+
+/// A Discord API call as `account`, which must be signed in, or as the one
+/// `api` makes it as.
+fn api_as(account: Option<u64>, method: &str, path: &str, body: Option<&str>) -> Result<(u32, Vec<u8>), String> {
     let (account, headers) = {
         let store = store();
-        let session = match channel_route(path) {
-            Some((channel, _)) => store.of_channel(channel),
-            None => store.shown(),
+        let session = match (account, channel_route(path)) {
+            (Some(account), _) => store.of_account(account),
+            (None, Some((channel, _))) => store.of_channel(channel),
+            (None, None) => store.shown(),
         }
         .ok_or(crate::send::SESSION_UNAVAILABLE)?;
         let mut headers = vec![(
@@ -511,7 +770,12 @@ fn strike(text: &mut Vec<u8>, secret: &[u8]) {
 
 /// A successful JSON API call.
 pub(crate) fn json(method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, String> {
-    let (status, response) = api(method, path, body)?;
+    json_as(None, method, path, body)
+}
+
+/// A successful JSON API call as `account`, or as the one `api` picks.
+pub(crate) fn json_as(account: Option<u64>, method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, String> {
+    let (status, response) = api_as(account, method, path, body)?;
     if (200..300).contains(&status) {
         Ok(response)
     } else {
@@ -519,9 +783,11 @@ pub(crate) fn json(method: &str, path: &str, body: Option<&str>) -> Result<Vec<u
     }
 }
 
-/// A DM or group DM's channel object, and its kind.
-pub(crate) fn dm_channel(channel: u64) -> Result<(u64, Value), String> {
-    let body = json("GET", &format!("/channels/{channel}"), None)?;
+/// A DM or group DM's channel object as `account` sees it, or as the one
+/// `api` picks does, and its kind. The members Discord lists in it are the
+/// others: whoever asks is not one.
+pub(crate) fn dm_channel(account: Option<u64>, channel: u64) -> Result<(u64, Value), String> {
+    let body = json_as(account, "GET", &format!("/channels/{channel}"), None)?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid channel JSON")?;
     let kind = value["type"].as_u64().ok_or("channel has no type")?;
     store().kinds.insert(channel, kind);
@@ -532,12 +798,13 @@ pub(crate) fn dm_channel(channel: u64) -> Result<(u64, Value), String> {
     }
 }
 
-/// Whether `channel` is a DM or group DM, from the cache when known.
-pub(crate) fn is_dm(channel: u64) -> Result<bool, String> {
+/// Whether `channel` is a DM or group DM, from the cache when known, else
+/// asked as `account` or the one `api` picks.
+pub(crate) fn is_dm(account: Option<u64>, channel: u64) -> Result<bool, String> {
     if let Some(&kind) = store().kinds.get(&channel) {
         return Ok(kind == DM || kind == GROUP_DM);
     }
-    match dm_channel(channel) {
+    match dm_channel(account, channel) {
         Ok(_) => Ok(true),
         Err(_) if store().kinds.contains_key(&channel) => Ok(false),
         Err(error) => Err(error),
@@ -607,9 +874,8 @@ mod tests {
         assert_eq!(channel_route("/channels/@me"), None);
     }
 
-    #[test]
-    fn every_signed_in_account_keeps_its_own_session() {
-        let session = |client, account| Session {
+    fn session(client: usize, account: u64) -> Session {
+        Session {
             client,
             slot: 0,
             delta: 0,
@@ -617,7 +883,112 @@ mod tests {
             token: Zeroizing::new(String::new()),
             agent: None,
             properties: None,
-        };
+        }
+    }
+
+    /// The account `store` takes the window showing `channel` for.
+    fn viewer(store: &Store, channel: u64) -> Option<u64> {
+        store.viewing(Some(channel)).map(|session| session.account)
+    }
+
+    #[test]
+    fn a_switch_between_two_accounts_in_one_group_is_seen_in_its_rows() {
+        const GROUP: u64 = 99;
+        let (first, second) = (0x7000, 0x8000);
+        let mut store = Store::default();
+        store.keep(session(0x10, 7));
+        store.keep(session(0x20, 8));
+        let start = Instant::now();
+        // Both opened the group; 8 did last.
+        store.asked(7, &[(GROUP, false)], Some(GROUP), start);
+        store.asked(8, &[(GROUP, false)], Some(GROUP), start);
+        assert_eq!(viewer(&store, GROUP), Some(8));
+        assert_eq!(store.changed(), Some(8));
+        // Whose client the rows are drawn with is known.
+        store.owners.extend([(first, Some(7)), (second, Some(8))]);
+        store.drew(second, GROUP, start);
+        assert_eq!(store.changed(), None);
+        // Switched to 7: nothing is asked of Discord, and the rows say so.
+        store.drew(first, GROUP, start);
+        assert_eq!(viewer(&store, GROUP), Some(7));
+        assert_eq!(store.changed(), Some(7), "the rows are told once");
+        assert_eq!(store.changed(), None);
+        // What 8's client asks about the group in the background, such as
+        // after it reconnects, does not make it the one shown.
+        store.asked(8, &[(GROUP, false)], Some(GROUP), start);
+        assert_eq!(viewer(&store, GROUP), Some(7));
+        assert_eq!(store.changed(), None);
+        // Another conversation is still judged by who reached it.
+        store.asked(8, &[(98, false)], Some(98), start);
+        assert_eq!(viewer(&store, 98), Some(8));
+    }
+
+    #[test]
+    fn typing_tells_whose_a_window_is_only_where_windows_differ() {
+        const GROUP: u64 = 99;
+        let (first, second) = (0x7000, 0x8000);
+        let mut store = Store::default();
+        store.keep(session(0x10, 7));
+        store.keep(session(0x20, 8));
+        let start = Instant::now();
+        let later = start + SETTLED;
+        store.drew(first, GROUP, start);
+        assert_eq!(store.next_trace(), Some((first, vec![(0x10, 7), (0x20, 8)])));
+        store.tracing = false;
+        assert_eq!(store.next_trace(), None, "looked through once");
+        // One client seen: it may be the same for every account.
+        store.asked(7, &[(GROUP, true)], Some(GROUP), later);
+        assert!(store.owners.is_empty());
+        store.drew(second, GROUP, later);
+        assert!(store.next_trace().is_some());
+        store.tracing = false;
+        // Typed by 7 a moment before 8 was switched to.
+        store.asked(7, &[(GROUP, true)], Some(GROUP), later);
+        assert!(store.owners.is_empty());
+        store.asked(8, &[(GROUP, true)], Some(GROUP), later + SETTLED);
+        assert_eq!(store.owners.get(&second), Some(&Some(8)));
+        assert_eq!(viewer(&store, GROUP), Some(8));
+        // Said to be another's: it tells nothing from then on, and what
+        // Discord is asked for does, as before.
+        store.asked(7, &[(GROUP, true)], Some(GROUP), later + SETTLED);
+        assert_eq!(store.owners.get(&second), Some(&None));
+        assert_eq!(viewer(&store, GROUP), Some(7));
+        store.asked(8, &[(GROUP, true)], Some(GROUP), later + SETTLED);
+        assert_eq!(viewer(&store, GROUP), Some(8));
+        // A new sign-in may have a client where another's was.
+        store.keep(session(0x30, 9));
+        assert!(store.owners.is_empty() && store.traced.is_empty());
+    }
+
+    #[test]
+    fn a_client_is_whose_rest_client_it_holds_nearest() {
+        /// `words` at an address of their own, for as long as the test runs.
+        fn holding(words: &[usize]) -> usize {
+            let mut block = vec![0usize; 0x2000 / 8].into_boxed_slice();
+            block[..words.len()].copy_from_slice(words);
+            Box::leak(block).as_ptr() as usize
+        }
+        let (rest, other) = (holding(&[1, 1]), holding(&[1, 1]));
+        // The builder is given what an `Arc` points at past its counts.
+        let clients = [(rest + 16, 7), (other + 16, 8)];
+        assert_eq!(holder(holding(&[1, 1, 5, rest]), &clients), Some(7));
+        assert_eq!(holder(holding(&[1, 1, 5, other + 16]), &clients), Some(8), "a plain reference");
+        // Held by something it holds; the list of every client is farther.
+        let client = holding(&[1, 1, holding(&[rest])]);
+        let everyone = holding(&[client, holding(&[1, 1, holding(&[other])])]);
+        assert_eq!(holder(holding(&[1, 1, holding(&[rest]), everyone]), &clients), Some(7));
+        // Read on into the next client, which is laid out alike.
+        assert_eq!(holder(holding(&[1, 1, rest, 5, 1, 1, other]), &clients), Some(7));
+        let (own, next) = (holding(&[5, other]), holding(&[5, rest]));
+        assert_eq!(holder(holding(&[1, 1, own, 5, 1, 1, next]), &clients), Some(8));
+        // As near to both, or to neither.
+        assert_eq!(holder(holding(&[1, 1, holding(&[rest, other])]), &clients), None);
+        assert_eq!(holder(holding(&[1, 1, holding(&[5])]), &clients), None);
+        assert_eq!(holder(0x1_0000_0000_0008, &clients), None, "nothing there");
+    }
+
+    #[test]
+    fn every_signed_in_account_keeps_its_own_session() {
         let mut store = Store::default();
         store.keep(session(0x10, 7));
         store.keep(session(0x20, 8));

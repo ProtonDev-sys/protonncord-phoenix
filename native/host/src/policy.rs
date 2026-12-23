@@ -102,8 +102,9 @@ pub(crate) fn try_is_protected(account: u64, channel: u64) -> Option<bool> {
 }
 
 /// Whether `channel` is protected for any account. True while the list is
-/// not known. The transport gate does not know which account a request is
-/// for, so it protects a channel any signed-in account protects.
+/// not known. The transport gate does not always know which account a request
+/// is for, so it protects a channel any signed-in account protects: one that
+/// does not encrypt there is told so by the plugin, and nothing goes out.
 pub(crate) fn channel_protected(channel: u64) -> bool {
     match &POLICY.read().unwrap_or_else(PoisonError::into_inner).state {
         State::Ready(protected) => protected.iter().any(|&(_, protected)| protected == channel),

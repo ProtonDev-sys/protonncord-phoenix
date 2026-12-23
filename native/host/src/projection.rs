@@ -1519,16 +1519,37 @@ pub(crate) fn invalidate_all() {
     drop(retired);
 }
 
-/// Lets rows that could not be opened try again at once: Phoenix now shows
-/// another account, which may open them.
-pub(crate) fn retry_unopened() {
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = cache.entries.len();
-    cache.entries.retain(|_, entry| !matches!(entry, Entry::Skip { .. }));
-    let changed = cache.entries.len() != before;
-    drop(cache);
+/// Phoenix's window now shows `account`: rows that could not be opened try
+/// again at once, since it may open them, and rows that were another
+/// account's view become its own. Each keeps what it shows until then.
+pub(crate) fn account_shown(account: u64) {
+    let changed = CACHE.lock().unwrap_or_else(PoisonError::into_inner).account_shown(account);
     if changed {
         window::refresh();
+    }
+}
+
+/// Tells the session whose window the row `this` is drawn in, while several
+/// accounts are signed in: `app_cx` holds that account's client. Only rows
+/// of the conversation in the chat pane count, not those of a search or of
+/// pinned messages.
+///
+/// # Safety
+/// `this` is the row Phoenix's renderer was given.
+unsafe fn note_window(this: Ptr, app_cx: usize, ops: MessageOps) {
+    let Some(shown) = crate::chat::shown() else { return };
+    let Some(client) = app_cx
+        .checked_add(ops.client)
+        .filter(|_| app_cx >= 0x10000)
+        .and_then(protoncord_hook::memory::read_usize)
+    else {
+        return;
+    };
+    let Some(message) = row_message(this) else { return };
+    // SAFETY: `row_message` checked the whole message is readable.
+    let channel = unsafe { message.add(message_layout().channel_id).cast::<u64>().read() };
+    if channel == shown {
+        crate::session::drawn(client, channel);
     }
 }
 
@@ -1599,9 +1620,11 @@ fn add_previews(channel: u64, message: u64, links: &[String]) {
 // Projection cache & worker pools
 
 /// A row's envelope. It names no account: the plugin opens a row with
-/// whichever account signed in here the message was sealed for, so a row
-/// projects the same whichever account Phoenix shows.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// whichever account signed in here the message was sealed for, so what a
+/// message says projects the same whichever account Phoenix shows. A
+/// projection that is one account's view (a key it trusts and another does
+/// not) says whose, and is made again for the other (`account_shown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     channel: u64,
     message: u64,
@@ -1611,6 +1634,8 @@ struct Key {
 
 struct ReadyPayload {
     generation: u64,
+    /// The account the row was projected for, if another's would differ.
+    account: Option<u64>,
     json: zeroize::Zeroizing<String>,
     /// `json` without its embeds, when it has any.
     without_embeds: Option<zeroize::Zeroizing<String>>,
@@ -1644,6 +1669,7 @@ impl ReadyPayload {
     fn copy(&self) -> Self {
         Self {
             generation: self.generation,
+            account: self.account,
             json: zeroize::Zeroizing::new(self.json.as_str().to_owned()),
             without_embeds: self.without_embeds.as_deref().map(|json| zeroize::Zeroizing::new(json.to_owned())),
             replace_attachments: self.replace_attachments,
@@ -1694,6 +1720,14 @@ enum Entry {
 }
 
 impl Entry {
+    /// The account the row was projected for, if another's would differ.
+    fn made_for(&self) -> Option<u64> {
+        match self {
+            Self::ReadyJson(payload) | Self::Ready { payload, .. } => payload.account,
+            _ => None,
+        }
+    }
+
     fn owner(&self) -> u64 {
         match *self {
             Self::Pending { generation, .. }
@@ -1713,12 +1747,38 @@ struct Cache {
     stale: HashSet<Key>,
     /// The ticket of the projection running again for each row.
     refreshing: HashMap<Key, u64>,
+    /// The account Phoenix's window shows, once several are signed in.
+    viewer: Option<u64>,
     /// When each entry was last inserted or drawn, by `clock`.
     used: HashMap<Key, u64>,
     clock: u64,
 }
 
 impl Cache {
+    /// Phoenix's window shows `account`: rows that failed are asked about
+    /// again, and those projected for another account are projected again
+    /// for this one. Whether there were any.
+    fn account_shown(&mut self, account: u64) -> bool {
+        self.viewer = Some(account);
+        let Self { entries, stale, .. } = self;
+        let before = entries.len();
+        entries.retain(|_, entry| !matches!(entry, Entry::Skip { .. }));
+        let mut changed = entries.len() != before;
+        for (key, _) in entries.iter().filter(|(_, entry)| entry.made_for().is_some_and(|made| made != account)) {
+            stale.insert(*key);
+            changed = true;
+        }
+        changed
+    }
+
+    /// A row's first projection was made for `made`, while Phoenix may have
+    /// gone on to show another account: it is then made again.
+    fn projected_for(&mut self, key: Key, made: Option<u64>) {
+        if made.is_some() && self.viewer.is_some() && made != self.viewer {
+            self.stale.insert(key);
+        }
+    }
+
     /// Forgets the rows of projector `generation`: whether there were any.
     fn revoke(&mut self, generation: u64) -> bool {
         let Self { entries, rebuild_once, .. } = self;
@@ -2173,6 +2233,16 @@ struct PluginProjection {
     /// embeds it makes.
     #[serde(default)]
     link_previews: bool,
+    /// The ID of the account whose view this is, for a row that would read
+    /// otherwise to another account signed in here.
+    #[serde(default)]
+    account: Option<String>,
+}
+
+impl PluginProjection {
+    fn made_for(&self) -> Option<u64> {
+        self.account.as_deref()?.parse().ok()
+    }
 }
 
 /// The longest text a projection may put on a row. A message's own text is
@@ -2213,6 +2283,7 @@ fn row_payload(generation: u64, key: Key, proj: &PluginProjection, embeds: &[Val
     };
     ReadyPayload {
         generation,
+        account: proj.made_for(),
         json: json(embeds),
         // Phoenix may not parse an embed from Discord: the row is then
         // drawn without its previews rather than not at all.
@@ -2367,6 +2438,9 @@ fn process_job(job: Job) {
         crate::reveal::set_projected(generation, &job.envelope, &proj.text);
     }
     cache.insert(key, entry);
+    if !job.refresh {
+        cache.projected_for(key, proj.made_for());
+    }
     READY.notify_all();
     if let Some(urls) = missing {
         // Queued with the entry in place, so the row it adds them to is
@@ -2859,6 +2933,7 @@ pub(crate) unsafe fn rebuild_with_text(
 ) -> Option<RebuiltRow> {
     let payload = ReadyPayload {
         generation: 0,
+        account: None,
         json: zeroize::Zeroizing::new(build_synthetic_message_json(channel, message, author, text, &[], &[])),
         without_embeds: None,
         // The synthetic message has none: swapping its lists in leaves the
@@ -3074,6 +3149,7 @@ unsafe fn prepare_row(
                     unreachable!("the entry was just seen");
                 };
                 let ticket = cache.begin(key, generation);
+                let viewer = cache.viewer;
                 drop(cache);
                 let made = if payload.generation == generation {
                     unsafe { materialize(ops, msg, row_ctx, app_cx, &payload) }
@@ -3096,6 +3172,10 @@ unsafe fn prepare_row(
                 // SAFETY: `msg` is the data of the row's live `Arc<Message>`.
                 let pin = unsafe { Source::take(msg) };
                 let built = vec![Built { source: msg_orig, pin, arc_msg, arc_prep, drawn: Instant::now() }];
+                if cache.viewer != viewer {
+                    // Another account was switched to while it was built.
+                    cache.projected_for(key, payload.account);
+                }
                 cache.insert(key, Entry::Ready { payload, built });
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
@@ -3183,6 +3263,13 @@ unsafe extern "C" fn row_detour(
     i: Ptr,
 ) -> Ptr {
     let hooks = HOOKS.get().expect("row hooks installed");
+    if crate::session::several()
+        && let Some(ops) = hooks.ops
+    {
+        // Before anything is asked of the row: what it shows may be this
+        // account's own view.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { note_window(this, f, ops) }));
+    }
     let trans_force = crate::translation::should_force_row(this)
         || crate::blocked_messages::should_force_row(this)
         || crate::render::should_force_row(this)
@@ -3794,6 +3881,39 @@ mod tests {
         // Asked once: drawing it again starts nothing more.
         cache.refresh_if_stale(key(3), 1, b"PCEM3:x");
         assert_eq!(cache.refreshing.get(&key(3)), Some(&ticket));
+    }
+
+    #[test]
+    fn a_row_that_is_one_accounts_view_is_made_again_for_another() {
+        let json = |account: &str| format!(r#"{{"text":"k","row_only":true{account}}}"#);
+        let entry = |raw: &str| {
+            Entry::ReadyJson(row_payload(1, key(1), &parse_projection(raw).unwrap(), &[]))
+        };
+        let mut cache = Cache::default();
+        cache.insert(key(1), entry(&json(r#","account":"7""#)));
+        cache.insert(key(2), entry(&json("")));
+        cache.insert(key(3), Entry::Skip { generation: 1, until: Instant::now() + RETRY_SKIP_TTL });
+        cache.insert(key(4), entry(&json(r#","account":"8""#)));
+        // Account 8 is switched to: its own view stays, and so does what
+        // reads the same to both.
+        assert!(cache.account_shown(8));
+        assert_eq!(cache.stale, HashSet::from([key(1)]));
+        assert!(!cache.entries.contains_key(&key(3)), "a row nobody could open is asked about again");
+        assert_eq!(cache.entries.len(), 3, "each keeps what it shows meanwhile");
+        cache.refresh_if_stale(key(1), 1, b"PCEK1:x");
+        assert!(cache.refreshing.contains_key(&key(1)));
+        // Made for 7 while 8 was being switched to.
+        cache.projected_for(key(5), Some(7));
+        cache.projected_for(key(6), Some(8));
+        cache.projected_for(key(2), None);
+        assert_eq!(cache.stale, HashSet::from([key(5)]));
+        // Back to 7: only 8's view is made again.
+        cache.stale.clear();
+        assert!(cache.account_shown(7));
+        assert_eq!(cache.stale, HashSet::from([key(4)]));
+        // Previews added to a row keep whose view it is.
+        let Some(Entry::ReadyJson(payload)) = cache.entries.get(&key(4)) else { panic!("kept") };
+        assert_eq!(payload.with_embeds(&[serde_json::json!({})]).unwrap().account, Some(8));
     }
 
     #[test]

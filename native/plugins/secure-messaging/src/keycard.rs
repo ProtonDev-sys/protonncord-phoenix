@@ -7,7 +7,7 @@
 use crate::{
     Shared, pcem,
     state::{KeyStatus, State},
-    verify_id,
+    verify_id, viewed_by,
 };
 use std::{collections::{BTreeMap, VecDeque}, sync::PoisonError};
 
@@ -20,6 +20,9 @@ pub(crate) fn posted_at(message: u64) -> u64 {
 }
 
 struct Announced {
+    /// The account it was drawn for: which keys are to be verified, and
+    /// what became of trying, is each account's own.
+    user: u64,
     channel: u64,
     message: u64,
     peer: String,
@@ -35,8 +38,9 @@ struct Announced {
 pub(crate) struct Announcements(VecDeque<Announced>);
 
 impl Announcements {
-    fn remember(&mut self, channel: u64, message: u64, peer: &str, tag: &str, text: &str) {
-        if let Some(known) = self.0.iter_mut().find(|row| row.channel == channel && row.message == message) {
+    fn remember(&mut self, user: u64, channel: u64, message: u64, peer: &str, tag: &str, text: &str) {
+        let same = |row: &&mut Announced| row.user == user && row.channel == channel && row.message == message;
+        if let Some(known) = self.0.iter_mut().find(same) {
             if known.text != text {
                 // An edited announcement: what failed before was another key.
                 known.text = text.to_owned();
@@ -46,6 +50,7 @@ impl Announcements {
             return;
         }
         self.0.push_back(Announced {
+            user,
             channel,
             message,
             peer: peer.to_owned(),
@@ -59,23 +64,23 @@ impl Announcements {
     }
 
     /// The newest row in `channel` announcing `peer`'s key that starts
-    /// with `tag`: its message and text.
-    pub(crate) fn find(&self, channel: u64, peer: &str, tag: &str) -> Option<(u64, String)> {
-        self.row(channel, peer, tag).map(|row| (row.message, row.text.clone()))
+    /// with `tag`, as drawn for `user`: its message and text.
+    pub(crate) fn find(&self, user: u64, channel: u64, peer: &str, tag: &str) -> Option<(u64, String)> {
+        self.row(user, channel, peer, tag).map(|row| (row.message, row.text.clone()))
     }
 
-    fn row(&self, channel: u64, peer: &str, tag: &str) -> Option<&Announced> {
+    fn row(&self, user: u64, channel: u64, peer: &str, tag: &str) -> Option<&Announced> {
         self.0
             .iter()
-            .filter(|row| row.channel == channel && row.peer == peer && row.tag == tag)
+            .filter(|row| row.user == user && row.channel == channel && row.peer == peer && row.tag == tag)
             .max_by_key(|row| row.message)
     }
 
     /// The last key each person announced in `channel`, among the rows
-    /// drawn: its owner, message and text.
-    fn latest(&self, channel: u64) -> Vec<(String, u64, String)> {
+    /// drawn for `user`: its owner, message and text.
+    fn latest(&self, user: u64, channel: u64) -> Vec<(String, u64, String)> {
         let mut latest: BTreeMap<&str, &Announced> = BTreeMap::new();
-        for row in self.0.iter().filter(|row| row.channel == channel) {
+        for row in self.0.iter().filter(|row| row.user == user && row.channel == channel) {
             let newest = latest.entry(&row.peer).or_insert(row);
             if row.message > newest.message {
                 *newest = row;
@@ -86,9 +91,10 @@ impl Announcements {
 
     /// Notes on the row that announced the key why trusting it failed, or
     /// clears the note. The row's message, if there is one.
-    pub(crate) fn note(&mut self, channel: u64, peer: &str, tag: &str, note: Option<&str>) -> Option<u64> {
-        let message = self.row(channel, peer, tag)?.message;
-        let row = self.0.iter_mut().find(|row| row.channel == channel && row.message == message)?;
+    pub(crate) fn note(&mut self, user: u64, channel: u64, peer: &str, tag: &str, note: Option<&str>) -> Option<u64> {
+        let message = self.row(user, channel, peer, tag)?.message;
+        let same = |row: &&mut Announced| row.user == user && row.channel == channel && row.message == message;
+        let row = self.0.iter_mut().find(same)?;
         if row.note.as_deref() == note {
             return None;
         }
@@ -96,10 +102,10 @@ impl Announcements {
         Some(message)
     }
 
-    fn note_of(&self, channel: u64, message: u64) -> Option<String> {
+    fn note_of(&self, user: u64, channel: u64, message: u64) -> Option<String> {
         self.0
             .iter()
-            .find(|row| row.channel == channel && row.message == message)
+            .find(|row| row.user == user && row.channel == channel && row.message == message)
             .and_then(|row| row.note.clone())
     }
 
@@ -186,9 +192,17 @@ impl crate::Account {
 }
 
 impl Shared {
-    /// The card a key announcement's row shows.
-    pub(crate) fn project_announcement(&self, channel: u64, message: u64, author_id: u64, text: &str) -> Option<String> {
-        let user = self.user().ok()?;
+    /// The card a key announcement's row shows to `user`. Every account sees
+    /// its own: a key one of them trusts another may yet have to verify, and
+    /// one's own key is a peer's to the other.
+    pub(crate) fn project_announcement(
+        &self,
+        user: u64,
+        channel: u64,
+        message: u64,
+        author_id: u64,
+        text: &str,
+    ) -> Option<String> {
         let author = author_id.to_string();
         let Ok((identity, announced_at)) = pcem::verify_announcement(text, &author) else {
             return Some(card_json(&Card { text: INVALID.to_owned(), item: None, tone: Some("danger") }, None));
@@ -198,7 +212,7 @@ impl Shared {
         if author_id == user {
             let current = state.identity.public(&author).ok()?;
             let card = own_card(current.fingerprint == identity.fingerprint, &fingerprint);
-            return Some(card_json(&card, None));
+            return Some(viewed_by(card_json(&card, None), user));
         }
         let posted = posted_at(message);
         let mut status = state.key_status(&author, &identity.fingerprint, posted);
@@ -206,7 +220,7 @@ impl Shared {
             // Serialize a newly observed replacement with sealing. Never
             // show a changed card while still allowing the old key to send.
             let mut slot = self.lock();
-            let account = slot.as_mut().filter(|account| account.user == user)?;
+            let account = self.open(&mut slot, user).ok()?;
             let changed = account.observe_replacement(&identity, announced_at, posted);
             status = account.state.key_status(&author, &identity.fingerprint, posted);
             drop(slot);
@@ -225,26 +239,26 @@ impl Shared {
         let note = if status == KeyStatus::Verified {
             None
         } else {
-            announced.remember(channel, message, &author, &tag, text);
-            announced.note_of(channel, message)
+            announced.remember(user, channel, message, &author, &tag, text);
+            announced.note_of(user, channel, message)
         };
         drop(announced);
         let card = peer_card(status, &fingerprint, note.as_deref());
-        Some(card_json(&card, Some(id)))
+        Some(viewed_by(card_json(&card, Some(id)), user))
     }
 
     /// Lets the keys on the cards drawn in `channel` be verified in its lock
     /// menu as it opens, however long ago they were posted: the menu's own
     /// look at the conversation is only at its latest messages.
     pub(crate) fn observe_announced(&self, user: u64, channel: u64) {
-        let rows = self.announced.lock().unwrap_or_else(PoisonError::into_inner).latest(channel);
+        let rows = self.announced.lock().unwrap_or_else(PoisonError::into_inner).latest(user, channel);
         self.observe_announced_key(user, rows);
     }
 
     /// Takes note of announcements, each its author, message and text.
     fn observe_announced_key(&self, user: u64, rows: Vec<(String, u64, String)>) {
         let mut slot = self.lock();
-        let Some(account) = slot.as_mut().filter(|account| account.user == user) else { return };
+        let Ok(account) = self.open(&mut slot, user) else { return };
         let mut next = account.state.clone();
         let mut changed = false;
         for (peer, message, text) in rows {
@@ -332,18 +346,46 @@ mod tests {
     #[test]
     fn a_failed_trust_is_noted_on_the_row_that_announced_it() {
         let mut rows = Announcements::default();
-        rows.remember(5, 100, "2", "tag", "PCEK1:a");
-        rows.remember(5, 200, "2", "tag", "PCEK1:a");
-        assert_eq!(rows.find(5, "2", "tag"), Some((200, "PCEK1:a".to_owned())), "the newest row");
-        assert_eq!(rows.latest(5), [("2".to_owned(), 200, "PCEK1:a".to_owned())]);
-        assert!(rows.latest(6).is_empty());
-        assert_eq!(rows.note(5, "2", "tag", Some("no")), Some(200));
-        assert_eq!(rows.note(5, "2", "tag", Some("no")), None, "already shown");
-        assert_eq!(rows.note_of(5, 200).as_deref(), Some("no"));
+        rows.remember(1, 5, 100, "2", "tag", "PCEK1:a");
+        rows.remember(1, 5, 200, "2", "tag", "PCEK1:a");
+        assert_eq!(rows.find(1, 5, "2", "tag"), Some((200, "PCEK1:a".to_owned())), "the newest row");
+        assert_eq!(rows.latest(1, 5), [("2".to_owned(), 200, "PCEK1:a".to_owned())]);
+        assert!(rows.latest(1, 6).is_empty());
+        assert_eq!(rows.note(1, 5, "2", "tag", Some("no")), Some(200));
+        assert_eq!(rows.note(1, 5, "2", "tag", Some("no")), None, "already shown");
+        assert_eq!(rows.note_of(1, 5, 200).as_deref(), Some("no"));
         assert!(peer_card(KeyStatus::Unverified, "AB", Some("no")).text.ends_with("⚠️ no"));
-        rows.remember(5, 200, "2", "other", "PCEK1:b");
-        assert_eq!(rows.note_of(5, 200), None, "an edit clears it");
-        assert_eq!(rows.find(6, "2", "tag"), None, "another channel");
+        rows.remember(1, 5, 200, "2", "other", "PCEK1:b");
+        assert_eq!(rows.note_of(1, 5, 200), None, "an edit clears it");
+        assert_eq!(rows.find(1, 6, "2", "tag"), None, "another channel");
+    }
+
+    #[test]
+    fn two_accounts_in_one_conversation_keep_their_own_announcements() {
+        let mut rows = Announcements::default();
+        // Accounts 1 and 2 are both there: each has the other's key to
+        // verify, and 3's.
+        rows.remember(1, 5, 100, "3", "tag", "PCEK1:c");
+        rows.remember(2, 5, 100, "3", "tag", "PCEK1:c");
+        rows.remember(2, 5, 200, "1", "one", "PCEK1:a");
+        assert_eq!(rows.note(1, 5, "3", "tag", Some("no")), Some(100));
+        assert_eq!(rows.note_of(2, 5, 100), None, "what failed for one account is not said to the other");
+        assert_eq!(rows.find(1, 5, "1", "one"), None, "no account verifies its own key");
+        assert_eq!(rows.latest(1, 5).len(), 1);
+        assert_eq!(rows.latest(2, 5).len(), 2);
+    }
+
+    #[test]
+    fn a_card_says_whose_view_it_is() {
+        let view = |card: &Card, user| -> serde_json::Value {
+            serde_json::from_str(&viewed_by(card_json(card, None), user)).unwrap()
+        };
+        // The same announcement, to the account that posted it and to the
+        // other one signed in here.
+        let (own, peer) = (view(&own_card(true, "AB"), 1), view(&peer_card(KeyStatus::Unverified, "AB", None), 2));
+        assert_eq!((own["account"].as_str(), peer["account"].as_str()), (Some("1"), Some("2")));
+        assert_ne!(own["text"], peer["text"]);
+        assert_eq!(own["row_only"], true);
     }
 
     #[test]
