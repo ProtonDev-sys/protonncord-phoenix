@@ -7,7 +7,10 @@ pub mod authors;
 pub mod commands;
 pub mod render;
 pub mod header;
+pub mod invites;
+pub mod kept;
 pub mod member_list;
+pub mod people;
 pub mod lzutf8;
 pub mod presence;
 pub mod sounds;
@@ -298,6 +301,23 @@ pub fn one_line(text: &str, most: usize) -> String {
     cut
 }
 
+/// `text` as Discord's markdown draws it as it is written: its markup
+/// escaped, its control characters gone, and cut after `most` characters.
+pub fn plain(text: &str, most: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (count, letter) in text.chars().filter(|letter| !letter.is_control()).enumerate() {
+        if count == most {
+            out.push('\u{2026}');
+            break;
+        }
+        if "\\*_~`|[]()<>#-:".contains(letter) {
+            out.push('\\');
+        }
+        out.push(letter);
+    }
+    out
+}
+
 /// IDs written in a line of text, separated by commas or spaces.
 pub fn ids(text: &str) -> std::collections::HashSet<u64> {
     text.split([',', ' ', '\n']).filter_map(|id| id.trim().parse().ok()).collect()
@@ -380,6 +400,13 @@ mod tests {
         assert_eq!(one_line(&"a".repeat(20), 10).chars().count(), 11);
         assert_eq!(ids("1, 2,x\n3"), std::collections::HashSet::from([1, 2, 3]));
         assert_eq!(user_name(&serde_json::json!({"username": "ann", "global_name": null})), Some("ann"));
+    }
+
+    #[test]
+    fn markup_is_written_out() {
+        assert_eq!(plain("a *b*\n[c](d)", 20), "a \\*b\\*\\[c\\]\\(d\\)");
+        assert_eq!(plain("abcdef", 3), "abc\u{2026}");
+        assert_eq!(plain("abc", 3), "abc");
     }
 
     #[test]

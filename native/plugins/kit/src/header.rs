@@ -90,6 +90,26 @@ pub(crate) fn id(value: &Value) -> u64 {
     }
 }
 
+/// The ID of a message's author, found without reading the rest of what a
+/// decorator was given: most plugins care for few authors. `None` where it
+/// has to be read to be sure.
+pub fn author_id(json: &str) -> Option<u64> {
+    const AUTHOR: &str = r#""author":{"#;
+    const ID: &str = r#""id":""#;
+    // Neither can be in somebody's text, where a quote has a backslash.
+    let author = &json[json.find(AUTHOR)? + AUTHOR.len()..];
+    let (before, id) = author.split_once(ID)?;
+    if before.contains('{') {
+        return None;
+    }
+    id.split_once('"')?.0.parse().ok()
+}
+
+/// The ID of a message's author, for a plugin that needs no more of it.
+pub fn author_of(json: &str) -> Option<u64> {
+    author_id(json).or_else(|| headed(json).map(|line| line.message.author.id)).filter(|&author| author != 0)
+}
+
 /// The message a decorator was given.
 pub fn headed(json: &str) -> Option<Headed> {
     let value: Value = serde_json::from_str(json).ok()?;
@@ -274,6 +294,19 @@ mod tests {
         assert_eq!((headed.webhook, headed.utc_offset, headed.color), (0, 60, Some(0xff8000)));
         assert!(!headed.owner);
         assert_eq!((headed.roles, headed.permissions), (None, None));
+    }
+
+    #[test]
+    fn an_authors_id_is_found_without_reading_the_rest() {
+        assert_eq!(author_id(HEADED), Some(56));
+        let host = serde_json::json!({
+            "content": "\"author\":{\"id\":\"9\"}", "id": "1",
+            "author": {"username": "\"id\":\"8\"", "id": "7", "bot": false},
+        });
+        assert_eq!(author_id(&host.to_string()), Some(7));
+        for unsure in ["", r#"{"author":{"username":"x"}}"#, r#"{"author":{"badge":{"id":"3"},"id":"7"}}"#, r#"{"author":{"id":"x"}}"#] {
+            assert_eq!(author_id(unsure), None, "{unsure}");
+        }
     }
 
     #[test]
