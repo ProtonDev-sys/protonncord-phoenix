@@ -87,7 +87,7 @@ use protoncord_phoenix_api::{
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
-    outside::{Options, Sandbox},
+    outside::{LIFECYCLE_LIMIT, Options, Sandbox},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1387,6 +1387,7 @@ fn load_library_sync(code: &Code) -> io::Result<HMODULE> {
         environment: &code.environment,
         ui_thread: code.ui_thread,
         memory: PLUGIN_MEMORY,
+        patience: LIFECYCLE_LIMIT,
         on_exit: Box::new(|| {
             if let Some(signal) = RECONCILE.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                 signal.trigger();
@@ -4774,6 +4775,11 @@ mod tests {
 
     static HARNESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    /// How long a manager waits for a plugin that hangs in these tests: long
+    /// enough that the one beside it, which does not, is done in time on a
+    /// busy machine.
+    const STALL: Duration = Duration::from_secs(2);
+
     struct TestHarness {
         root: PathBuf,
         context: Option<RawBox<PluginContext>>,
@@ -6287,7 +6293,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let owner = thread::spawn(move || {
             let mut manager = Manager::new(paths, null_mut(), logger);
-            manager.lifecycle_timeout = Duration::from_millis(80);
+            manager.lifecycle_timeout = STALL;
             manager.loaded.push(loaded_hung);
             manager.loaded.push(loaded_good);
             if owner_signal.wait_next() {
@@ -6304,7 +6310,7 @@ mod tests {
         // Additional triggers while hung must return immediately without blocking.
         let trigger_start = Instant::now();
         signal.trigger();
-        assert!(trigger_start.elapsed() < Duration::from_millis(30));
+        assert!(trigger_start.elapsed() < STALL / 2);
 
         let (reports, pinned_hung, loaded_empty) =
             done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -6621,7 +6627,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         let loaded_b = make_fake_loaded("hung.b", &dir_b, &root, &paths, &logger, &DESC_B);
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         // Unload B first (which hangs and times out), then unload A.
         manager.loaded.push(loaded_b);
         manager.loaded.push(loaded_a);
@@ -6899,7 +6905,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
             make_fake_loaded("tls.good", &dir_good, &root, &paths, &logger, &GOOD_DESC);
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.loaded.push(loaded_stall);
         manager.loaded.push(loaded_good);
 
@@ -7384,7 +7390,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         loaded_second.module = 0x5678usize as HMODULE;
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.load_library_fn = counting_load;
         manager.unload_module_fn = blocking_unload;
         manager.loaded.push(loaded_stall);
@@ -7525,7 +7531,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         fs::write(dir.join("r.dll"), b"fake").unwrap();
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.load_library_fn = fake_load_ok;
         manager.resolve_query_fn = blocking_resolve_query;
 

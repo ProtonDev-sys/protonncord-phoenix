@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 /// How long a plugin may take over a lifecycle call before it is ended.
 /// Shorter than the plugin manager's own patience, so the manager never
 /// gives up on a process that is still running.
-const LIFECYCLE_LIMIT: Duration = Duration::from_millis(4500);
+pub const LIFECYCLE_LIMIT: Duration = Duration::from_millis(4500);
 /// How long a plugin may keep Phoenix's UI thread waiting before it is
 /// ended: a plugin that hangs must not hang Discord.
 const UI_LIMIT: Duration = Duration::from_secs(3);
@@ -87,6 +87,8 @@ pub struct Options<'a> {
     pub ui_thread: u32,
     /// The most memory the plugin may use, in bytes.
     pub memory: usize,
+    /// How long it may take over a lifecycle call: [`LIFECYCLE_LIMIT`].
+    pub patience: Duration,
     /// Called once, from another thread, when the process has ended.
     pub on_exit: Box<dyn Fn() + Send + Sync>,
 }
@@ -136,6 +138,7 @@ struct Inner {
     /// How many tasks and timers it has running or waiting.
     tasks: AtomicUsize,
     ui_thread: u32,
+    patience: Duration,
     on_exit: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -2652,7 +2655,7 @@ unsafe fn sandbox_of(instance: *mut c_void) -> Option<Arc<Inner>> {
 
 fn lifecycle(sandbox: &Arc<Inner>, method: u16) -> Status {
     sandbox
-        .ask(method, Some(LIFECYCLE_LIMIT), |_| {})
+        .ask(method, Some(sandbox.patience), |_| {})
         .ok()
         .and_then(|reply| Reader::new(&reply).i32().ok())
         .unwrap_or(ERROR)
@@ -2789,6 +2792,7 @@ impl Sandbox {
             links: AtomicUsize::new(0),
             tasks: AtomicUsize::new(0),
             ui_thread: options.ui_thread,
+            patience: options.patience,
             on_exit: options.on_exit,
         });
         // Hands out a link to each of the plugin's threads that asks, and
@@ -2816,7 +2820,7 @@ impl Sandbox {
             .map_err(|error| failed("no thread for it", &error))?;
 
         let loaded = sandbox
-            .ask(plugin::LOAD, Some(LIFECYCLE_LIMIT), |request| {
+            .ask(plugin::LOAD, Some(options.patience), |request| {
                 request.str(&options.library.to_string_lossy());
             })
             .map_err(|_| "its process ended before it loaded".to_string())?;
@@ -2840,7 +2844,7 @@ impl Sandbox {
         }
         let reply = self
             .0
-            .ask(plugin::QUERY, Some(LIFECYCLE_LIMIT), |request| {
+            .ask(plugin::QUERY, Some(self.0.patience), |request| {
                 request.u32(host_abi);
             })
             .map_err(|_| self.exit_reason().unwrap_or_else(|| "its process ended".into()))?;
