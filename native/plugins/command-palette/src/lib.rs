@@ -18,7 +18,6 @@ const TITLE: &str = "CommandPalette";
 const DESCRIPTION: &str = "Search and run actions from a palette over Phoenix's window.";
 const OPTIONS: &[Opt] = &[
     Opt::text("keys", "Shortcut", "", "Ctrl+Shift+P"),
-    Opt::switch("themes", "Themes", "", true),
 ];
 
 /// The actions on the open channel, by ID, with their titles.
@@ -38,13 +37,17 @@ fn link(guild: u64, channel: u64) -> String {
     }
 }
 
-/// The themes as entries, `t:<id>` each, from `Theme::read`.
+/// The themes that can be used as entries, `t:<id>` each, from
+/// `Theme::read`.
 fn themes(report: &str) -> Vec<Entry> {
     let report: Value = serde_json::from_str(report).unwrap_or(Value::Null);
     let active = report["active"].as_str();
     let mut entries = vec![Entry::new("t:", "Theme: Discord's own", if active.is_none() { "In use" } else { "Theme" })];
     for theme in report["themes"].as_array().into_iter().flatten() {
         let (Some(id), Some(name)) = (theme["id"].as_str(), theme["name"].as_str()) else { continue };
+        if theme["usable"].as_bool() == Some(false) {
+            continue;
+        }
         entries.push(Entry::new(format!("t:{id}"), format!("Theme: {name}"), if active == Some(id) { "In use" } else { "Theme" }));
     }
     entries
@@ -63,9 +66,7 @@ impl Shared {
         if open.is_some() {
             entries.extend(ACTIONS.iter().map(|(id, title)| Entry::new(*id, *title, "This channel")));
         }
-        if self.options.on("themes")
-            && let Ok(report) = self.host.theme().and_then(|theme| theme.read())
-        {
+        if let Ok(report) = self.host.theme().and_then(|theme| theme.read()) {
             entries.extend(themes(&report));
         }
         entries
@@ -195,7 +196,7 @@ mod tests {
 
     #[test]
     fn themes_are_listed_with_the_one_in_use() {
-        let entries = themes(r#"{"active":"orchid","themes":[{"id":"orchid","name":"Orchid"},{"id":"moss","name":"Moss"}]}"#);
+        let entries = themes(r#"{"active":"orchid","themes":[{"id":"orchid","name":"Orchid"},{"id":"moss","name":"Moss","usable":true},{"id":"bad","name":"Bad","usable":false}]}"#);
         let titles: Vec<(&str, &str)> = entries.iter().map(|entry| (entry.title.as_str(), entry.detail.as_str())).collect();
         assert_eq!(titles, [("Theme: Discord's own", "Theme"), ("Theme: Orchid", "In use"), ("Theme: Moss", "Theme")]);
         assert_eq!(entries[1].id, "t:orchid");

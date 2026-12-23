@@ -229,6 +229,10 @@ impl View<'_> {
             named => format!("{} blocks", named.name()),
         };
         rows.push(Row::Switch { id: "lang.on".into(), title, subtitle: String::new(), checked: setup.on });
+        // How blocks that are left alone are typed in changes nothing.
+        if !setup.on {
+            return rows;
+        }
         if picked != Language::Other {
             rows.push(field("lang.words".into(), "Names after ```", "", &setup.words.join(" "), picked.default_words()));
         }
@@ -550,6 +554,25 @@ mod tests {
             }
             self.rows().iter().map(of).skip_while(|row| !row.starts_with("# ") || row == "# Code blocks").collect()
         }
+    }
+
+    #[test]
+    fn blocks_that_are_left_alone_have_nothing_to_set() {
+        let mut stage = Stage::default();
+        let ids = |stage: &Stage| -> Vec<String> {
+            stage
+                .rows()
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Choice { id, .. } | Row::Switch { id, .. } | Row::Field { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .filter(|id| id.starts_with("lang"))
+                .collect()
+        };
+        assert_eq!(ids(&stage), ["lang", "lang.on", "lang.words", "lang.width", "lang.end"]);
+        stage.config.setup_mut(Language::Luau).on = false;
+        assert_eq!(ids(&stage), ["lang", "lang.on"]);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! "#general | Server - ProtonnCord".
 
 use protoncord_phoenix_api::{
-    Client, Host, PcStr, Plugin, Status, TWEAK_TITLE, UNSUPPORTED, export_plugin,
+    Client, Host, PcStr, Plugin, Status, TWEAK_TITLE, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
@@ -22,11 +22,7 @@ impl Title {
         let name = self.options.text("name");
         let result =
             if name.trim().is_empty() { self.client.clear(TWEAK_TITLE) } else { self.client.set(TWEAK_TITLE, &name) };
-        match result {
-            Err(UNSUPPORTED) => self.options.set_notice("This Phoenix build cannot change the window title."),
-            Err(_) => self.options.set_notice("Could not change the window title."),
-            Ok(()) => {}
-        }
+        self.options.set_notice(if result.is_ok() { "" } else { "Could not change the window title." });
         result
     }
 }
@@ -41,11 +37,7 @@ impl Plugin for Title {
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED) => Ok(()),
-            result => result,
-        }
+        self.apply()
     }
 }
 

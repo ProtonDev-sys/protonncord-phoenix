@@ -4,7 +4,7 @@
 //! app links; the plugin chooses the apps.
 
 use protoncord_phoenix_api::{
-    Client, Host, PcStr, Plugin, Status, TWEAK_OPEN_IN_APP, UNSUPPORTED, export_plugin,
+    Client, Host, PcStr, Plugin, Status, TWEAK_OPEN_IN_APP, export_plugin,
     options::{Opt, Options},
 };
 use std::ffi::c_void;
@@ -47,11 +47,7 @@ impl OpenInApp {
             Some(apps) => self.client.set(TWEAK_OPEN_IN_APP, &apps),
             None => self.client.clear(TWEAK_OPEN_IN_APP),
         };
-        self.options.set_notice(match result {
-            Err(UNSUPPORTED) => "This Phoenix build cannot open links in apps.",
-            Err(_) => "Could not change how links open.",
-            Ok(()) => "",
-        });
+        self.options.set_notice(if result.is_ok() { "" } else { "Could not change how links open." });
         result
     }
 }
@@ -66,11 +62,7 @@ impl Plugin for OpenInApp {
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
-        match self.apply() {
-            // Said on the page; the plugin stays on.
-            Err(UNSUPPORTED) => Ok(()),
-            result => result,
-        }
+        self.apply()
     }
 }
 

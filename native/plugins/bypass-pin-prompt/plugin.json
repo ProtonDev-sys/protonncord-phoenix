@@ -6,7 +6,7 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["menus", "actions", "settings", "storage"],
+  "capabilities": ["menus", "actions", "settings"],
   "permissions": { "discord": ["interface"], "messages": ["manage"] },
   "description": "Pins and unpins messages without asking first.",
   "authors": ["ProtonnCord"],
