@@ -27,7 +27,7 @@ use protoncord_phoenix_api::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
@@ -843,6 +843,8 @@ struct Directory {
 struct Relationship {
     /// Discord's type: 1 friend, 2 blocked, 3 incoming request, 4 outgoing.
     kind: i64,
+    /// Whether the account ignores them.
+    ignored: bool,
     /// The nickname the account gave them.
     nickname: Option<String>,
     /// When it began, as Discord gives it (ISO 8601).
@@ -1010,7 +1012,8 @@ impl Directory {
         if user != 0 {
             let nickname = relationship["nickname"].as_str().filter(|name| !name.is_empty()).map(str::to_owned);
             let since = relationship["since"].as_str().filter(|since| !since.is_empty()).map(str::to_owned);
-            self.relationships.insert(user, Relationship { kind: relationship["type"].as_i64().unwrap_or(0), nickname, since });
+            let ignored = relationship["user_ignored"].as_bool() == Some(true);
+            self.relationships.insert(user, Relationship { kind: relationship["type"].as_i64().unwrap_or(0), ignored, nickname, since });
         }
     }
 
@@ -1127,6 +1130,73 @@ pub(crate) fn people() -> Vec<(u64, String)> {
     let written_to = directory.channels.values().filter(|channel| channel.kind == DM).flat_map(|channel| channel.recipients.iter().copied());
     let users: std::collections::BTreeSet<u64> = friends.chain(written_to).collect();
     users.into_iter().map(|user| (user, directory.user_name(user))).collect()
+}
+
+/// Everyone the account blocked or ignored, by ID and name.
+pub(crate) fn blocked() -> Vec<(u64, String)> {
+    const BLOCKED: i64 = 2;
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    let blocked = directory.relationships.iter().filter(|(_, relationship)| relationship.kind == BLOCKED || relationship.ignored);
+    blocked.map(|(&user, _)| (user, directory.user_name(user))).collect()
+}
+
+/// The most names asked of Discord one at a time while Phoenix runs.
+const MOST_ASKED: usize = 200;
+
+/// The names asked for one at a time: every one there has been, and those
+/// still to be asked, each with whether it may be a person and whether it
+/// may be a conversation.
+#[derive(Default)]
+struct Asked {
+    ever: HashSet<u64>,
+    waiting: Vec<(u64, bool, bool)>,
+    working: bool,
+}
+
+static ASKED: std::sync::LazyLock<Mutex<Asked>> = std::sync::LazyLock::new(Default::default);
+
+/// Asks Discord once what the person or conversation `id` is called, which
+/// nothing Phoenix was sent has said, and calls `known` once it is known.
+pub(crate) fn ask_name(id: u64, person: bool, conversation: bool, known: fn()) {
+    if !(person || conversation) || crate::session::account().is_none() {
+        return;
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if asked.ever.len() >= MOST_ASKED || !asked.ever.insert(id) {
+        return;
+    }
+    asked.waiting.push((id, person, conversation));
+    if asked.working {
+        return;
+    }
+    let work = move || {
+        let next = || {
+            let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = asked.waiting.pop();
+            asked.working = next.is_some();
+            next
+        };
+        while let Some((id, person, conversation)) = next() {
+            if name_from_discord(id, person, conversation) {
+                known();
+            }
+        }
+    };
+    asked.working = std::thread::Builder::new().name("protoncord-names".into()).spawn(work).is_ok();
+}
+
+fn name_from_discord(id: u64, person: bool, conversation: bool) -> bool {
+    let get = |path: String| -> Option<Value> { serde_json::from_slice(&crate::session::json("GET", &path, None).ok()?).ok() };
+    let directory = || DIRECTORY.write().unwrap_or_else(PoisonError::into_inner);
+    if conversation && let Some(channel) = get(format!("/channels/{id}")) {
+        directory().learn_channel(&channel, 0);
+        return true;
+    }
+    if person && let Some(user) = get(format!("/users/{id}")) {
+        directory().learn(&user);
+        return true;
+    }
+    false
 }
 
 /// The conversations the host knows, by ID and name: the account's DMs, its
@@ -1541,7 +1611,7 @@ mod tests {
         let mut world = World::default();
         world.on(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"since":"2020-01-02T03:04:05+00:00","user":{"id":"40","username":"bob"}}"#);
         let since = Some("2020-01-02T03:04:05+00:00".to_owned());
-        assert_eq!(world.directory.relationships.get(&40), Some(&Relationship { kind: 1, nickname: None, since }));
+        assert_eq!(world.directory.relationships.get(&40), Some(&Relationship { kind: 1, ignored: false, nickname: None, since }));
         assert_eq!(world.directory.describe(NAMED_USER, 40).unwrap()["since"], "2020-01-02T03:04:05+00:00");
         let removed = world.on(EVENT_RELATIONSHIP_REMOVE, r#"{"id":"40","type":1}"#);
         assert_eq!((removed[0].user, removed[0].text.as_str()), (40, "bob"));

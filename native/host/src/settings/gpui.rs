@@ -1090,6 +1090,11 @@ enum Action {
         id: u64,
         on: bool,
     },
+    /// Has a plugin's field name another font, or none.
+    TakeFont {
+        key: &'static str,
+        name: String,
+    },
     /// Takes a row out of the table a plugin's field holds.
     DropRow {
         key: &'static str,
@@ -1469,6 +1474,11 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             super::field::blur();
             close_select();
             super::shaped::list(key, id, on);
+        }
+        Some(Action::TakeFont { key, name }) => {
+            super::field::blur();
+            close_select();
+            super::shaped::take_font(key, &name);
         }
         Some(Action::DropRow { key, row }) => {
             super::field::blur();

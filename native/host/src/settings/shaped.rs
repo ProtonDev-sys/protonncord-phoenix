@@ -35,6 +35,8 @@ pub(crate) enum Shape {
     Slider { low: f32, high: f32, step: f32, unit: String },
     /// With a colour picker: `#rrggbb`, or nothing where it is `optional`.
     Colour { optional: bool },
+    /// From the fonts Windows has: a family's name, or nothing.
+    Font,
     /// By name: the IDs of who or what is picked.
     Who(Who),
     /// A row at a time: rows parted by `ROW_END`, of a cell for each of
@@ -50,6 +52,8 @@ impl Eq for Shape {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Who {
     pub(crate) people: bool,
+    /// Of people, those the account blocked or ignored.
+    pub(crate) blocked: bool,
     /// DMs and group DMs.
     pub(crate) chats: bool,
     /// The channels of servers.
@@ -59,8 +63,9 @@ pub(crate) struct Who {
 
 impl Shape {
     /// The shape `text` names: `slider <low> <high> <step> [unit]`,
-    /// `colour`, `colour optional`, or any of `people`, `chats`, `channels`
-    /// and `servers`. Nothing is a line typed in.
+    /// `colour`, `colour optional`, `font`, `table` and its columns, or any of
+    /// `people`, `blocked`, `chats`, `channels` and `servers`. Nothing is a
+    /// line typed in.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut words = text.split_whitespace();
         let Some(kind) = words.next() else { return Some(Self::Line) };
@@ -77,6 +82,7 @@ impl Shape {
                 (Some("optional"), None) => Some(Self::Colour { optional: true }),
                 _ => None,
             },
+            "font" => words.next().is_none().then_some(Self::Font),
             "table" => {
                 let columns: Vec<String> = text.trim_start()["table".len()..].split('|').map(|column| column.trim().to_owned()).collect();
                 let fit = |column: &String| (1..=60).contains(&column.chars().count());
@@ -87,6 +93,7 @@ impl Shape {
                 for word in std::iter::once(kind).chain(words) {
                     let named = match word {
                         "people" => &mut who.people,
+                        "blocked" => &mut who.blocked,
                         "chats" => &mut who.chats,
                         "channels" => &mut who.channels,
                         "servers" => &mut who.servers,
@@ -118,8 +125,15 @@ impl From<Shape> for String {
             Shape::Line => Self::new(),
             Shape::Slider { low, high, step, unit } => format!("slider {low} {high} {step} {unit}").trim_end().to_owned(),
             Shape::Colour { optional } => if optional { "colour optional" } else { "colour" }.to_owned(),
+            Shape::Font => "font".to_owned(),
             Shape::Who(who) => {
-                let words = [(who.people, "people"), (who.chats, "chats"), (who.channels, "channels"), (who.servers, "servers")];
+                let words = [
+                    (who.people, "people"),
+                    (who.blocked, "blocked"),
+                    (who.chats, "chats"),
+                    (who.channels, "channels"),
+                    (who.servers, "servers"),
+                ];
                 words.iter().filter(|(on, _)| *on).map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
             }
             Shape::Table(columns) => format!("table {}", columns.join("|")),
@@ -255,6 +269,11 @@ pub(super) fn picked(name: &'static str, colour: u32, done: bool) {
     }
 }
 
+/// The font named `name` was taken from the dropdown of the field `key`.
+pub(super) fn take_font(key: &str, name: &str) {
+    give(key, name);
+}
+
 /// The IDs in `text`, however they are parted, each once.
 pub(crate) fn ids(text: &str) -> Vec<u64> {
     let mut found: Vec<u64> = Vec::new();
@@ -386,29 +405,40 @@ fn name_of(who: Who, id: u64) -> String {
     let person = || events::user(id).map(|(name, _)| name);
     let channel = || events::channel_title(id);
     let server = || events::server_name(id);
-    (who.people.then(person).flatten())
+    ((who.people || who.blocked).then(person).flatten())
         .or_else(|| (who.chats || who.channels).then(channel).flatten())
         .or_else(|| who.servers.then(server).flatten())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| id.to_string())
 }
 
-/// Who is on the list `text`, by name.
+/// Who is on the list `text`, by name. One whose name is not known yet is
+/// asked for, and the page drawn again once it is.
 pub(super) fn listed(who: Who, text: &str) -> Vec<(u64, String)> {
     events::learn_names();
-    ids(text).into_iter().map(|id| (id, name_of(who, id))).collect()
+    let listed: Vec<(u64, String)> = ids(text).into_iter().map(|id| (id, name_of(who, id))).collect();
+    for (id, name) in &listed {
+        if *name == id.to_string() {
+            events::ask_name(*id, who.people || who.blocked, who.chats || who.channels, super::native::redraw_soon);
+        }
+    }
+    listed
 }
 
 /// The most a list offers: Phoenix's dropdown makes a row of each.
 const MOST_OFFERED: usize = 600;
 
 /// Who can be put on the list `text`: friends and those the account has a
-/// DM with, conversations, servers. In order of name, no two the same.
+/// DM with, those it blocked, conversations, servers. In order of name, no
+/// two the same.
 pub(super) fn offered(who: Who, text: &str) -> Vec<(u64, String)> {
     let taken = ids(text);
     let mut offered = Vec::new();
     if who.people {
         offered.extend(events::people());
+    }
+    if who.blocked {
+        offered.extend(events::blocked());
     }
     if who.chats || who.channels {
         // A DM is who it is with, where people can be picked.
@@ -440,7 +470,7 @@ pub(super) fn offer_in_menus(plugin: &str, items: &[PageItem]) {
         .filter_map(|item| match item {
             PageItem::Input { id, value, look, .. } => match look.shape {
                 Shape::Who(who) if !look.menu.is_empty() => {
-                    let kinds = [(who.people, MENU_USER), (who.channels, MENU_CHANNEL), (who.servers, MENU_GUILD)];
+                    let kinds = [(who.people || who.blocked, MENU_USER), (who.channels, MENU_CHANNEL), (who.servers, MENU_GUILD)];
                     Some(menus::List {
                         row: id.clone(),
                         label: look.menu.clone(),
@@ -497,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_shape_is_read_and_written_back() {
-        for text in ["", "slider 0 100 1 %", "slider 0.5 2 0.1", "colour", "colour optional", "people", "people chats", "channels servers"] {
+        for text in ["", "slider 0 100 1 %", "slider 0.5 2 0.1", "colour", "colour optional", "font", "people", "blocked", "people chats", "channels servers"] {
             let shape = Shape::parse(text).unwrap_or_else(|| panic!("{text:?} is a shape"));
             assert_eq!(String::from(shape), text);
         }

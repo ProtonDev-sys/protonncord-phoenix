@@ -10,7 +10,6 @@ pub mod fetch;
 pub mod render;
 pub mod header;
 pub mod invites;
-pub mod kept;
 pub mod known;
 pub mod member_list;
 pub mod people;
@@ -26,7 +25,6 @@ pub mod palette;
 pub mod gif;
 pub mod saved;
 pub mod text;
-pub mod taken;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.

@@ -10,8 +10,8 @@ use protonncord_plugin_kit::serde_json::{Value, json};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::field("text", "Text", "Phoenix's own", ""),
-    Opt::field("code", "Code", "Phoenix's own", ""),
+    Opt::font("text", "Text", "Phoenix's own"),
+    Opt::font("code", "Code", "Phoenix's own"),
     Opt::switch("headings", "Headings in the text font", "", true),
 ];
 
@@ -27,32 +27,11 @@ fn layer(text: &str, code: &str, headings: bool) -> String {
     json!({ "fonts": { "text": family(text), "code": family(code), "headings": headings } }).to_string()
 }
 
-/// The fonts asked for that Phoenix is not drawn in: not installed.
-fn missing(asked: &[&str], report: &str) -> Vec<String> {
-    let Ok(report) = protonncord_plugin_kit::serde_json::from_str::<Value>(report) else { return Vec::new() };
-    let used: Vec<&str> = ["text", "code", "headings"].iter().filter_map(|slot| report["fonts"][slot].as_str()).collect();
-    asked
-        .iter()
-        .map(|name| name.trim())
-        .filter(|name| !name.is_empty() && !used.contains(name))
-        .map(str::to_owned)
-        .collect()
-}
-
 impl FontLoader {
     fn apply(&self) {
-        let (text, code) = (self.options.text("text"), self.options.text("code"));
-        let Ok(theme) = self.host.theme() else { return };
-        if theme.set_layer(&layer(&text, &code, self.options.on("headings"))).is_err() {
-            self.options.set_notice("Phoenix did not take these fonts.");
-            return;
-        }
-        let missing = theme.read().map(|report| missing(&[&text, &code], &report)).unwrap_or_default();
-        match missing.as_slice() {
-            [] => self.options.set_notice(""),
-            [one] => self.options.set_notice(&format!("{one} is not installed, so Phoenix's font is used.")),
-            many => self.options.set_notice(&format!("{} are not installed, so Phoenix's fonts are used.", many.join(" and "))),
-        }
+        let layer = layer(&self.options.text("text"), &self.options.text("code"), self.options.on("headings"));
+        let taken = self.host.theme().and_then(|theme| theme.set_layer(&layer));
+        self.options.set_notice(if taken.is_ok() { "" } else { "Phoenix did not take these fonts." });
     }
 }
 
@@ -104,12 +83,5 @@ mod tests {
         let value: Value = protonncord_plugin_kit::serde_json::from_str(&layer("Inter", "Consolas", false)).unwrap();
         assert_eq!(value["fonts"]["headings"], Value::Null);
         assert_eq!(value["fonts"]["code"], "Consolas");
-    }
-
-    #[test]
-    fn fonts_phoenix_does_not_use_are_missing() {
-        let report = r#"{"fonts":{"text":"Inter","code":null,"headings":"Inter"}}"#;
-        assert_eq!(missing(&["Inter", "Nope Mono"], report), vec!["Nope Mono".to_owned()]);
-        assert!(missing(&["", "Inter"], report).is_empty());
     }
 }

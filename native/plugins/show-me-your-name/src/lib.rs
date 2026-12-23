@@ -8,7 +8,7 @@ use protoncord_phoenix_api::{
 };
 use protonncord_plugin_kit::{
     header::{Decoration, Headed, headed},
-    kept,
+    saved::take_over,
 };
 use std::{ffi::c_void, sync::Arc};
 
@@ -63,11 +63,10 @@ impl ShowMeYourName {
 
 impl Plugin for ShowMeYourName {
     fn new(host: Host) -> Result<Self, Status> {
-        if kept::read(host, "show").is_none()
-            && let Some(show) = switched(kept::is_on(host, "username_first"), kept::is_on(host, "username_only"))
-        {
-            let _ = kept::write(host, "show", show);
-        }
+        take_over(host, "show", &["username_first", "username_only"], |old| {
+            let on = |id| old.on(id) == Some(true);
+            switched(on("username_first"), on("username_only")).map(|show| ("show", show.to_owned())).into_iter().collect()
+        });
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 

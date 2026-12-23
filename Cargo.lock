@@ -922,6 +922,7 @@ name = "protonncord-anonymise-file-names-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1571,6 +1572,7 @@ name = "protonncord-more-commands-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

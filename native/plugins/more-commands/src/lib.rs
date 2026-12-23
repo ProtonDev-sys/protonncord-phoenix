@@ -4,7 +4,11 @@
 //! `/wordcount` shows its count to you alone.
 
 use protoncord_phoenix_api::{
-    CONFLICT, Command, CommandOption, CommandReply, Host, Invocation, LogLevel, MAX_COMMAND_REPLY, Plugin, Status, export_plugin,
+    Command, CommandOption, CommandReply, Host, Invocation, LogLevel, MAX_COMMAND_REPLY, Plugin, Status, export_plugin,
+};
+use protonncord_plugin_kit::{
+    commands::set_untaken,
+    text::{fixed_parts, reversed},
 };
 use std::{
     collections::hash_map::RandomState,
@@ -83,51 +87,10 @@ fn word_count(text: &str) -> String {
     format!("{}, {}.", plural(words, "word", "words"), plural(characters, "character", "characters"))
 }
 
-/// `text` in words and what is between them, each word with whether it is a
-/// link, a mention or a server emoji, which work only as they are written.
-fn pieces(text: &str) -> impl DoubleEndedIterator<Item = (bool, &str)> {
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    let mut space = None;
-    for (at, character) in text.char_indices() {
-        if space.is_some_and(|space| space != character.is_whitespace()) {
-            pieces.push(&text[start..at]);
-            start = at;
-        }
-        space = Some(character.is_whitespace());
-    }
-    pieces.push(&text[start..]);
-    pieces.into_iter().map(|piece| (piece.contains("://") || (piece.starts_with('<') && piece.ends_with('>')), piece))
-}
-
+/// `text` changed, but for its links, mentions and server emojis, which
+/// work only as they are written.
 fn worded(text: &str, change: impl Fn(&str) -> String) -> String {
-    pieces(text).map(|(fixed, piece)| if fixed { piece.to_owned() } else { change(piece) }).collect()
-}
-
-/// `text` backwards. An emoji or a letter made of several characters stays
-/// whole, or it falls apart.
-fn reversed(text: &str) -> String {
-    let joins = |character: char| {
-        matches!(character, '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{20e3}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
-    };
-    // Two letters of the kind flags are made of are one flag.
-    let flag = |character: &char| matches!(character, '\u{1f1e6}'..='\u{1f1ff}');
-    let mut out = String::with_capacity(text.len());
-    for (fixed, piece) in pieces(text).rev() {
-        let mut end = piece.len();
-        for (at, character) in piece.char_indices().rev() {
-            let before = &piece[..at];
-            let whole = fixed
-                || joins(character)
-                || before.ends_with('\u{200d}')
-                || (flag(&character) && before.chars().rev().take_while(flag).count() % 2 == 1);
-            if at == 0 || !whole {
-                out.push_str(&piece[at..end]);
-                end = at;
-            }
-        }
-    }
-    out
+    fixed_parts(text).into_iter().map(|(fixed, part)| if fixed { part.to_owned() } else { change(part) }).collect()
 }
 
 /// Sends `text`, or says why there is nothing to send: what a command
@@ -175,19 +138,10 @@ impl Plugin for MoreCommands {
 
     fn start(&mut self) -> Result<(), Status> {
         self.host.settings()?.publish_page(TITLE, DESCRIPTION)?;
-        let commands = self.host.commands()?;
-        match commands.set(COMMANDS, run) {
-            Err(CONFLICT) => {}
-            done => return done,
+        for taken in set_untaken(self.host.commands()?, COMMANDS, run)? {
+            self.host.log(LogLevel::INFO, &format!("/{} is left out: there is one already", COMMANDS[taken].name));
         }
-        // Discord or another plugin has one of the names. Which is not said,
-        // so each is tried on its own, and the others are kept.
-        let free: Vec<Command> =
-            COMMANDS.iter().filter(|command| commands.set(&[**command], run) != Err(CONFLICT)).copied().collect();
-        for command in COMMANDS.iter().filter(|command| free.iter().all(|free| free.name != command.name)) {
-            self.host.log(LogLevel::INFO, &format!("/{} is left out: there is one already", command.name));
-        }
-        if free.is_empty() { Err(CONFLICT) } else { commands.set(&free, run) }
+        Ok(())
     }
 }
 

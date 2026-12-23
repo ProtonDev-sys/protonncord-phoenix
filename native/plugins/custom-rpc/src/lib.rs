@@ -7,9 +7,12 @@ mod activity;
 use activity::Made;
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, table_text},
+    options::{Opt, Options},
 };
-use protonncord_plugin_kit::{local_clock, presence};
+use protonncord_plugin_kit::{
+    local_clock, presence,
+    saved::{ON, Saved, table, take_over},
+};
 use std::{
     ffi::c_void,
     sync::Arc,
@@ -45,39 +48,26 @@ const OPTIONS: &[Opt] = &[
     Opt::field("app", "Application", "Its ID, for a picture of its own", ""),
 ];
 
-/// What to save so that what was set before the page had these rows stays:
-/// the time was a switch, a button one line of text, and pictures had no
-/// switch.
-fn moved(saved: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<(&'static str, Vec<u8>)> {
-    let text = |id: &str| saved(id).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
-    let mut moved = Vec::new();
-    if saved("time").is_none() && saved("elapsed").as_deref() == Some(&[0]) {
-        moved.push(("time", TIMES[0].into()));
-    }
-    let buttons: Vec<[String; 2]> = ["button1", "button2"].iter().filter_map(|id| activity::button_of(&text(id))).collect();
-    if saved("buttons").is_none() && !buttons.is_empty() {
-        moved.push(("buttons", table_text(&buttons).into_bytes()));
-    }
-    if saved("pictures").is_none() && ["large", "small"].iter().any(|id| !text(id).trim().is_empty()) {
-        moved.push(("pictures", vec![1]));
-    }
-    moved
+/// Keeps what was set before the page had these rows: the time was a
+/// switch, a button one line of text, and pictures had no switch.
+fn take_over_rows(host: Host) {
+    take_over(host, "time", &["elapsed"], time_before);
+    take_over(host, "buttons", &["button1", "button2"], buttons_before);
+    take_over(host, "pictures", &["large", "small"], pictures_before);
 }
 
-fn take_over(host: Host) -> Result<(), Status> {
-    let storage = host.storage()?;
-    let moved = {
-        let read = storage.begin_read("options")?;
-        moved(|id| read.get(id).ok().flatten())
-    };
-    if moved.is_empty() {
-        return Ok(());
-    }
-    let mut write = storage.begin_write("options")?;
-    for (id, value) in moved {
-        write.put(id, value)?;
-    }
-    write.commit()
+fn time_before(old: &Saved) -> Vec<(&'static str, String)> {
+    if old.on("elapsed") == Some(false) { vec![("time", TIMES[0].to_owned())] } else { Vec::new() }
+}
+
+fn buttons_before(old: &Saved) -> Vec<(&'static str, String)> {
+    let buttons: Vec<[String; 2]> = ["button1", "button2"].iter().filter_map(|id| activity::button_of(old.text(id)?)).collect();
+    table("buttons", &buttons)
+}
+
+fn pictures_before(old: &Saved) -> Vec<(&'static str, String)> {
+    let picture = |id: &&str| old.text(id).is_some_and(|link| !link.trim().is_empty());
+    if ["large", "small"].iter().any(picture) { vec![("pictures", ON.to_owned())] } else { Vec::new() }
 }
 
 /// The time now, in milliseconds since 1970.
@@ -124,7 +114,7 @@ impl CustomRpc {
 
 impl Plugin for CustomRpc {
     fn new(host: Host) -> Result<Self, Status> {
-        take_over(host)?;
+        take_over_rows(host);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), started: now() })
     }
 
@@ -171,19 +161,14 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn saved(pairs: &'static [(&'static str, &'static [u8])]) -> impl Fn(&str) -> Option<Vec<u8>> {
-        move |id| pairs.iter().find(|(key, _)| *key == id).map(|(_, value)| value.to_vec())
-    }
-
     #[test]
     fn what_was_set_before_stays() {
-        let old = saved(&[("elapsed", &[0]), ("button1", b"Listen here https://example.org/a"), ("large", b"cover")]);
-        let rows = table_text(&[["Listen here", "https://example.org/a"]]).into_bytes();
-        assert_eq!(moved(old), [("time", b"None".to_vec()), ("buttons", rows), ("pictures", vec![1])]);
-        assert_eq!(moved(saved(&[("elapsed", &[1]), ("button2", b""), ("small", b" ")])), []);
-        // Once taken over, never again.
-        let new = saved(&[("elapsed", &[0]), ("time", b"Elapsed"), ("button1", b"A https://a.b"), ("buttons", b""), ("large", b"x"), ("pictures", &[0])]);
-        assert_eq!(moved(new), []);
+        let old = Saved::of(&[("elapsed", &[0]), ("button1", b"Listen here https://example.org/a"), ("large", b"cover")]);
+        assert_eq!(time_before(&old), [("time", "None".to_owned())]);
+        assert_eq!(buttons_before(&old), [("buttons", "Listen here\u{1f}https://example.org/a".to_owned())]);
+        assert_eq!(pictures_before(&old), [("pictures", ON.to_owned())]);
+        let none = Saved::of(&[("elapsed", &[1]), ("button2", b""), ("small", b" ")]);
+        assert_eq!((time_before(&none), buttons_before(&none), pictures_before(&none)), (vec![], vec![], vec![]));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use protoncord_phoenix_api::{
 use protonncord_plugin_kit::{
     cdn,
     pings::{self, Rules},
+    saved::take_over,
     user_name,
 };
 use std::{
@@ -92,27 +93,6 @@ impl Corner {
 
     fn name(self) -> &'static str {
         CORNERS[usize::from(self.top) * 2 + usize::from(self.left)]
-    }
-
-    /// Before the corner was one choice it was two switches: takes over
-    /// what they were set to, once.
-    fn take_over(host: Host) -> Result<(), Status> {
-        const NAMESPACE: &str = "options";
-        let storage = host.storage()?;
-        let read = storage.begin_read(NAMESPACE)?;
-        let (chosen, top, left) = (read.get("corner")?, read.get("top")?, read.get("left")?);
-        read.abort()?;
-        if top.is_none() && left.is_none() {
-            return Ok(());
-        }
-        let on = |switch: Option<Vec<u8>>| switch.as_deref() == Some(&[1]);
-        let mut write = storage.begin_write(NAMESPACE)?;
-        if chosen.is_none() {
-            write.put("corner", Self { top: on(top), left: on(left) }.name())?;
-        }
-        write.delete("top")?;
-        write.delete("left")?;
-        write.commit()
     }
 
     /// The `index`th card from the corner (0 the newest).
@@ -423,7 +403,11 @@ struct ToastNotifications {
 
 impl Plugin for ToastNotifications {
     fn new(host: Host) -> Result<Self, Status> {
-        Corner::take_over(host)?;
+        // It was two switches before it was one choice.
+        take_over(host, "corner", &["top", "left"], |old| {
+            let on = |id| old.on(id) == Some(true);
+            vec![("corner", Corner { top: on("top"), left: on("left") }.name().to_owned())]
+        });
         let state = Mutex::new(State { cards: Vec::new(), next: 0, avatars: Vec::new(), timer: None });
         Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)?, state, said: AtomicBool::new(false) }) })
     }

@@ -12,9 +12,9 @@ mod record;
 use protoncord_phoenix_api::{
     CHANNELS, CHATS, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_UPDATE, Event, Host, LogLevel, PEOPLE, PcStr,
     Plugin, SERVERS, Status, event_bit, export_plugin,
-    options::{Opt, Options, Row, ids_in},
+    options::{Opt, Options, Row},
 };
-use protonncord_plugin_kit::{local_time, taken::take_over, user_name};
+use protonncord_plugin_kit::{local_time, saved::take_over, user_name};
 use record::{Record, cut};
 use serde_json::Value;
 use std::{
@@ -31,7 +31,7 @@ const OPTIONS: &[Opt] = &[
     Opt::section("Leave out", ""),
     Opt::switch("bots", "Bots", "", true),
     Opt::switch("self", "Your own messages", "", false),
-    Opt::list("users", "People, chats and servers", PEOPLE | CHATS | CHANNELS | SERVERS, "Never Log"),
+    Opt::list("skip", "People, chats and servers", PEOPLE | CHATS | CHANNELS | SERVERS, "Never Log"),
 ];
 
 const NAMESPACE: &str = "log";
@@ -180,7 +180,7 @@ impl Shared {
         {
             return true;
         }
-        let left_out = self.options.ids("users");
+        let left_out = self.options.ids("skip");
         [event.user, event.channel, event.guild].iter().any(|id| *id != 0 && left_out.contains(id))
     }
 
@@ -398,6 +398,11 @@ struct MessageLogger {
 
 impl Plugin for MessageLogger {
     fn new(host: Host) -> Result<Self, Status> {
+        // There was a list for each of these.
+        take_over(host, "skip", &["users", "channels", "guilds"], |old| {
+            let ids: Vec<&str> = ["users", "channels", "guilds"].iter().filter_map(|list| old.text(list)).collect();
+            vec![("skip", ids.join(", "))]
+        });
         let shared = Shared {
             host,
             options: Options::load(host, OPTIONS)?,
@@ -411,13 +416,6 @@ impl Plugin for MessageLogger {
 
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
-        // There was a list for each of these.
-        take_over(shared.host, &["channels", "guilds"], |old| {
-            let mut ids = shared.options.ids("users");
-            ids.extend(old.iter().flat_map(|list| ids_in(list)));
-            let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-            shared.options.set_text("users", &list).is_ok()
-        })?;
         shared.load()?;
         shared.options.publish("MessageLogger", "Keeps what deleted and edited messages said.")?;
         shared.show();

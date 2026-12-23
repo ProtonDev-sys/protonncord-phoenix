@@ -7,11 +7,11 @@
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, Row, table_text},
+    options::{Opt, Options, Row},
 };
 use protonncord_plugin_kit::{
     render::{Change, message},
-    taken::take_over,
+    saved::{table, take_over},
 };
 use regex::{RegexBuilder, RegexSet, RegexSetBuilder};
 use std::{
@@ -142,14 +142,14 @@ impl BlockKeywords {
 
 impl Plugin for BlockKeywords {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "blocked", &["words", "regex", "case"], |old| {
+            let on = |id| old.on(id) == Some(true);
+            table("blocked", &rows_from(old.text("words").unwrap_or_default(), on("regex"), on("case")))
+        });
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), matcher: Shared::default() })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        take_over(self.host, &["words", "regex", "case"], |old| {
-            let rows = rows_from(&old[0], old[1] == "on", old[2] == "on");
-            rows.is_empty() || !self.options.rows("blocked").is_empty() || self.options.set_text("blocked", &table_text(&rows)).is_ok()
-        })?;
         self.options.publish("BlockKeywords", "Hides messages holding words you block.")?;
         self.compile();
         // SAFETY: the plugin instance outlives the registration; the host

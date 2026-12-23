@@ -4,11 +4,11 @@
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, table_text},
+    options::{Opt, Options},
 };
 use protonncord_plugin_kit::{
     render::{Change, message},
-    taken::take_over,
+    saved::{table, take_over},
 };
 use std::{
     ffi::c_void,
@@ -165,14 +165,11 @@ impl ToneIndicators {
 
 impl Plugin for ToneIndicators {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "own", &["custom"], |old| table("own", &rows_from(old.text("custom").unwrap_or_default())));
         Ok(Self { host, options: Options::load(host, OPTIONS)?, own: Arc::default() })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        take_over(self.host, &["custom", "prefix"], |old| {
-            let rows = rows_from(&old[0]);
-            rows.is_empty() || !self.options.rows("own").is_empty() || self.options.set_text("own", &table_text(&rows)).is_ok()
-        })?;
         self.load_own();
         self.options.publish("ToneIndicators", "Spells out tone indicators such as /j under the message.")?;
         // SAFETY: the plugin instance outlives the registration; the host

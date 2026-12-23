@@ -48,7 +48,7 @@ Every request ProtonnCord makes to Discord itself, for any plugin, goes one at a
 
 ## NoBlockedMessages
 
-Messages from people you blocked or ignored are taken out of chat, where Discord leaves a line to open them with. **Hide** says whose: **Everyone**, but those under **Except** (whom Discord then shows as it always does), or **Only some**, those under **People**. **Ignored people too** and **Replies to them too** say what else goes; a reply that stays shows as an ordinary message, without the "Blocked message" header. AutoMod's messages about them stay. Changes apply at once.
+Messages from people you blocked or ignored are taken out of chat, where Discord leaves a line to open them with. **Hide** says whose: **Everyone**, but those under **Except** (whom Discord then shows as it always does), or **Only some**, those under **People**. Both lists offer the people you blocked or ignored. **Ignored people too** and **Replies to them too** say what else goes; a reply that stays shows as an ordinary message, without the "Blocked message" header. AutoMod's messages about them stay. Changes apply at once.
 
 ## NoTrack
 
@@ -212,7 +212,7 @@ A button beside the message box lists Discord's own colours and every theme that
 
 ## FontLoader
 
-Draws Phoenix's text in fonts installed on your PC: one for text (and headings, unless switched off) and one for code. Name a font as Settings > Fonts in Windows shows it. A font that is not installed is not used, and the settings page says so.
+Draws Phoenix's text in fonts installed on your PC: **Text**, for headings too unless **Headings in the text font** is off, and **Code**. Each is a dropdown of the fonts Windows has; one that is uninstalled later says so there, and Phoenix's own is used.
 
 ## CopyMessageTimestamp
 
@@ -436,7 +436,7 @@ Adds "ington" to a random word of each message you send: "I want cheese" goes as
 
 ## OpenInApp
 
-Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
+Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off, or that this PC does not have, opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
 
 ## SongLink
 
@@ -534,7 +534,7 @@ YouTube embeds play without ads: the host adds a script of its own to the player
 
 ## CopyProfileColors
 
-**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`: the form FakeProfileThemes' **Colours** takes. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; a window says so where that is missing, or where the profile has no colours.
+**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; a window says so where that is missing, or where the profile has no colours.
 
 ## CopyUserMediaUrls
 

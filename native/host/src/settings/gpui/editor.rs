@@ -189,7 +189,7 @@ pub(super) fn main_colours() -> Option<(u32, u32, Option<u32>)> {
 }
 
 /// The font families Windows has, read again now and then.
-fn families() -> Arc<Vec<String>> {
+pub(super) fn families() -> Arc<Vec<String>> {
     static FAMILIES: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
     let mut known = FAMILIES.lock().unwrap_or_else(PoisonError::into_inner);
     match known.as_ref() {
@@ -200,6 +200,23 @@ fn families() -> Arc<Vec<String>> {
             families
         }
     }
+}
+
+/// What a dropdown of fonts offers: the names, empty for `none`, what each
+/// is shown as, and which one `current` is. One that is chosen and that
+/// Windows does not have is among them.
+pub(super) fn fonts_from(families: &[String], current: &str, none: &str) -> (Vec<String>, Vec<String>, usize) {
+    let current = current.trim();
+    let mut names = vec![String::new()];
+    let mut shown = vec![none.to_owned()];
+    if !current.is_empty() && !families.iter().any(|family| family.eq_ignore_ascii_case(current)) {
+        names.push(current.to_owned());
+        shown.push(format!("{current} (not installed)"));
+    }
+    names.extend(families.iter().cloned());
+    shown.extend(families.iter().cloned());
+    let chosen = names.iter().position(|name| name.eq_ignore_ascii_case(current)).unwrap_or(0);
+    (names, shown, chosen)
 }
 
 /// The dropdown that says which colours are listed chose `group`.
@@ -697,22 +714,9 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
 
     let families = families();
     let font = |title: &str, detail: &str, path: &'static str| {
-        let current = crate::theme_edit::value(manifest, path).and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
-        let mut options = vec!["Default".to_owned()];
-        let mut values = vec![None];
-        // One the theme names that Windows does not have is still listed.
-        if let Some(current) = current.filter(|current| !families.iter().any(|family| family.eq_ignore_ascii_case(current))) {
-            options.push(format!("{current} (not installed)"));
-            values.push(Some(Value::from(current).to_string()));
-        }
-        for family in families.iter() {
-            options.push(family.clone());
-            values.push(Some(Value::from(family.as_str()).to_string()));
-        }
-        let chosen = match current {
-            None => 0,
-            Some(current) => options.iter().skip(1).position(|option| option.eq_ignore_ascii_case(current)).map_or(1, |at| at + 1),
-        };
+        let current = crate::theme_edit::value(manifest, path).and_then(Value::as_str).unwrap_or_default();
+        let (names, options, chosen) = fonts_from(&families, current, "Default");
+        let values: Vec<Option<String>> = names.iter().map(|name| (!name.is_empty()).then(|| Value::from(name.as_str()).to_string())).collect();
         choice_row(ui, title, detail, path, &options, chosen, &values)
     };
     let fonts = vec![
@@ -850,7 +854,18 @@ fn whole(ui: &Builders, id: &'static str, readable: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH, TokenBrowse};
+    use super::{BATCH, TokenBrowse, fonts_from};
+
+    #[test]
+    fn a_font_that_is_gone_is_still_the_one_chosen() {
+        let families = ["Arial", "Consolas"].map(str::to_owned);
+        let (names, shown, chosen) = fonts_from(&families, "", "Default");
+        assert_eq!((names[0].as_str(), shown[0].as_str(), names.len(), chosen), ("", "Default", 3, 0));
+        let (names, _, chosen) = fonts_from(&families, " consolas ", "Default");
+        assert_eq!(names[chosen], "Consolas");
+        let (names, shown, chosen) = fonts_from(&families, "Old Font", "Default");
+        assert_eq!((names[chosen].as_str(), shown[chosen].as_str()), ("Old Font", "Old Font (not installed)"));
+    }
 
     #[test]
     fn browsing_expands_until_all_matches_fit_and_new_filters_start_over() {

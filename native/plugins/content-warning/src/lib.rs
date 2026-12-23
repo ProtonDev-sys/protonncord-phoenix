@@ -4,11 +4,11 @@
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, table_text},
+    options::{Opt, Options},
 };
 use protonncord_plugin_kit::{
     render::{Change, message},
-    taken::take_over,
+    saved::{listed, table, take_over},
 };
 use regex::{RegexSet, RegexSetBuilder};
 use std::{
@@ -100,14 +100,11 @@ impl ContentWarning {
 
 impl Plugin for ContentWarning {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "triggers", &["words"], |old| table("triggers", &listed(old.text("words"))));
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), words: Shared::default() })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        take_over(self.host, &["words"], |old| {
-            let rows: Vec<[&str; 1]> = old[0].split(',').map(str::trim).filter(|word| !word.is_empty()).map(|word| [word]).collect();
-            rows.is_empty() || !self.options.rows("triggers").is_empty() || self.options.set_text("triggers", &table_text(&rows)).is_ok()
-        })?;
         self.options.publish("ContentWarning", "Hides messages holding your trigger words behind a spoiler.")?;
         self.load_words();
         // SAFETY: the plugin instance outlives the registration; the host

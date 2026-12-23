@@ -102,6 +102,12 @@ impl Opt {
         Self::Shaped { id, title, hint, shape: Shape::Colour { optional: default.is_empty() }, default }
     }
 
+    /// A font Windows has, by its family's name; with none picked the
+    /// dropdown says `hint` and the text is empty.
+    pub const fn font(id: &'static str, title: &'static str, hint: &'static str) -> Self {
+        Self::Shaped { id, title, hint, shape: Shape::Font, default: "" }
+    }
+
     /// People picked by name. `menu` is the item a person's own menu has
     /// for it, ticked for one who is picked: right-clicking them is how
     /// anybody can be. [`Options::ids`] gives who they are.
@@ -228,6 +234,7 @@ fn shaped(typed: &str, shape: &Shape<'_>) -> Option<String> {
             };
             (six.len() == 6 && six.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| format!("#{}", six.to_ascii_lowercase()))
         }
+        Shape::Font => Some(text.to_owned()),
         Shape::List { .. } => Some(ids_in(text).iter().map(u64::to_string).collect::<Vec<_>>().join(", ")),
         // Empty rows among the others stay: the user may be about to fill
         // one, and those after it keep their places.

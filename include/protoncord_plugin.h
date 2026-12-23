@@ -101,10 +101,10 @@ enum {
        an empty one says is typed in it; one without a title and subtitle is
        as wide as the page. A third line is how it is set by hand, not
        typed: "slider <low> <high> <step> [unit]", "colour",
-       "colour optional", "table <column>|<column>" for rows parted by
-       U+001E with cells parted by U+001F, or any of "people chats channels servers" for
-       IDs picked by name, with a fourth line for the item their menus
-       have. Leaving it changed sends its id with value 0; input_text
+       "colour optional", "font", "table <column>|<column>" for rows
+       parted by U+001E with cells parted by U+001F, or any of "people
+       blocked chats channels servers" for IDs picked by name, with a
+       fourth line for the item their menus have. Leaving it changed sends its id with value 0; input_text
        reads the text. Since 1.9. */
     PC_SETTINGS_ITEM_INPUT = 4,
     /* 2 to 16 options, the lines of label, with the one numbered checked

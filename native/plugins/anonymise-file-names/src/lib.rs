@@ -6,6 +6,7 @@ use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Replacement, Status, export_plugin, is_upload_name,
     options::{Opt, Options},
 };
+use protonncord_plugin_kit::saved::{Saved, take_over};
 use std::{
     collections::hash_map::RandomState,
     ffi::c_void,
@@ -32,27 +33,10 @@ const LENGTH: usize = 7;
 
 /// The choice in place of what an earlier version saved: a name, which won
 /// when there was one, and a switch for the time.
-fn chosen_before(fixed: Option<&[u8]>, time: Option<&[u8]>) -> Option<&'static str> {
-    match (fixed, time) {
-        (Some(name), _) if !name.is_empty() => Some(FIXED),
-        (_, Some([1])) => Some(TIME),
-        _ => None,
-    }
-}
-
-/// Saves that choice once, before the options are read.
-fn take_over(host: Host) -> Result<(), Status> {
-    let storage = host.storage()?;
-    let saved = storage.begin_read("options")?;
-    if saved.get("names")?.is_some() {
-        return Ok(());
-    }
-    let names = chosen_before(saved.get("fixed")?.as_deref(), saved.get("time")?.as_deref());
-    drop(saved);
-    let Some(names) = names else { return Ok(()) };
-    let mut write = storage.begin_write("options")?;
-    write.put("names", names.as_bytes())?;
-    write.commit()
+fn chosen_before(saved: &Saved) -> Vec<(&'static str, String)> {
+    let named = saved.text("fixed").is_some_and(|name| !name.is_empty());
+    let chosen = if named { Some(FIXED) } else { (saved.on("time") == Some(true)).then_some(TIME) };
+    chosen.map(|names| ("names", names.to_owned())).into_iter().collect()
 }
 
 /// How a file is named.
@@ -124,9 +108,7 @@ fn naming(options: &Options) -> Naming {
 
 impl Plugin for AnonymiseFileNames {
     fn new(host: Host) -> Result<Self, Status> {
-        // Files are named at random when this fails, and it is tried again
-        // at the next start.
-        let _ = take_over(host);
+        take_over(host, "names", &["fixed", "time"], chosen_before);
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?) })
     }
 
@@ -195,8 +177,9 @@ mod tests {
 
     #[test]
     fn what_was_set_before_is_chosen() {
-        assert_eq!(chosen_before(Some(b"image"), Some(&[1])), Some(FIXED));
-        assert_eq!(chosen_before(Some(b""), Some(&[1])), Some(TIME));
-        assert_eq!(chosen_before(None, Some(&[0])), None);
+        let chosen = |values: &[(&str, &[u8])]| chosen_before(&Saved::of(values)).pop().map(|(_, names)| names);
+        assert_eq!(chosen(&[("fixed", b"image"), ("time", &[1])]).as_deref(), Some(FIXED));
+        assert_eq!(chosen(&[("fixed", b""), ("time", &[1])]).as_deref(), Some(TIME));
+        assert_eq!(chosen(&[("time", &[0])]), None);
     }
 }

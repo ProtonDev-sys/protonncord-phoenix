@@ -52,9 +52,31 @@ pub(super) fn row(ui: &Builders, key: &'static str, channel: u64, title: &str, s
                 None => row,
             })
         }
+        Shape::Font => font(ui, key, channel, words(), &look.hint),
         Shape::Who(who) => list(ui, key, channel, *who, words()),
         Shape::Table(columns) => Some(table(ui, key, channel, columns, (title, subtitle))),
     }
+}
+
+/// A dropdown of the fonts Windows has, with `none` for no font of the
+/// user's.
+fn font(ui: &Builders, key: &'static str, channel: u64, words: Div, none: &str) -> Option<Div> {
+    let none = if none.is_empty() { "Default" } else { none };
+    let (names, options, chosen) = editor::fonts_from(&editor::families(), &super::super::field::text(key), none);
+    let select = Select {
+        key: intern(&format!("font-{key}")),
+        options: &options,
+        chosen: Some(chosen),
+        width: control_width(channel),
+        floats: channel == 0,
+    };
+    let take = |index: usize| Action::TakeFont { key, name: names.get(index).cloned().unwrap_or_default() };
+    let (button, options) = ui.select(&select, &take)?;
+    let row = ui.child(ui.child(ui.row(16.0), words), button);
+    Some(match options {
+        Some(options) => ui.child(ui.child(ui.column(8.0), row), options),
+        None => row,
+    })
 }
 
 /// A table under its words: a row of fields for each entry with a press

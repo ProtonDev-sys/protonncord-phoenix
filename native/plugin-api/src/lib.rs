@@ -1327,9 +1327,12 @@ pub enum Shape<'a> {
     Slider { low: f64, high: f64, step: f64, unit: &'a str },
     /// With a colour picker: `#rrggbb`, or nothing where it is `optional`.
     Colour { optional: bool },
+    /// From a dropdown of the fonts Windows has: a family's name, or
+    /// nothing, which the dropdown calls the input's hint.
+    Font,
     /// By name: the IDs of who and what is picked, parted by commas. `of`
-    /// says what can be: [`PEOPLE`], [`CHATS`], [`CHANNELS`] and
-    /// [`SERVERS`], ORed together. `menu` names an item for the menu of
+    /// says what can be: [`PEOPLE`], [`BLOCKED`], [`CHATS`], [`CHANNELS`]
+    /// and [`SERVERS`], ORed together. `menu` names an item for the menu of
     /// each person, channel or server, ticked for one that is picked, which
     /// picks it or takes it off; "" for none.
     List { of: u8, menu: &'a str },
@@ -1354,6 +1357,8 @@ pub const CHATS: u8 = 2;
 /// The channels of servers.
 pub const CHANNELS: u8 = 4;
 pub const SERVERS: u8 = 8;
+/// Of users, those the account blocked or ignored: only they are offered.
+pub const BLOCKED: u8 = 16;
 
 impl Shape<'_> {
     /// The lines of an input's label that say so, after its hint.
@@ -1362,8 +1367,9 @@ impl Shape<'_> {
             Self::Slider { low, high, step, unit } => format!("slider {low} {high} {step} {unit}").trim_end().to_owned(),
             Self::Colour { optional: false } => "colour".to_owned(),
             Self::Colour { optional: true } => "colour optional".to_owned(),
+            Self::Font => "font".to_owned(),
             Self::List { of, menu } => {
-                let words = [(PEOPLE, "people"), (CHATS, "chats"), (CHANNELS, "channels"), (SERVERS, "servers")];
+                let words = [(PEOPLE, "people"), (BLOCKED, "blocked"), (CHATS, "chats"), (CHANNELS, "channels"), (SERVERS, "servers")];
                 let words: Vec<&str> = words.iter().filter(|(kind, _)| of & kind != 0).map(|(_, word)| *word).collect();
                 format!("{}\n{menu}", words.join(" ")).trim_end().to_owned()
             }

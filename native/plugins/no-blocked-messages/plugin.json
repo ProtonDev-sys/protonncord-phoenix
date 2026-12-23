@@ -18,7 +18,7 @@
       {"kind": "choice", "id": "defaultHideUsers", "title": "Hide", "options": ["Only some", "Everyone"], "chosen": 1},
       {"kind": "switch", "id": "alsoHideIgnoredUsers", "title": "Ignored people too", "checked": true},
       {"kind": "switch", "id": "hideBlockedUserReplies", "title": "Replies to them too", "checked": false},
-      {"kind": "input", "id": "overrideUsers", "title": "Except", "value": "", "shape": "people"}
+      {"kind": "input", "id": "overrideUsers", "title": "Except", "value": "", "shape": "blocked"}
     ]
   }
 }

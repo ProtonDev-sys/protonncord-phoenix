@@ -7,7 +7,7 @@
 
 use protoncord_phoenix_api::{
     BLOCKED_ACTIVE, BLOCKED_ALLOW_AUTOMOD, BLOCKED_DEFAULT_HIDE, BLOCKED_DISABLE_NOTIFICATIONS, BLOCKED_HIDE_IGNORED,
-    BLOCKED_HIDE_REPLIES, BlockedMessages, Host, LogLevel, PEOPLE, PcStr, Plugin, Settings, SettingsItem, Shape, Status,
+    BLOCKED_HIDE_REPLIES, BlockedMessages, Host, LogLevel, PcStr, Plugin, Settings, SettingsItem, Shape, Status,
     export_plugin, options::ids_in,
 };
 use serde_json::{Value, json};
@@ -142,7 +142,7 @@ impl NoBlockedMessages {
             subtitle: "",
             value,
             hint: "",
-            shape: Shape::List { of: PEOPLE, menu: "" },
+            shape: Shape::List { of: protoncord_phoenix_api::BLOCKED, menu: "" },
         };
         let whom =
             SettingsItem::Choice { id: EVERYONE, title: "Hide", subtitle: "", options: &["Only some", "Everyone"], chosen: usize::from(config.everyone) };

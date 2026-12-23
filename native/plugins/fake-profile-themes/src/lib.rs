@@ -10,7 +10,7 @@ use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options, Row},
 };
-use protonncord_plugin_kit::{kept, serde_json};
+use protonncord_plugin_kit::{saved::take_over, serde_json};
 use std::{ffi::c_void, sync::Arc};
 
 const DESCRIPTION: &str = "Gives profiles theme colours without Nitro, kept as invisible text in the bio.";
@@ -118,13 +118,10 @@ struct FakeProfileThemes {
 
 impl Plugin for FakeProfileThemes {
     fn new(host: Host) -> Result<Self, Status> {
-        if kept::read(host, PRIMARY).is_none()
-            && kept::read(host, ACCENT).is_none()
-            && let Some([primary, accent]) = kept::text(host, COLOURS).and_then(|text| typed(&text))
-        {
-            let _ = kept::write(host, PRIMARY, &format!("#{primary:06x}"));
-            let _ = kept::write(host, ACCENT, &format!("#{accent:06x}"));
-        }
+        take_over(host, PRIMARY, &[COLOURS], |old| match old.text(COLOURS).and_then(typed) {
+            Some([primary, accent]) => vec![(PRIMARY, format!("#{primary:06x}")), (ACCENT, format!("#{accent:06x}"))],
+            None => Vec::new(),
+        });
         Ok(Self { shared: Arc::new(Shared { host, options: Options::load(host, OPTIONS)? }) })
     }
 

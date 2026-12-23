@@ -8,11 +8,11 @@
 
 use protoncord_phoenix_api::{
     Host, PcStr, Plugin, Status, export_plugin,
-    options::{Opt, Options, table_text},
+    options::{Opt, Options},
 };
 use protonncord_plugin_kit::{
     render::{Change, Span, message},
-    taken::take_over,
+    saved::{listed, table, take_over},
 };
 use regex::Regex;
 use std::{
@@ -147,29 +147,20 @@ impl UrlHighlighter {
         *self.settings.write().unwrap_or_else(PoisonError::into_inner) = Settings { patterns, colour };
     }
 
-    /// Takes over what an earlier version kept: a list of patterns, and a
-    /// colour that could have its strength in it.
-    fn import(&self) -> Result<(), Status> {
-        take_over(self.host, &["patterns"], |old| {
-            let rows: Vec<[&str; 1]> = old[0].split(',').map(str::trim).filter(|written| !written.is_empty()).map(|written| [written]).collect();
-            rows.is_empty() || !self.options.rows("links").is_empty() || self.options.set_text("links", &table_text(&rows)).is_ok()
-        })?;
-        take_over(self.host, &["colour"], |old| {
-            let Some((colour, strength)) = with_alpha(&old[0]) else { return false };
-            // Saved, it is written over the old one. The default is not
-            // saved, and then the old one goes.
-            self.options.set_text("strength", &strength.to_string()).is_ok() && self.options.set_text("colour", colour) == Ok(false)
-        })
-    }
 }
 
 impl Plugin for UrlHighlighter {
     fn new(host: Host) -> Result<Self, Status> {
+        take_over(host, "links", &["patterns"], |old| table("links", &listed(old.text("patterns"))));
+        // A colour could have its strength in it.
+        take_over(host, "strength", &["colour"], |old| match old.text("colour").and_then(with_alpha) {
+            Some((colour, strength)) => vec![("colour", colour.to_owned()), ("strength", strength.to_string())],
+            None => Vec::new(),
+        });
         Ok(Self { host, options: Arc::new(Options::load(host, OPTIONS)?), settings: Arc::default() })
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.import()?;
         self.options.publish("UrlHighlighter", "Highlights links that match your patterns.")?;
         self.apply();
         // SAFETY: the plugin instance outlives the registration; the host

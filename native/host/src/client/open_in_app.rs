@@ -204,6 +204,20 @@ unsafe fn wide(pointer: *const u16) -> Option<String> {
     }
 }
 
+/// Whether Windows has an app for links such as `link`: with none it asks
+/// the user to find one in its store.
+fn has_app(link: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID, AssocQueryStringW};
+    let scheme: Vec<u16> = link.split(':').next().unwrap_or_default().encode_utf16().chain(Some(0)).collect();
+    let mut length = 0;
+    // SAFETY: a NUL-terminated name; with no buffer, only the length is
+    // written.
+    let found = unsafe {
+        AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID, scheme.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut length)
+    };
+    found >= 0 && length > 1
+}
+
 /// The app link to open instead of `file`, NUL-terminated, if any.
 unsafe fn instead(file: *const u16) -> Option<Vec<u16>> {
     let chosen = *CHOSEN.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -213,6 +227,10 @@ unsafe fn instead(file: *const u16) -> Option<Vec<u16>> {
     // SAFETY: the caller's NUL-terminated string.
     let url = unsafe { wide(file) }?;
     let (app, link) = rewrite(&url, chosen)?;
+    // Without the app, the link opens in the browser as it would have.
+    if !has_app(&link) {
+        return None;
+    }
     crate::log("client", "INFO", &format!("opened a link in its app: {app}"));
     Some(link.encode_utf16().chain(Some(0)).collect())
 }
@@ -262,9 +280,15 @@ unsafe extern "system" fn execute_ex(info: *mut u8) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{APPS, chosen, rewrite};
+    use super::{APPS, chosen, has_app, rewrite};
 
     const ALL: u32 = (1 << APPS.len()) - 1;
+
+    #[test]
+    fn an_app_is_asked_only_where_there_is_one() {
+        assert!(has_app("https://discord.com"));
+        assert!(!has_app("no-such-app-here://open"));
+    }
 
     #[test]
     fn values_name_known_apps() {

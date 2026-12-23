@@ -2,10 +2,13 @@
 //! plugin saved under other names is taken over once, so an update keeps
 //! what the user set.
 
-use protoncord_phoenix_api::{Host, Status};
+use protoncord_phoenix_api::{Host, Status, options::table_text};
 
 /// Where `Options` keeps a plugin's values.
 const NAMESPACE: &str = "options";
+
+/// A switch that is on, as it is saved.
+pub const ON: &str = "\u{1}";
 
 /// What an earlier version saved, by option.
 #[derive(Default)]
@@ -28,8 +31,33 @@ impl Saved {
     }
 }
 
+/// The text saved under `id`, if there is one: for what a plugin keeps
+/// beside its options.
+pub fn text(host: Host, id: &str) -> Option<String> {
+    String::from_utf8(host.storage().ok()?.begin_read(NAMESPACE).ok()?.get(id).ok()??).ok()
+}
+
+/// Saves `text` under `id`.
+pub fn write(host: Host, id: &str, text: &str) -> Result<(), Status> {
+    let mut write = host.storage()?.begin_write(NAMESPACE)?;
+    write.put(id, text)?;
+    write.commit()
+}
+
+/// The table `id` with `rows` in it, as `take_over` is given it, or
+/// nothing for no rows.
+pub fn table<R: AsRef<[C]>, C: AsRef<str>>(id: &'static str, rows: &[R]) -> Vec<(&'static str, String)> {
+    if rows.is_empty() { Vec::new() } else { vec![(id, table_text(rows))] }
+}
+
+/// What a text option listed with commas, as a table's rows of one cell.
+pub fn listed(text: Option<&str>) -> Vec<[&str; 1]> {
+    text.unwrap_or_default().split(',').map(str::trim).filter(|entry| !entry.is_empty()).map(|entry| [entry]).collect()
+}
+
 /// Saves the option `id` and any others `now` gives from what is saved of
 /// the options `old`, unless `id` is saved already or `now` gives nothing.
+/// A switch is given as [`ON`].
 /// Called before `Options::load`, which then finds them; an error leaves
 /// the defaults, and the next start to try again.
 pub fn take_over(host: Host, id: &str, old: &[&str], now: impl FnOnce(&Saved) -> Vec<(&'static str, String)>) {
@@ -69,5 +97,13 @@ mod tests {
         let saved = Saved::of(&[("name", b"me"), ("on", &[1]), ("off", &[0])]);
         assert_eq!((saved.text("name"), saved.text("other")), (Some("me"), None));
         assert_eq!((saved.on("on"), saved.on("off"), saved.on("other")), (Some(true), Some(false), None));
+        assert_eq!(Saved::of(&[("on", ON.as_bytes())]).on("on"), Some(true));
+    }
+
+    #[test]
+    fn a_list_becomes_a_tables_rows() {
+        assert_eq!(listed(Some(" spider,, blood ")), [["spider"], ["blood"]]);
+        assert_eq!(table("words", &listed(None)), []);
+        assert_eq!(table("words", &listed(Some("a,b"))), [("words", "a\u{1e}b".to_owned())]);
     }
 }

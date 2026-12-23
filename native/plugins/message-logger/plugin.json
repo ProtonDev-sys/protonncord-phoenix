@@ -21,7 +21,7 @@
       {"kind": "section", "title": "Leave out"},
       {"kind": "switch", "id": "bots", "title": "Bots", "checked": true},
       {"kind": "switch", "id": "self", "title": "Your own messages", "checked": false},
-      {"kind": "input", "id": "users", "title": "People, chats and servers", "value": "", "shape": "people chats channels servers", "menu": "Never Log"}
+      {"kind": "input", "id": "skip", "title": "People, chats and servers", "value": "", "shape": "people chats channels servers", "menu": "Never Log"}
     ]
   }
 }

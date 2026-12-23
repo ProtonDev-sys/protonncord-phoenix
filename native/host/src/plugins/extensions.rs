@@ -351,7 +351,7 @@ pub(super) unsafe extern "C" fn set_decorator(
         };
         let owner = context.generation.id();
         let Some(decorator) = decorator else {
-            crate::header::set_decorator(owner, None);
+            crate::header::set_decorator(owner, &context.id, None);
             return OK;
         };
         let generation = context.generation.clone();
@@ -368,9 +368,9 @@ pub(super) unsafe extern "C" fn set_decorator(
             });
             (answer == i32::from(protoncord_phoenix_api::HEADER_CHANGE)).then_some(output)
         });
-        crate::header::set_decorator(owner, Some(call));
+        crate::header::set_decorator(owner, &context.id, Some(call));
         if !context.generation.is_active() {
-            crate::header::set_decorator(owner, None);
+            crate::header::set_decorator(owner, &context.id, None);
             return INVALID_STATE;
         }
         OK
@@ -531,7 +531,7 @@ pub(super) unsafe extern "C" fn set_member_decorator(
         };
         let owner = context.generation.id();
         let Some(decorator) = decorator else {
-            crate::member_rows::set_decorator(owner, None);
+            crate::member_rows::set_decorator(owner, &context.id, None);
             return OK;
         };
         let generation = context.generation.clone();
@@ -548,9 +548,9 @@ pub(super) unsafe extern "C" fn set_member_decorator(
             });
             (answer == i32::from(protoncord_phoenix_api::MEMBER_LIST_CHANGE)).then_some(output)
         });
-        crate::member_rows::set_decorator(owner, Some(call));
+        crate::member_rows::set_decorator(owner, &context.id, Some(call));
         if !context.generation.is_active() {
-            crate::member_rows::set_decorator(owner, None);
+            crate::member_rows::set_decorator(owner, &context.id, None);
             return INVALID_STATE;
         }
         OK

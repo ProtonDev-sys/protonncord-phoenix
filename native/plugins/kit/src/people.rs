@@ -9,7 +9,7 @@
 
 use crate::{
     header::{Headed, author_id, headed},
-    kept,
+    saved,
 };
 use protoncord_phoenix_api::{
     Host, PEOPLE, Settings, Shape,
@@ -149,7 +149,7 @@ pub struct People {
 
 impl People {
     pub fn load(host: Host, key: &'static str, bare: bool) -> Self {
-        let pairs = read(&kept::text(host, key).unwrap_or_default(), bare);
+        let pairs = read(&saved::text(host, key).unwrap_or_default(), bare);
         Self { host, key, bare, pairs: Mutex::new(pairs) }
     }
 
@@ -168,7 +168,7 @@ impl People {
         let text = found.met.then(|| written(&pairs));
         drop(pairs);
         if let Some(text) = text {
-            let _ = kept::write(self.host, self.key, &text);
+            let _ = saved::write(self.host, self.key, &text);
         }
         Some(found)
     }
@@ -220,7 +220,7 @@ impl People {
         }
         let text = (*pairs != before).then(|| written(&pairs));
         drop(pairs);
-        Some(text.is_some_and(|text| kept::write(self.host, self.key, &text).is_ok()))
+        Some(text.is_some_and(|text| saved::write(self.host, self.key, &text).is_ok()))
     }
 }
 
