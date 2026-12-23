@@ -2207,10 +2207,14 @@ type Values = &'static [(&'static str, &'static [u8])];
 const SEEDS: &[(&str, &str, Values)] = &[
     // Sent links are left as typed, so the shown one is the renderer's.
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
+    // As earlier versions of these three saved them, so what they take over
+    // is checked too.
     ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
     // Pale and opaque, so OCR still reads the blue link over it.
     ("url-highlighter", "protonncord.url-highlighter", &[("patterns", b"*example.com/spancheck*"), ("colour", b"#ffe680ff")]),
     ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
+    // To imperial units, whatever this PC's region uses.
+    ("unit-converter", "protonncord.unit-converter", &[("metric", b"Imperial")]),
     ("client-theme", "protonncord.client-theme", &[("colour", b"#1f2b22")]),
     ("font-loader", "protonncord.font-loader", &[("text", b"Courier New"), ("code", b"Times New Roman")]),
     ("custom-user-colors", "protonncord.custom-user-colors", &[("colors", b"Protonn=#ff0000")]),
@@ -5435,15 +5439,22 @@ fn edit_and_delete_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::capture(window)?.save(&captures.join("logger-deleted.bmp"));
     waited?;
 
-    // Both are listed on the plugin's page, newest first.
-    let shown = |text: &str| text.starts_with("Deleted");
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, "MessageLogger", shown, "logger-page")?;
-    let row = |what: &str| lines.iter().position(|shown| shown.text.starts_with(what));
+    // Both are listed on the plugin's page, newest first, each with a tag.
+    // The options under them are for "Deleted messages" and "Edited
+    // messages".
+    let tagged = |text: &str, tag: &str| text.contains(tag) && !text.contains("messages");
+    crate::e2e::plugin_page(phoenix, window, captures, "MessageLogger", |text| tagged(text, "Deleted"), "logger-page")?;
+    let lines = crate::e2e::read_page(phoenix, window, captures, "logger-page")?;
+    let row = |tag: &str| lines.iter().filter(|shown| tagged(&shown.text, tag)).map(|shown| shown.y).min();
     match (row("Deleted"), row("Edited")) {
         (Some(deleted), Some(edited)) if deleted < edited => {}
         _ => return Err("the page does not list the deleted message above the edited one; see logger-page.bmp".into()),
     }
-    if lines.iter().filter(|shown| shown.text.contains(stamp)).count() < 2 {
+    // A line may have been read twice, so its height counts.
+    let mut said: Vec<i32> = lines.iter().filter(|shown| shown.text.contains(stamp)).map(|shown| shown.y).collect();
+    said.sort_unstable();
+    said.dedup_by(|a, b| *a - *b < 10);
+    if said.len() < 2 {
         return Err("the page does not show what the line said twice; see logger-page.bmp".into());
     }
     Ok(())
@@ -6024,7 +6035,7 @@ fn hide_and_show_media(phoenix: &Phoenix, captures: &Path) -> Result {
         Some(next) if next.text.contains("Media hidden") => {}
         next => return Err(format!("the line under the sent one reads {:?}, not \"Media hidden\"", next.map(|line| &line.text))),
     }
-    pick_from_the_menu(window, captures, "media-show", &line, &lines, "Show Media")?;
+    pick_from_the_menu(window, captures, "media-show", &line, &lines, "Hide or Show Media")?;
     thread::sleep(Duration::from_secs(2));
     let (_, shown) = media_under(window, captures, "media-back", stamp)?;
     if shown < before / 2.0 {
@@ -7653,7 +7664,7 @@ fn block_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
         .into_iter()
         .find(|next| next.text.contains("Blocked sticker"))
         .ok_or("the chat is not shown again after the page; see sticker-closed.bmp")?;
-    pick_from_the_menu_at(window, captures, "sticker-unblock", named.center(), "Unblock Sticker")?;
+    pick_from_the_menu_at(window, captures, "sticker-unblock", named.center(), "Block or Unblock Sticker")?;
     thread::sleep(Duration::from_secs(3));
     let (capture, lines) = at_present(window, captures, "sticker-back")?;
     let back = colour_under(&capture, &lines, &stamp)?;

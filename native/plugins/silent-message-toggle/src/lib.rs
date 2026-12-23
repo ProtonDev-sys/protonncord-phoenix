@@ -13,9 +13,15 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+const HERE: &str = "This chat";
+const EVERYWHERE: &str = "Every chat";
+const DESCRIPTION: &str = "A button beside the message box sends messages without notifying anyone.";
+
 const OPTIONS: &[Opt] = &[
+    // In the order of the switch this was.
+    Opt::choice("everywhere", "The button is for", "", &[HERE, EVERYWHERE], HERE),
     Opt::switch("once", "Turn off after one message", "", true),
-    Opt::switch("everywhere", "One setting for every conversation", "", false),
+    Opt::only("once", "off"),
     Opt::switch("remember", "Keep it after a restart", "", false),
 ];
 const NAMESPACE: &str = "state";
@@ -23,7 +29,7 @@ const NAMESPACE: &str = "state";
 /// Where messages are sent silently.
 #[derive(Default)]
 struct Silent {
-    /// With "One setting for every conversation".
+    /// With the button for every chat.
     everywhere: bool,
     channels: BTreeSet<u64>,
 }
@@ -51,29 +57,37 @@ fn silenced(body: &str) -> Option<String> {
 }
 
 impl Shared {
+    fn is_everywhere(&self) -> bool {
+        self.options.text("everywhere") == EVERYWHERE
+    }
+
+    /// Whether what is on outlives a restart. It does not when it is only
+    /// ever for the next message.
+    fn remembers(&self) -> bool {
+        self.options.on("remember") && !self.options.on("once")
+    }
+
     fn is_silent(&self, channel: u64) -> bool {
+        let everywhere = self.is_everywhere();
         let silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.options.on("everywhere") { silent.everywhere } else { silent.channels.contains(&channel) }
+        if everywhere { silent.everywhere } else { silent.channels.contains(&channel) }
     }
 
     fn set_silent(&self, channel: u64, on: bool) {
-        {
-            let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.options.on("everywhere") {
-                silent.everywhere = on;
-            } else if on {
-                silent.channels.insert(channel);
-            } else {
-                silent.channels.remove(&channel);
-            }
+        let everywhere = self.is_everywhere();
+        let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
+        if everywhere {
+            silent.everywhere = on;
+        } else if on {
+            silent.channels.insert(channel);
+        } else {
+            silent.channels.remove(&channel);
         }
-        self.save();
-        self.show(channel);
     }
 
     /// Keeps the state across restarts when asked to, else forgets it.
     fn save(&self) {
-        let remember = self.options.on("remember");
+        let remember = self.remembers();
         let silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
         let mut bytes = vec![u8::from(remember && silent.everywhere)];
         if remember {
@@ -92,16 +106,21 @@ impl Shared {
         let Some((&everywhere, channels)) = bytes.split_first() else { return };
         let mut silent = self.silent.lock().unwrap_or_else(PoisonError::into_inner);
         silent.everywhere = everywhere == 1;
-        silent.channels =
-            channels.chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap_or_default())).collect();
+        silent.channels = channels.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
     }
 
     /// The button: in `channel` when it has a state of its own, and the
     /// default everywhere else.
     fn show(&self, channel: u64) {
         let settings = self.options.settings();
-        let look = |on: bool| if on { (COMPOSER_ACTIVE, "Silent: messages here notify no one") } else { (COMPOSER_NEUTRAL, "Send silently") };
-        if self.options.on("everywhere") {
+        let everywhere = self.is_everywhere();
+        let silent = match (self.options.on("once"), everywhere) {
+            (true, _) => "Your next message notifies no one",
+            (false, true) => "Your messages notify no one",
+            (false, false) => "Your messages here notify no one",
+        };
+        let look = |on: bool| if on { (COMPOSER_ACTIVE, silent) } else { (COMPOSER_NEUTRAL, "Send silently") };
+        if everywhere {
             let (state, tooltip) = look(self.is_silent(0));
             let _ = settings.set_composer(0, state, tooltip);
             if channel != 0 {
@@ -124,6 +143,10 @@ impl Shared {
     fn event(self: &Arc<Self>, id: &str, channel: u64, value: u8) {
         if id == COMPOSER_EVENT_ID {
             self.set_silent(channel, !self.is_silent(channel));
+            if self.remembers() {
+                self.save();
+            }
+            self.show(channel);
             return;
         }
         if self.options.handle(id, value).unwrap_or(false) {
@@ -134,7 +157,12 @@ impl Shared {
                 for channel in old.channels {
                     let _ = self.options.settings().set_composer(channel, COMPOSER_HIDDEN, "");
                 }
-                self.show(0);
+            }
+            // The buttons say what they do now.
+            let channels = self.silent.lock().unwrap_or_else(PoisonError::into_inner).channels.clone();
+            self.show(0);
+            for channel in channels {
+                self.show(channel);
             }
             self.save();
         }
@@ -144,7 +172,7 @@ impl Shared {
 impl Plugin for SilentMessageToggle {
     fn new(host: Host) -> Result<Self, Status> {
         let shared = Shared { host, options: Options::load(host, OPTIONS)?, silent: Mutex::default() };
-        if shared.options.on("remember") {
+        if shared.remembers() {
             shared.load();
         }
         Ok(Self { shared: Arc::new(shared) })
@@ -153,7 +181,7 @@ impl Plugin for SilentMessageToggle {
     fn start(&mut self) -> Result<(), Status> {
         let user: *mut c_void = (self as *mut Self).cast();
         let shared = &self.shared;
-        shared.options.publish("SilentMessageToggle", "A button beside the message box sends your next messages without notifying anyone.")?;
+        shared.options.publish("SilentMessageToggle", DESCRIPTION)?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_event), user)? };
@@ -169,10 +197,11 @@ impl Plugin for SilentMessageToggle {
             }
             let body = silenced(outgoing.body);
             if hooked.options.on("once") {
+                hooked.set_silent(outgoing.channel, false);
                 // The button changes after the hook has answered.
                 let later = Arc::clone(&hooked);
                 let channel = outgoing.channel;
-                if let Ok(task) = hooked.host.tasks().and_then(|tasks| tasks.spawn(move || later.set_silent(channel, false))) {
+                if let Ok(task) = hooked.host.tasks().and_then(|tasks| tasks.spawn(move || later.show(channel))) {
                     task.detach();
                 }
             }

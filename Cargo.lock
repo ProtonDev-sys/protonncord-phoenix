@@ -1620,7 +1620,6 @@ name = "protonncord-no-blocked-messages-plugin"
 version = "0.4.28"
 dependencies = [
  "protoncord-phoenix-api",
- "serde",
  "serde_json",
 ]
 

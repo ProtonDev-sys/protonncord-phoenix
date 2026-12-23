@@ -15,8 +15,9 @@
     "title": "UrlHighlighter",
     "description": "Highlights links that match your patterns.",
     "items": [
-      {"kind": "input", "id": "patterns", "title": "Links to highlight", "hint": "*github.com/*, …"},
-      {"kind": "input", "id": "colour", "title": "Colour", "hint": "#faa61a", "value": "#faa61a"}
+      {"kind": "input", "id": "links", "title": "", "value": "", "shape": "table github.com, or *.org/wiki/*"},
+      {"kind": "input", "id": "colour", "title": "Colour", "value": "#faa61a", "shape": "colour"},
+      {"kind": "input", "id": "strength", "title": "Strength", "value": "35", "shape": "slider 10 100 5 %"}
     ]
   }
 }

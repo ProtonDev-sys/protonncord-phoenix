@@ -1,7 +1,7 @@
 //! SilentTyping: Vencord's plugin of the same name for Phoenix. While it
 //! hides typing, Phoenix's typing requests never reach Discord, so nobody
 //! sees "is typing" for you. A button beside the message box turns hiding
-//! on and off.
+//! on and off; without it typing is always hidden.
 
 use protoncord_phoenix_api::{
     COMPOSER_ACTIVE, COMPOSER_EVENT_ID, COMPOSER_HIDDEN, COMPOSER_NEUTRAL, Host, PcStr, Plugin, REQUEST_STOP,
@@ -34,23 +34,19 @@ impl SilentTyping {
         let rules: &[(&str, u32)] = if state.hide { &[(TYPING, REQUEST_STOP)] } else { &[] };
         self.requests.set_rules(rules)?;
         let (look, icon, tooltip) = match (state.button, state.hide) {
-            (false, _) => return self.settings.set_composer(0, COMPOSER_HIDDEN, ""),
+            (false, _) => (COMPOSER_HIDDEN, "EyeSlash", ""),
             (true, true) => (COMPOSER_ACTIVE, "EyeSlash", "Typing is hidden"),
             (true, false) => (COMPOSER_NEUTRAL, "Keyboard", "Typing is shown"),
         };
-        // An older Phoenix without either icon keeps the lock.
+        // Typing is hidden on a Phoenix that has no place for the button, or
+        // not the icon, too.
         let _ = self.settings.set_composer_icon(icon);
-        self.settings.set_composer(0, look, tooltip)
+        let _ = self.settings.set_composer(0, look, tooltip);
+        Ok(())
     }
 
     fn publish(&self, state: State) -> Result<(), Status> {
         self.settings.set_items(&[
-            SettingsItem::Switch {
-                id: "hide",
-                title: "Hide that you are typing",
-                subtitle: "",
-                checked: state.hide,
-            },
             SettingsItem::Switch {
                 id: "button",
                 title: "Button beside the message box",
@@ -83,7 +79,7 @@ impl Plugin for SilentTyping {
     fn new(host: Host) -> Result<Self, Status> {
         let stored = host.storage()?.begin_read(NAMESPACE)?.get(b"state")?;
         let state = match stored.as_deref() {
-            Some([hide, button]) => State { hide: *hide != 0, button: *button != 0 },
+            Some([hide, button]) => State { hide: *hide != 0 || *button == 0, button: *button != 0 },
             _ => State { hide: true, button: true },
         };
         Ok(Self { host, settings: host.settings()?, requests: host.requests()?, state: Mutex::new(state) })
@@ -106,8 +102,7 @@ unsafe extern "C" fn on_action(user: *mut c_void, id: PcStr, _channel: u64, valu
         let plugin = unsafe { &*user.cast::<SilentTyping>() };
         let Ok(id) = (unsafe { id.as_str() }) else { return };
         match id {
-            "hide" => plugin.change(|state| state.hide = value != 0),
-            "button" => plugin.change(|state| state.button = value != 0),
+            "button" => plugin.change(|state| *state = State { hide: state.hide || value == 0, button: value != 0 }),
             COMPOSER_EVENT_ID => plugin.change(|state| state.hide = !state.hide),
             _ => {}
         }

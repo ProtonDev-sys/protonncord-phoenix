@@ -15,7 +15,7 @@
     "title": "ContentWarning",
     "description": "Hides messages holding your trigger words behind a spoiler.",
     "items": [
-      {"kind": "input", "id": "words", "title": "Trigger words", "hint": "spider, blood"},
+      {"kind": "input", "id": "triggers", "title": "", "value": "", "shape": "table Word or phrase"},
       {"kind": "switch", "id": "name", "title": "Say which words it holds", "checked": true}
     ]
   }

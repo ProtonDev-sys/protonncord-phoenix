@@ -124,8 +124,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | FindReply | Jump to the first reply to a message from its menu | done |
 | RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
-| HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
-| HideMessages | Hide Message on a message's menu takes it out of chat until Phoenix restarts, or for good. Hiding DMs from the list is not done yet | done |
+| HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds, and brings them back. Upstream HideMedia | done |
+| HideMessages | Hide Message on a message's menu takes it out of chat until its settings page shows it again. Hiding DMs from the list is not done yet | done |
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
 | UnsuppressEmbeds | Allows you to unsuppress embeds in messages | done |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
@@ -138,7 +138,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
 | ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers can colour a link's text and background but not add a card or other element |
-| UrlHighlighter | URL patterns to highlight using glob patterns | done |
+| UrlHighlighter | Links matching your patterns get a background colour | done |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
 | PinIcon | Puts a pin on the author line of pinned messages | done |
@@ -207,7 +207,7 @@ Needs: `events`, which has notifications
 | BetterSessions | New sign-in alerts | done: a notification for each device that signs in, read every ten minutes; renaming devices is not ported |
 | BypassStatus | Pings through Do Not Disturb | planned: needs Phoenix to notify during Do Not Disturb; the hook Phoenix asks can stop a notification, but it says no for muted and focused conversations too, so saying yes there is not sound |
 | OnePingPerDM | Select the type of DM for the plugin to affect | done |
-| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
+| SilenceUsers | The people you pick never ping you or count toward badges | done |
 | NotificationTitle | Makes desktop notifications more informative | planned: Phoenix builds the Windows notification from the message's text lines and a header title in one function, now found; a check cannot make a notification arrive, which needs another account to message the test account |
 | NotificationVolume | Plays notification sounds, and their previews in settings, at a volume you set | done |
 | ToastNotifications | Show notifications as toasts inside the client | done |

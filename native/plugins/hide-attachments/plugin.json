@@ -14,8 +14,6 @@
   "settings": {
     "title": "HideAttachments",
     "description": "Right-click a message to hide its attachments and embeds.",
-    "items": [
-      {"kind": "section", "title": "Hidden media"}
-    ]
+    "items": []
   }
 }

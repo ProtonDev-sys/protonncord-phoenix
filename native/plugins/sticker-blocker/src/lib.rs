@@ -1,11 +1,12 @@
 //! StickerBlocker: Block Sticker on a message's menu blocks the message's
-//! stickers. A message with a blocked sticker is drawn without it, with a
-//! line saying which. The plugin's page lists them, each with Unblock.
+//! stickers, and unblocks those that are. A message with a blocked sticker
+//! is drawn without it, with a line saying which. The plugin's page lists
+//! them, each with Unblock.
 
 use protoncord_phoenix_api::{
-    Host, INVALID_ARGUMENT, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_STICKER, MENU_MESSAGE, MenuClick, MenuItem, PcStr,
-    Plugin, Status, export_plugin,
-    options::{Opt, Options, Row},
+    Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_STICKER, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status,
+    export_plugin,
+    options::{Options, Row},
 };
 use protonncord_plugin_kit::{
     clicked_message, id_field,
@@ -13,22 +14,18 @@ use protonncord_plugin_kit::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::BTreeMap,
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 const NAMESPACE: &str = "blocked";
 const KEY: &[u8] = b"stickers";
 const BLOCK: &str = "block";
-const UNBLOCK: &str = "unblock";
 /// The settings button that unblocks one sticker: this and its ID.
 const UNBLOCK_ONE: &str = "unblock:";
-/// Messages whose stickers are remembered for the menu.
-const REMEMBERED: usize = 2048;
-
-const OPTIONS: &[Opt] =
-    &[Opt::section("Blocked stickers", "")];
+/// The most rows the page has room for.
+const MOST_ROWS: usize = 200;
 
 /// Blocked stickers by ID, with their names, as saved.
 type Blocked = BTreeMap<u64, String>;
@@ -66,32 +63,38 @@ fn answer(blocked: &Blocked, stickers: &[Sticker]) -> Option<String> {
     Change { hide_stickers: true, accessories: vec![line], ..Change::default() }.answer()
 }
 
-/// The stickers of messages drawn lately, for the menu, which is not told
-/// them.
-#[derive(Default)]
-struct Seen {
-    stickers: HashMap<u64, Vec<Sticker>>,
-    order: VecDeque<u64>,
+/// The stickers of the message a menu was opened on, from the click's target.
+fn clicked_stickers(target: &str) -> Vec<Sticker> {
+    let Some(message) = clicked_message(target) else { return Vec::new() };
+    let list = message.get("stickers").and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter_map(|sticker| {
+            let name = sticker.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+            Some(Sticker { id: id_field(sticker, "id").filter(|&id| id != 0)?, name })
+        })
+        .collect()
 }
 
-impl Seen {
-    fn remember(&mut self, message: u64, stickers: &[Sticker]) {
-        if self.stickers.insert(message, stickers.to_vec()).is_none() {
-            self.order.push_back(message);
-            if self.order.len() > REMEMBERED
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.stickers.remove(&oldest);
-            }
+/// Blocks `stickers`, or if any of them is blocked unblocks them. Returns
+/// whether they are blocked now.
+fn toggle(blocked: &mut Blocked, stickers: Vec<Sticker>) -> bool {
+    let any = stickers.iter().any(|sticker| blocked.contains_key(&sticker.id));
+    for sticker in stickers {
+        if any {
+            blocked.remove(&sticker.id);
+        } else {
+            blocked.insert(sticker.id, sticker.name);
         }
     }
+    !any
 }
 
 struct Shared {
     host: Host,
     options: Options,
     blocked: RwLock<Blocked>,
-    seen: Mutex<Seen>,
 }
 
 impl Shared {
@@ -114,36 +117,21 @@ impl Shared {
     }
 
     fn render(&self, json: &str) -> Option<String> {
-        let message = message(json)?;
-        if message.stickers.is_empty() {
+        let blocked = self.blocked.read().unwrap_or_else(PoisonError::into_inner);
+        if blocked.is_empty() || json.contains(r#""stickers":[]"#) {
             return None;
         }
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).remember(message.id, &message.stickers);
-        answer(&self.blocked.read().unwrap_or_else(PoisonError::into_inner), &message.stickers)
+        answer(&blocked, &message(json)?.stickers)
     }
 
-    /// Blocks the stickers of message `id`, or with `block` false unblocks
-    /// them.
-    fn set_message(&self, id: u64, block: bool) {
-        let stickers = self.seen.lock().unwrap_or_else(PoisonError::into_inner).stickers.get(&id).cloned();
-        let Some(stickers) = stickers else {
-            self.host.log(LogLevel::INFO, "that message has no sticker");
+    fn clicked(&self, click: &MenuClick<'_>) {
+        let stickers = clicked_stickers(click.target);
+        if click.item != BLOCK || stickers.is_empty() {
             return;
-        };
-        let mut blocked = self.blocked.write().unwrap_or_else(PoisonError::into_inner);
-        let mut changed = false;
-        for sticker in stickers {
-            changed |= if block {
-                blocked.insert(sticker.id, sticker.name).is_none()
-            } else {
-                blocked.remove(&sticker.id).is_some()
-            };
         }
-        drop(blocked);
-        if changed {
-            self.host.log(LogLevel::INFO, if block { "blocked a sticker" } else { "unblocked a sticker" });
-            self.changed();
-        }
+        let blocks = toggle(&mut self.blocked.write().unwrap_or_else(PoisonError::into_inner), stickers);
+        self.host.log(LogLevel::INFO, if blocks { "blocked a sticker" } else { "unblocked a sticker" });
+        self.changed();
     }
 
     fn unblock(&self, id: u64) {
@@ -161,65 +149,30 @@ impl Shared {
         self.show();
     }
 
-    /// The menu's items, Unblock Sticker only while some are blocked, and a
-    /// row for each blocked sticker.
+    /// The menu's item, on messages with a sticker, and a row for each
+    /// blocked one.
     fn show(&self) {
         let blocked = self.blocked.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let set = |flags| self.host.menus().and_then(|menus| menus.set_items(&items(!blocked.is_empty(), flags)));
-        // A host older than the sticker flag refuses it; there the items
-        // show on every message.
-        let set = match set(MENU_ITEM_NEEDS_STICKER) {
-            Err(INVALID_ARGUMENT) => set(0),
-            set => set,
-        };
-        if let Err(status) = set {
-            self.host.log(LogLevel::WARN, &format!("could not set the menu items: {status}"));
+        // An item is the same on every message, so while some are blocked
+        // it says both of what it does.
+        let label = if blocked.is_empty() { "Block Sticker" } else { "Block or Unblock Sticker" };
+        let item = MenuItem { menu: MENU_MESSAGE, id: BLOCK, label, flags: MENU_ITEM_NEEDS_STICKER, icon: MENU_ICON_NONE };
+        if let Err(status) = self.host.menus().and_then(|menus| menus.set_items(&[item])) {
+            self.host.log(LogLevel::WARN, &format!("could not set the menu item: {status}"));
         }
-        let rows = if blocked.is_empty() {
-            vec![Row::Text { title: "None blocked".into(), subtitle: String::new() }]
-        } else {
-            blocked
-                .iter()
-                .map(|(id, name)| Row::Button {
-                    id: format!("{UNBLOCK_ONE}{id}"),
-                    title: shown(name).to_owned(),
-                    subtitle: id.to_string(),
-                    label: "Unblock".into(),
-                })
-                .collect()
+        let row = |(id, name): (&u64, &String)| Row::Button {
+            id: format!("{UNBLOCK_ONE}{id}"),
+            title: shown(name).to_owned(),
+            subtitle: String::new(),
+            label: "Unblock".into(),
         };
-        let _ = self.options.set_extra(rows);
+        let _ = self.options.set_extra(blocked.iter().take(MOST_ROWS).map(row).collect());
     }
 
-    fn setting(&self, id: &str, value: u8) {
-        match id.strip_prefix(UNBLOCK_ONE).and_then(|id| id.parse().ok()) {
-            Some(sticker) => self.unblock(sticker),
-            None => {
-                let _ = self.options.handle(id, value);
-            }
+    fn setting(&self, id: &str) {
+        if let Some(sticker) = id.strip_prefix(UNBLOCK_ONE).and_then(|id| id.parse().ok()) {
+            self.unblock(sticker);
         }
-    }
-}
-
-/// Block Sticker, and Unblock Sticker while some are blocked, each only on
-/// messages with a sticker where the host can tell.
-fn items(any_blocked: bool, flags: u32) -> Vec<MenuItem<'static>> {
-    let item = |id, label| MenuItem { menu: MENU_MESSAGE, id, label, flags, icon: MENU_ICON_NONE };
-    let mut items = vec![item(BLOCK, "Block Sticker")];
-    if any_blocked {
-        items.push(item(UNBLOCK, "Unblock Sticker"));
-    }
-    items
-}
-
-fn clicked(shared: &Shared, click: &MenuClick<'_>) {
-    let block = match click.item {
-        BLOCK => true,
-        UNBLOCK => false,
-        _ => return,
-    };
-    if let Some(id) = clicked_message(click.target).and_then(|message| id_field(&message, "id")) {
-        shared.set_message(id, block);
     }
 }
 
@@ -229,12 +182,7 @@ struct StickerBlocker {
 
 impl Plugin for StickerBlocker {
     fn new(host: Host) -> Result<Self, Status> {
-        let shared = Shared {
-            host,
-            options: Options::load(host, OPTIONS)?,
-            blocked: RwLock::default(),
-            seen: Mutex::default(),
-        };
+        let shared = Shared { host, options: Options::load(host, &[])?, blocked: RwLock::default() };
         Ok(Self { shared: Arc::new(shared) })
     }
 
@@ -249,18 +197,18 @@ impl Plugin for StickerBlocker {
         let render = Arc::clone(shared);
         shared.host.render()?.set(move |shown| render.render(shown.json))?;
         let menu = Arc::clone(shared);
-        shared.host.menus()?.set_handler(move |click| clicked(&menu, click))?;
+        shared.host.menus()?.set_handler(move |click| menu.clicked(click))?;
         shared.show();
         Ok(())
     }
 }
 
-unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
+unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, _value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the user pointer is the plugin's `Arc<Shared>`.
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         if let Ok(id) = unsafe { id.as_str() } {
-            shared.setting(id, value);
+            shared.setting(id);
         }
     });
 }
@@ -304,20 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn the_items_need_a_sticker_and_unblock_needs_a_blocked_one() {
-        let ids = |items: Vec<MenuItem<'static>>| items.into_iter().map(|item| (item.id, item.flags)).collect::<Vec<_>>();
-        assert_eq!(ids(items(false, MENU_ITEM_NEEDS_STICKER)), [(BLOCK, MENU_ITEM_NEEDS_STICKER)]);
-        assert_eq!(ids(items(true, 0)), [(BLOCK, 0), (UNBLOCK, 0)]);
+    fn the_clicked_message_gives_its_stickers() {
+        let target = r#"{"message":{"id":"5","stickers":[{"id":"7","name":"Wave"},{"id":"8"},{"name":"none"},null]}}"#;
+        assert_eq!(clicked_stickers(target), [sticker(7, "Wave"), sticker(8, "")]);
+        assert!(clicked_stickers(r#"{"message":{"id":"5"}}"#).is_empty());
+        assert!(clicked_stickers("not json").is_empty());
     }
 
     #[test]
-    fn the_menu_remembers_recent_messages_only() {
-        let mut seen = Seen::default();
-        for message in 0..(REMEMBERED as u64 + 10) {
-            seen.remember(message, &[sticker(1, "a")]);
-        }
-        assert_eq!(seen.stickers.len(), REMEMBERED);
-        assert!(!seen.stickers.contains_key(&0));
-        assert!(seen.stickers.contains_key(&(REMEMBERED as u64 + 9)));
+    fn the_item_blocks_and_unblocks() {
+        let mut blocked = Blocked::new();
+        assert!(toggle(&mut blocked, vec![sticker(7, "Wave"), sticker(8, "Hi")]));
+        assert_eq!(blocked.len(), 2);
+        // One of a message's two is enough for its item to unblock.
+        assert!(!toggle(&mut blocked, vec![sticker(8, "Hi"), sticker(9, "New")]));
+        assert_eq!(blocked.keys().copied().collect::<Vec<_>>(), [7]);
     }
 }
