@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::CloseHandle,
@@ -21,15 +21,26 @@ pub struct Phoenix {
 }
 
 impl Phoenix {
-    /// Starts Phoenix with ProtonnCord, keeping everything in `home`.
+    /// Starts Phoenix with ProtonnCord, keeping everything in `home`, signed
+    /// in as the account the checks act as.
     pub fn launch(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
-        let launcher = files::release().join("protoncord.exe");
         let data = test_data()?;
+        wait_to_sign_in()?;
+        Self::launch_with(home, environment, &data)
+    }
+
+    /// The same, signed in to no account: for a check that needs none.
+    pub fn launch_signed_out(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
+        Self::launch_with(home, environment, &signed_out_data()?)
+    }
+
+    fn launch_with(home: &Path, environment: &[(&str, &str)], data: &Path) -> Result<Self> {
+        let launcher = files::release().join("protoncord.exe");
         // A check may give Phoenix a data folder of its own.
         let used = environment
             .iter()
             .find(|(name, _)| *name == DATA_DIR)
-            .map_or_else(|| data.clone(), |(_, folder)| PathBuf::from(folder));
+            .map_or_else(|| data.to_owned(), |(_, folder)| PathBuf::from(folder));
         fresh_start(&used);
         let output = Command::new(&launcher)
             .args([
@@ -41,7 +52,7 @@ impl Phoenix {
             ])
             // Posted mouse input counts as the mouse's own.
             .env("PROTONCORD_TEST_INPUT", "1")
-            .env(DATA_DIR, &data)
+            .env(DATA_DIR, data)
             .envs(environment.iter().copied())
             .output()
             .map_err(|error| format!("cannot run {}: {error}", launcher.display()))?;
@@ -99,6 +110,45 @@ pub const DATA_DIR: &str = "LIBDISCORD_DATA_DIR";
 /// folder it uses.
 pub fn fresh_start(data: &Path) {
     let _ = fs::remove_file(data.join("boot-state"));
+}
+
+/// A data folder with no account in it: Phoenix comes up on its login page.
+pub fn signed_out_data() -> Result<PathBuf> {
+    let data = files::root().join("target").join("protoncord-test").join("phoenix-data-signed-out");
+    fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
+    files::replace(&data.join("accounts.json"), b"[]").map_err(|error| error.to_string())?;
+    Ok(data)
+}
+
+/// The most times the tests sign the account in within [`SIGN_IN_TIME`].
+const MOST_SIGN_INS: usize = 6;
+const SIGN_IN_TIME: Duration = Duration::from_secs(600);
+
+/// Waits until the account has not been signed in too often of late, by any
+/// checkout's tests, and counts one more. On 2026-12-23 a check that started
+/// Phoenix twenty times in a few minutes was followed by Discord ending the
+/// account's session, on every client of the user's: it is their account.
+pub fn wait_to_sign_in() -> Result {
+    let profile = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
+    let kept = PathBuf::from(profile).join(".protonncord").join("test-sign-ins");
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let of_late: Vec<u64> = fs::read_to_string(&kept)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .filter(|at| now.saturating_sub(*at) < SIGN_IN_TIME.as_secs())
+            .collect();
+        if of_late.len() < MOST_SIGN_INS {
+            let lines: Vec<String> = of_late.iter().chain(Some(&now)).map(u64::to_string).collect();
+            return fs::create_dir_all(kept.parent().unwrap_or(&kept))
+                .and_then(|()| fs::write(&kept, lines.join("\n")))
+                .map_err(|error| format!("cannot write {}: {error}", kept.display()));
+        }
+        let wait = (SIGN_IN_TIME.as_secs() + 1).saturating_sub(now.saturating_sub(of_late[0]));
+        println!("the test account has signed in {} times in ten minutes: waiting {wait} s", of_late.len());
+        thread::sleep(Duration::from_secs(wait));
+    }
 }
 
 /// `LIBDISCORD_DATA_DIR`, when already set, is used as it is.
