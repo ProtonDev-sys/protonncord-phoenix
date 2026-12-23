@@ -10,7 +10,7 @@ use protonncord_plugin_kit::ids;
 use serde_json::json;
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[Opt::section("Silence", ""), Opt::field("users", "Users", "User IDs", "")];
+const OPTIONS: &[Opt] = &[Opt::people("users", "People", "Never Ping Me")];
 
 /// The rules for the users written in `text`.
 fn rules(text: &str) -> String {

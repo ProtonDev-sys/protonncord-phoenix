@@ -1036,6 +1036,15 @@ impl Directory {
         names.join(", ")
     }
 
+    /// A conversation's name, a server's channel with its server's.
+    fn channel_title(&self, id: u64) -> String {
+        let name = self.channel_name(id);
+        match self.channels.get(&id).and_then(|channel| self.guilds.get(&channel.guild)) {
+            Some(server) if !name.is_empty() => format!("#{name} in {server}"),
+            _ => name,
+        }
+    }
+
     /// Who is in a voice channel, as far as the host has seen.
     fn in_voice(&self, channel: u64) -> Vec<u64> {
         let mut users: Vec<u64> = self.voice.iter().filter(|&(_, &now)| now == channel).map(|(&user, _)| user).collect();
@@ -1107,6 +1116,49 @@ pub(crate) fn user(id: u64) -> Option<(String, bool)> {
     let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
     let bot = directory.users.get(&id)?.bot;
     Some((directory.user_name(id), bot))
+}
+
+/// The account's friends and everyone it has a DM with, by ID and name.
+pub(crate) fn people() -> Vec<(u64, String)> {
+    const FRIEND: i64 = 1;
+    const DM: i64 = 1;
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    let friends = directory.relationships.iter().filter(|(_, relationship)| relationship.kind == FRIEND).map(|(&user, _)| user);
+    let written_to = directory.channels.values().filter(|channel| channel.kind == DM).flat_map(|channel| channel.recipients.iter().copied());
+    let users: std::collections::BTreeSet<u64> = friends.chain(written_to).collect();
+    users.into_iter().map(|user| (user, directory.user_name(user))).collect()
+}
+
+/// The conversations the host knows, by ID and name: the account's DMs, its
+/// group DMs and the channels of servers, whichever are asked for.
+pub(crate) fn conversations(dms: bool, groups: bool, channels: bool) -> Vec<(u64, String)> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    // Text, voice and announcement channels, stages and forums; no
+    // categories or threads.
+    let wanted = |kind: i64| match kind {
+        1 => dms,
+        3 => groups,
+        0 | 2 | 5 | 13 | 15 => channels,
+        _ => false,
+    };
+    directory.channels.iter().filter(|(_, channel)| wanted(channel.kind)).map(|(&id, _)| (id, directory.channel_title(id))).collect()
+}
+
+/// What a conversation is called where it stands by itself: a server's
+/// channel with its server.
+pub(crate) fn channel_title(id: u64) -> Option<String> {
+    let title = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).channel_title(id);
+    (!title.is_empty()).then_some(title)
+}
+
+/// The account's servers, by ID and name.
+pub(crate) fn servers() -> Vec<(u64, String)> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    directory.guilds.iter().map(|(&id, name)| (id, name.as_ref().to_owned())).collect()
+}
+
+pub(crate) fn server_name(id: u64) -> Option<String> {
+    DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).guilds.get(&id).map(|name| name.as_ref().to_owned())
 }
 
 pub(crate) fn lookup(kind: u32, id: u64) -> Option<String> {

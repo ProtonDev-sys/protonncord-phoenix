@@ -18,6 +18,14 @@
 //! it while it is empty ([`Opt::field`]), and a number is held to its range
 //! as it is typed ([`Opt::number`]); a subtitle is for what the row cannot
 //! show, such as what happens later or elsewhere.
+//!
+//! What can be set by hand is not typed: a number whose feel matters more
+//! than its digits is a slider ([`Opt::slider`]), a colour has a picker
+//! ([`Opt::colour`]), and people, conversations and servers are picked by
+//! name, or in their own menu ([`Opt::people`], [`Opt::list`]). None of
+//! them needs anything of the plugin but reading the text; [`Options::ids`]
+//! reads a list. Two ways to do a thing are a choice of two, not a switch
+//! that says "not the other".
 
 use super::*;
 use std::sync::{Mutex, PoisonError};
@@ -25,6 +33,8 @@ use std::sync::{Mutex, PoisonError};
 const NAMESPACE: &str = "options";
 /// The longest text option kept.
 const MAX_TEXT: usize = 4000;
+/// The longest table, in bytes: what the host takes.
+const MAX_TABLE: usize = 32 * 1024;
 
 /// One option on the page.
 #[derive(Clone, Copy)]
@@ -45,8 +55,12 @@ pub enum Opt {
     /// A number from `low` to `high`, kept and read as text: whole where
     /// both of those are.
     Number { id: &'static str, title: &'static str, low: f64, high: f64, default: &'static str },
+    /// Text set by hand: a slider's number, a colour, or a list's IDs.
+    Shaped { id: &'static str, title: &'static str, hint: &'static str, shape: Shape<'static>, default: &'static str },
     /// A heading for the options after it.
     Section { title: &'static str, subtitle: &'static str },
+    /// The options after it depend on another; see [`Opt::only`].
+    Only { id: &'static str, is: &'static str },
 }
 
 impl Opt {
@@ -68,6 +82,51 @@ impl Opt {
     /// again: the field shows which.
     pub const fn number(id: &'static str, title: &'static str, low: f64, high: f64, default: &'static str) -> Self {
         Self::Number { id, title, low, high, default }
+    }
+
+    /// A number from `low` to `high` in steps of `step`, dragged, and shown
+    /// with `unit` after it, such as `%` or `px`.
+    pub const fn slider(
+        id: &'static str,
+        title: &'static str,
+        (low, high, step): (f64, f64, f64),
+        unit: &'static str,
+        default: &'static str,
+    ) -> Self {
+        Self::Shaped { id, title, hint: "", shape: Shape::Slider { low, high, step, unit }, default }
+    }
+
+    /// A colour, kept as `#rrggbb`. With no `default` it may be none, which
+    /// the empty field calls `hint`.
+    pub const fn colour(id: &'static str, title: &'static str, hint: &'static str, default: &'static str) -> Self {
+        Self::Shaped { id, title, hint, shape: Shape::Colour { optional: default.is_empty() }, default }
+    }
+
+    /// People picked by name. `menu` is the item a person's own menu has
+    /// for it, ticked for one who is picked: right-clicking them is how
+    /// anybody can be. [`Options::ids`] gives who they are.
+    pub const fn people(id: &'static str, title: &'static str, menu: &'static str) -> Self {
+        Self::list(id, title, PEOPLE, menu)
+    }
+
+    /// As [`Opt::people`], of any of [`PEOPLE`], [`CHATS`], [`CHANNELS`]
+    /// and [`SERVERS`], ORed together.
+    pub const fn list(id: &'static str, title: &'static str, of: u8, menu: &'static str) -> Self {
+        Self::Shaped { id, title, hint: "", shape: Shape::List { of, menu }, default: "" }
+    }
+
+    /// Entries the user writes, a row for each, such as what to replace and
+    /// what with: `columns` say what goes in each cell while it is empty.
+    /// [`Options::rows`] gives them.
+    pub const fn table(id: &'static str, title: &'static str, columns: &'static [&'static str]) -> Self {
+        Self::Shaped { id, title, hint: "", shape: Shape::Table { columns }, default: "" }
+    }
+
+    /// The options after this, up to the next section or the next of these,
+    /// show only while the option `id` is `is`: the name a choice has, or
+    /// `on` or `off` for a switch. They keep what they are set to.
+    pub const fn only(id: &'static str, is: &'static str) -> Self {
+        Self::Only { id, is }
     }
 
     /// One of `options`, 2 to [`MAX_CHOICES`] names, `default` being one
@@ -92,8 +151,9 @@ impl Opt {
             | Self::Text { id, .. }
             | Self::Field { id, .. }
             | Self::Number { id, .. }
+            | Self::Shaped { id, .. }
             | Self::Choice { id, .. } => Some(id),
-            Self::Section { .. } => None,
+            Self::Section { .. } | Self::Only { .. } => None,
         }
     }
 }
@@ -148,6 +208,64 @@ fn held(typed: &str, low: f64, high: f64) -> Option<String> {
     Some(if whole { held.round() } else { held }.to_string())
 }
 
+/// `text` as a field of this shape keeps it: a slider's number in its
+/// range, a colour as `#rrggbb`, a list's IDs, a table's rows. `None` for
+/// what is none.
+fn shaped(typed: &str, shape: &Shape<'_>) -> Option<String> {
+    let text = typed.trim();
+    match *shape {
+        Shape::Slider { low, high, step, .. } => {
+            let number = text.trim_end_matches('%').trim_end().replace(',', ".").parse::<f64>().ok().filter(|number| !number.is_nan())?;
+            let number = number.clamp(low, high);
+            Some(if step.fract() == 0.0 { number.round() } else { number }.to_string())
+        }
+        Shape::Colour { optional: true } if text.is_empty() => Some(String::new()),
+        Shape::Colour { .. } => {
+            let digits = text.strip_prefix('#').unwrap_or(text);
+            let six = match digits.len() {
+                3 => digits.chars().flat_map(|digit| [digit, digit]).collect(),
+                _ => digits.to_owned(),
+            };
+            (six.len() == 6 && six.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| format!("#{}", six.to_ascii_lowercase()))
+        }
+        Shape::List { .. } => Some(ids_in(text).iter().map(u64::to_string).collect::<Vec<_>>().join(", ")),
+        // Empty rows among the others stay: the user may be about to fill
+        // one, and those after it keep their places.
+        Shape::Table { .. } => (typed.len() <= MAX_TABLE).then(|| typed.trim_end_matches([ROW_END, CELL_END]).to_owned()),
+    }
+}
+
+/// The rows of a table's text that have anything in them, each with
+/// `columns` cells.
+fn rows_of(text: &str, columns: usize) -> Vec<Vec<String>> {
+    text.split(ROW_END)
+        .map(|row| {
+            let mut cells: Vec<String> = row.split(CELL_END).take(columns).map(str::to_owned).collect();
+            cells.resize(columns, String::new());
+            cells
+        })
+        .filter(|cells| cells.iter().any(|cell| !cell.trim().is_empty()))
+        .collect()
+}
+
+/// A table's text for `rows`, as [`Options::set_text`] takes it.
+pub fn table_text<R: AsRef<[C]>, C: AsRef<str>>(rows: &[R]) -> String {
+    let plain = |cell: &C| cell.as_ref().replace(|letter: char| letter.is_control(), " ");
+    let row = |row: &R| row.as_ref().iter().map(plain).collect::<Vec<_>>().join(&CELL_END.to_string());
+    rows.iter().map(row).collect::<Vec<_>>().join(&ROW_END.to_string())
+}
+
+/// The Discord IDs in `text`, however they are parted, each once.
+pub fn ids_in(text: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> = Vec::new();
+    for id in text.split(|letter: char| !letter.is_ascii_digit()).filter(|run| run.len() >= 15).filter_map(|run| run.parse().ok()) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// A plugin's options and their values.
 pub struct Options {
     host: Host,
@@ -179,6 +297,9 @@ pub enum Row {
     /// A text field that says `hint` while it is empty; with `search`,
     /// Discord's search bar, whose text is sent as it is typed.
     Field { id: String, title: String, subtitle: String, value: String, hint: String, search: bool },
+    /// A field set by hand; see [`Shape`]. The plugin answers it itself, as
+    /// an input: its handler is told, and `input_text` reads it.
+    Shaped { id: String, title: String, subtitle: String, value: String, hint: String, shape: Shape<'static> },
     /// A line of text or a switch with a few words in a tag at its end.
     Tagged(String, Box<Row>),
     /// A row that folds away under the row above it, whose title opens
@@ -230,6 +351,9 @@ impl Row {
             Self::Field { id, title, subtitle, value, hint, search } => {
                 SettingsItem::Field { id, title, subtitle, value, hint, search: *search }
             }
+            Self::Shaped { id, title, subtitle, value, hint, shape } => {
+                SettingsItem::Shaped { id, title, subtitle, value, hint, shape: *shape }
+            }
             Self::Tagged(_, row) | Self::Under(row) => row.item(names),
         }
     }
@@ -256,11 +380,19 @@ impl Options {
                         .and_then(|bytes| held(std::str::from_utf8(&bytes).ok()?, low, high))
                         .unwrap_or_else(|| default.to_owned()),
                 ),
+                // Or before it was set by hand.
+                Opt::Shaped { ref shape, default, .. } => Value::Text(
+                    saved.and_then(|bytes| shaped(std::str::from_utf8(&bytes).ok()?, shape)).unwrap_or_else(|| default.to_owned()),
+                ),
+                // A switch before it was a choice of two: off was the first.
+                Opt::Choice { options, .. } if matches!(saved.as_deref(), Some([0 | 1])) && options.len() == 2 => {
+                    Value::Text(options[usize::from(saved.is_some_and(|bytes| bytes == [1]))].to_owned())
+                }
                 Opt::Choice { options, default, .. } => {
                     let saved = saved.and_then(|bytes| String::from_utf8(bytes).ok());
                     Value::Text(named(options, saved.as_deref().unwrap_or(default), default).to_owned())
                 }
-                Opt::Section { .. } => Value::Switch(false),
+                Opt::Section { .. } | Opt::Only { .. } => Value::Switch(false),
             });
         }
         Ok(Self {
@@ -292,6 +424,26 @@ impl Options {
             Some(Value::Text(text)) => text.clone(),
             _ => String::new(),
         }
+    }
+
+    /// Who or what is picked in a list.
+    pub fn ids(&self, id: &str) -> Vec<u64> {
+        ids_in(&self.text(id))
+    }
+
+    /// The rows of a table that have anything in them, each with a cell for
+    /// every column.
+    pub fn rows(&self, id: &str) -> Vec<Vec<String>> {
+        let columns = match self.index(id).map(|at| &self.options[at]) {
+            Some(Opt::Shaped { shape: Shape::Table { columns }, .. }) => columns.len(),
+            _ => return Vec::new(),
+        };
+        rows_of(&self.text(id), columns)
+    }
+
+    /// A slider's or a number's value; 0 for an ID that is neither.
+    pub fn number(&self, id: &str) -> f64 {
+        self.text(id).parse().unwrap_or(0.0)
     }
 
     /// Publishes the page with every option as it is now, then the
@@ -330,8 +482,23 @@ impl Options {
         let mut items = Vec::with_capacity(lead.len() + self.options.len() + extra.len() + 1);
         let plain = |item| SettingsRow { item, tag: "", under: false };
         items.extend(lead.iter().zip(&lead_names).map(|(row, names)| row.row(names)));
+        let mut shows = true;
         for (index, option) in self.options.iter().enumerate() {
+            match *option {
+                Opt::Section { .. } => shows = true,
+                Opt::Only { id, is } => {
+                    shows = self.index(id).is_some_and(|at| match &values[at] {
+                        Value::Switch(on) => (if *on { "on" } else { "off" }) == is,
+                        Value::Text(text) => text == is,
+                    });
+                }
+                _ => {}
+            }
+            if !shows || matches!(option, Opt::Only { .. }) {
+                continue;
+            }
             items.push(plain(match *option {
+                Opt::Only { .. } => continue,
                 Opt::Section { title, subtitle } => SettingsItem::Section { title, subtitle },
                 Opt::Switch { id, title, subtitle, .. } => {
                     SettingsItem::Switch { id, title, subtitle, checked: values[index] == Value::Switch(true) }
@@ -344,6 +511,9 @@ impl Options {
                 }
                 Opt::Number { id, title, default, .. } => {
                     SettingsItem::Field { id, title, subtitle: "", value: values[index].text(), hint: default, search: false }
+                }
+                Opt::Shaped { id, title, hint, shape, .. } => {
+                    SettingsItem::Shaped { id, title, subtitle: "", value: values[index].text(), hint, shape }
                 }
                 Opt::Choice { id, title, subtitle, options, .. } => {
                     let chosen = match &values[index] {
@@ -388,12 +558,23 @@ impl Options {
                 }
                 Ok(changed)
             }
+            Opt::Shaped { ref shape, .. } => {
+                let typed = self.typed(id)?;
+                let changed = match shaped(&typed, shape) {
+                    Some(text) => self.set(at, Value::Text(text))?,
+                    None => false,
+                };
+                if !changed {
+                    self.republish()?;
+                }
+                Ok(changed)
+            }
             // The number of the option picked.
             Opt::Choice { options, .. } => match options.get(usize::from(value)) {
                 Some(option) => self.set(at, Value::Text((*option).to_owned())),
                 None => Ok(false),
             },
-            Opt::Section { .. } => Ok(false),
+            Opt::Section { .. } | Opt::Only { .. } => Ok(false),
         }
     }
 
@@ -414,12 +595,13 @@ impl Options {
     /// Changes a text option from the plugin's own code, such as a preset
     /// button, and saves it.
     pub fn set_text(&self, id: &str, text: &str) -> Result<bool, Status> {
-        match self.index(id) {
-            Some(at) if matches!(self.options[at], Opt::Text { .. } | Opt::Field { .. } | Opt::Number { .. }) => {
-                self.set(at, Value::Text(text.trim().chars().take(MAX_TEXT).collect()))
-            }
-            _ => Err(INVALID_ARGUMENT),
-        }
+        let at = self.index(id).ok_or(INVALID_ARGUMENT)?;
+        let text = match &self.options[at] {
+            Opt::Text { .. } | Opt::Field { .. } | Opt::Number { .. } => text.trim().chars().take(MAX_TEXT).collect(),
+            Opt::Shaped { shape, .. } => shaped(text, shape).ok_or(INVALID_ARGUMENT)?,
+            _ => return Err(INVALID_ARGUMENT),
+        };
+        self.set(at, Value::Text(text))
     }
 
     /// Shows `notice` at the foot of the page until it is cleared with "".
@@ -451,7 +633,43 @@ impl Options {
 
 #[cfg(test)]
 mod tests {
-    use super::held;
+    use super::{PEOPLE, Shape, held, rows_of, shaped, table_text};
+
+    #[test]
+    fn a_table_is_read_as_it_was_written() {
+        let rules = [["brb", "be right back"], ["", ""], [" - ", "\u{2013}\n"]];
+        let text = table_text(&rules);
+        assert_eq!(rows_of(&text, 2), [["brb", "be right back"], [" - ", "\u{2013} "]]);
+        // Only what is empty at the end goes; a row's place is kept.
+        let table = Shape::Table { columns: &["Find", "Replace with"] };
+        assert_eq!(shaped(&text, &table).as_deref(), Some(text.as_str()));
+        assert_eq!(shaped(&format!("{text}\u{1e}\u{1f}"), &table).as_deref(), Some(text.as_str()));
+        assert_eq!(shaped(&"a".repeat(40_000), &table), None);
+        assert_eq!(rows_of("", 2), Vec::<Vec<String>>::new());
+        assert_eq!(rows_of("word", 3), [["word", "", ""]]);
+    }
+
+    #[test]
+    fn what_is_set_by_hand_is_kept_as_its_shape_has_it() {
+        let volume = Shape::Slider { low: 0.0, high: 100.0, step: 1.0, unit: "%" };
+        assert_eq!(shaped("250", &volume).as_deref(), Some("100"));
+        assert_eq!(shaped("loud", &volume), None);
+        let speed = Shape::Slider { low: 0.5, high: 2.0, step: 0.1, unit: "" };
+        assert_eq!(shaped("1.2", &speed).as_deref(), Some("1.2"));
+        let whole_ends = Shape::Slider { low: 1.0, high: 3.0, step: 0.1, unit: "" };
+        assert_eq!(shaped("1.7", &whole_ends).as_deref(), Some("1.7"));
+        let colour = Shape::Colour { optional: false };
+        assert_eq!(shaped("FFF", &colour).as_deref(), Some("#ffffff"));
+        assert_eq!(shaped("#FAA61A", &colour).as_deref(), Some("#faa61a"));
+        assert_eq!(shaped("red", &colour), None);
+        assert_eq!(shaped("", &colour), None);
+        assert_eq!(shaped("", &Shape::Colour { optional: true }).as_deref(), Some(""));
+        let people = Shape::List { of: PEOPLE, menu: "" };
+        assert_eq!(
+            shaped("<@123456789012345678>  223456789012345678, someone", &people).as_deref(),
+            Some("123456789012345678, 223456789012345678")
+        );
+    }
 
     #[test]
     fn a_number_is_held_to_its_range() {

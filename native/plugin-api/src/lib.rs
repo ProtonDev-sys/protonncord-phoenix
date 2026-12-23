@@ -1263,6 +1263,7 @@ fn encode_settings_rows(rows: &[SettingsRow<'_>]) -> (Vec<SettingsItemV1>, Vec<S
             SettingsItem::Choice { options, .. } => options.join("\n"),
             SettingsItem::Field { value, hint, .. } if !hint.is_empty() => format!("{value}\n{hint}"),
             SettingsItem::Field { value, .. } => value.to_owned(),
+            SettingsItem::Shaped { value, hint, shape, .. } => format!("{value}\n{hint}\n{}", shape.lines()),
             _ => String::new(),
         })
         .collect();
@@ -1283,6 +1284,7 @@ fn encode_settings_rows(rows: &[SettingsRow<'_>]) -> (Vec<SettingsItemV1>, Vec<S
                 SettingsItem::Field { id, title, subtitle, search, .. } => {
                     (SETTINGS_ITEM_INPUT | if search { SETTINGS_ITEM_SEARCH } else { 0 }, id, title, subtitle, joined.as_str(), 0)
                 }
+                SettingsItem::Shaped { id, title, subtitle, .. } => (SETTINGS_ITEM_INPUT, id, title, subtitle, joined.as_str(), 0),
                 SettingsItem::Input { id, title, subtitle, value, secret } => {
                     (SETTINGS_ITEM_INPUT, id, title, subtitle, if secret { "" } else { value }, u8::from(secret))
                 }
@@ -1315,6 +1317,59 @@ pub struct SettingsRow<'a> {
     /// Whether it folds away under the row above it; see
     /// [`SETTINGS_ITEM_UNDER`].
     pub under: bool,
+}
+
+/// How a [`SettingsItem::Shaped`] input is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape<'a> {
+    /// By dragging: a number from `low` to `high` in steps of `step`, with
+    /// `unit`, such as `%`, after it.
+    Slider { low: f64, high: f64, step: f64, unit: &'a str },
+    /// With a colour picker: `#rrggbb`, or nothing where it is `optional`.
+    Colour { optional: bool },
+    /// By name: the IDs of who and what is picked, parted by commas. `of`
+    /// says what can be: [`PEOPLE`], [`CHATS`], [`CHANNELS`] and
+    /// [`SERVERS`], ORed together. `menu` names an item for the menu of
+    /// each person, channel or server, ticked for one that is picked, which
+    /// picks it or takes it off; "" for none.
+    List { of: u8, menu: &'a str },
+    /// As a table, a row for each entry and an empty one to add another:
+    /// what each of its 1 to [`MAX_COLUMNS`] columns takes, shown where a
+    /// cell is empty. Its text is the rows, parted by [`ROW_END`], each its
+    /// cells parted by [`CELL_END`]; empty ones may be among them.
+    Table { columns: &'a [&'a str] },
+}
+
+/// The most columns a [`Shape::Table`] has.
+pub const MAX_COLUMNS: usize = 4;
+/// Parts the rows of a [`Shape::Table`]'s text: ASCII's record separator.
+pub const ROW_END: char = '\u{1e}';
+/// Parts a row's cells: ASCII's unit separator.
+pub const CELL_END: char = '\u{1f}';
+
+/// Users, in a [`Shape::List`].
+pub const PEOPLE: u8 = 1;
+/// DMs and group DMs. With [`PEOPLE`], a DM is the person it is with.
+pub const CHATS: u8 = 2;
+/// The channels of servers.
+pub const CHANNELS: u8 = 4;
+pub const SERVERS: u8 = 8;
+
+impl Shape<'_> {
+    /// The lines of an input's label that say so, after its hint.
+    fn lines(&self) -> String {
+        match self {
+            Self::Slider { low, high, step, unit } => format!("slider {low} {high} {step} {unit}").trim_end().to_owned(),
+            Self::Colour { optional: false } => "colour".to_owned(),
+            Self::Colour { optional: true } => "colour optional".to_owned(),
+            Self::List { of, menu } => {
+                let words = [(PEOPLE, "people"), (CHATS, "chats"), (CHANNELS, "channels"), (SERVERS, "servers")];
+                let words: Vec<&str> = words.iter().filter(|(kind, _)| of & kind != 0).map(|(_, word)| *word).collect();
+                format!("{}\n{menu}", words.join(" ")).trim_end().to_owned()
+            }
+            Self::Table { columns } => format!("table {}", columns.join("|")),
+        }
+    }
 }
 
 /// A row of a plugin's settings page; see [`Settings::set_items`].
@@ -1361,6 +1416,18 @@ pub enum SettingsItem<'a> {
         value: &'a str,
         hint: &'a str,
         search: bool,
+    },
+    /// An input that is set by hand, not typed in; see [`Shape`]. To the
+    /// plugin it is one like any other: `value` is a number, a colour or
+    /// IDs, and `input_text` reads what it was set to. An earlier 1.9 host
+    /// refuses a page with one.
+    Shaped {
+        id: &'a str,
+        title: &'a str,
+        subtitle: &'a str,
+        value: &'a str,
+        hint: &'a str,
+        shape: Shape<'a>,
     },
     /// Options, one chosen; see [`SETTINGS_ITEM_CHOICE`]. Hosts before ABI
     /// 1.9 refuse a page with one.

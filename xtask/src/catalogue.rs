@@ -507,7 +507,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &["[protonncord.silence-users] active", "a plugin set notification rules: 0 silenced users"],
     environment: &[],
     within: Duration::from_secs(60),
-    action: Some(silence_yourself),
+    action: Some(silence_the_test_user),
 }, Check {
     // As for SilenceUsers: the host takes the rule; a DM can only ping
     // from another account.
@@ -1028,7 +1028,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &["[protonncord.ignore-calls] active", "calls ignored from 1"],
     environment: &[],
     within: Duration::from_secs(60),
-    action: Some(ignore_your_own_calls),
+    action: Some(ignore_the_test_users_calls),
 }, Check {
     folder: "copy-attachment-links",
     lines: &["[protonncord.copy-attachment-links] active", "copied an attachment's link"],
@@ -4558,16 +4558,35 @@ fn send_a_tracked_link(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// Gives TextReplace a rule, sends a line it applies to, and checks the
-/// line was sent replaced.
+/// Writes TextReplace a rule in the table on its page, sends a line it
+/// applies to, and checks the line was sent replaced.
 fn send_with_a_rule(phoenix: &Phoenix, captures: &Path) -> Result {
-    // The captures sit in the test home; the plugin's data beside them.
-    let home = captures.parent().ok_or("the captures have no home")?;
-    let rules = home.join("data").join("protonncord.text-replace").join("rules.json");
-    let text = r#"{"strings":[{"find":"brbcheck","replace":"be right back check"}],"regexes":[]}"#;
-    std::fs::write(&rules, text).map_err(|error| format!("{}: {error}", rules.display()))?;
-    // The plugin looks at the file every two seconds.
-    thread::sleep(Duration::from_secs(5));
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let shown = |text: &str| text.starts_with("Find, or");
+    crate::e2e::plugin_page(phoenix, window, captures, "TextReplace", shown, "replace-page")?;
+    crate::e2e::type_in_cell(phoenix, window, captures, "Find, or", "brbcheck", "replace-find")?;
+    // The row has its text now, and an empty one is under it: the cell
+    // beside the text is the first of the two.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let beside = loop {
+        let lines = crate::e2e::read_page(phoenix, window, captures, "replace-found")?;
+        let empty = lines.iter().filter(|line| line.text.starts_with("Replace with"));
+        let (first, last) = (empty.clone().min_by_key(|line| line.y), empty.max_by_key(|line| line.y));
+        if let (Some(first), Some(last)) = (first, last)
+            && last.y > first.y + 20
+        {
+            break first.clone();
+        }
+        if Instant::now() > deadline {
+            return Err("no row was added under the rule; see replace-found.bmp".into());
+        }
+        thread::sleep(Duration::from_millis(400));
+    };
+    crate::e2e::type_in(phoenix, window, captures, &beside, "be right back check");
+    thread::sleep(Duration::from_secs(2));
+    crate::e2e::read_page(phoenix, window, captures, "replace-rule")?;
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
     let (line, lines) = send_a_line(phoenix, captures, "replace", "brbcheck")?;
     let shown = stamped_line(&lines, &line)?;
     if shown.contains("be right back check") { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", not replaced")) }
@@ -5126,20 +5145,56 @@ fn wait_for_page(window: HWND, captures: &Path, name: &str, test: impl Fn(&[scre
     }
 }
 
-/// Lists the account itself in SilenceUsers, whose own messages never ping
-/// anyway, and waits for the host to take the rule.
-fn silence_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "SilenceUsers", "Users", &account, "silence")?;
-    phoenix.wait_for_log("a plugin set notification rules: 1 silenced users", 1, Duration::from_secs(15))
+/// Puts the test conversation's other side on the list `row` of `plugin`'s
+/// page from its dropdown, takes them off with their chip, and puts them on
+/// again with `item` on their own menu. The log says `on` when they are on
+/// the list and `off` when nobody is, with a count of what it said before.
+fn list_the_test_user(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, item: &str, (on, off): (&str, &str), name: &str) -> Result {
+    let person = crate::live::CONVERSATION;
+    let said = |text: &str| phoenix.log().matches(text).count();
+    // Who the account knows arrives once Discord is connected.
+    account_id(phoenix)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, plugin, |shown| shown == row, &format!("{name}-page"))?;
+    let before = said(on);
+    crate::e2e::choose_in_row(phoenix, window, captures, row, person, person, &format!("{name}-pick"))?;
+    phoenix.wait_for_log(on, before + 1, Duration::from_secs(15))?;
+    thread::sleep(Duration::from_secs(1));
+    let lines = crate::e2e::read_page(phoenix, window, captures, &format!("{name}-picked"))?;
+    let heading = lines.iter().find(|line| line.text == row).ok_or("the list's row is gone")?;
+    let chip = lines
+        .iter()
+        .filter(|line| line.y > heading.bottom && line.y < heading.bottom + 90 && line.text.starts_with(person))
+        .min_by_key(|line| line.y)
+        .ok_or_else(|| format!("{person} is not shown on the list; see {name}-picked.bmp"))?;
+    let before = said(off);
+    let (x, y) = chip.center();
+    screen::click(window, x, y);
+    phoenix.wait_for_log(off, before + 1, Duration::from_secs(15))?;
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(2));
+    let (window, _) = crate::live::open_conversation(phoenix, captures, name)?;
+    let mute = format!("Mute @{person}");
+    let menu = MenuOn { window, row: person, confirm: Some(&mute) };
+    let before = said(on);
+    click_in_menu(window, captures, &format!("{name}-listed"), menu.at()?, menu.confirm, item)?;
+    phoenix.wait_for_log(on, before + 1, Duration::from_secs(15))?;
+    // Ticked now, for looking at.
+    open_menu(window, captures, &format!("{name}-ticked"), menu.at()?, &[Some(item)])?;
+    screen::press_escape(window);
+    Ok(())
 }
 
-/// Lists the account itself in IgnoreCalls, and waits for the host to take
-/// the rule.
-fn ignore_your_own_calls(phoenix: &Phoenix, captures: &Path) -> Result {
-    let account = account_id(phoenix)?;
-    set_text_option(phoenix, captures, "IgnoreCalls", "Calls from", &account, "ignore-calls")?;
-    phoenix.wait_for_log("calls ignored from 1", 1, Duration::from_secs(15))
+/// Silences the test user from the page and from their menu.
+fn silence_the_test_user(phoenix: &Phoenix, captures: &Path) -> Result {
+    let said = ("a plugin set notification rules: 1 silenced users", "a plugin set notification rules: 0 silenced users");
+    list_the_test_user(phoenix, captures, "SilenceUsers", "People", "Never Ping Me", said, "silence")
+}
+
+/// Ignores the test user's calls, the same ways, and waits for the host to
+/// take the rule each time.
+fn ignore_the_test_users_calls(phoenix: &Phoenix, captures: &Path) -> Result {
+    list_the_test_user(phoenix, captures, "IgnoreCalls", "Calls from", "Ignore Calls", ("calls ignored from 1", "calls ignored from 0"), "ignore-calls")
 }
 
 /// Waits for the DM list to hide both of the test account's counts, and

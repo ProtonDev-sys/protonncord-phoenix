@@ -15,6 +15,7 @@ pub(crate) mod locate;
 mod overlay;
 mod placed;
 mod remembered;
+pub(crate) mod shaped;
 mod sidebar;
 mod slider;
 mod theme_editor;
@@ -38,6 +39,7 @@ pub(crate) fn developer_icon() -> u16 {
 use crate::sites::Sites;
 use protoncord_hook::Image;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     path::{Path, PathBuf},
@@ -166,6 +168,13 @@ pub(crate) struct Look {
     /// An input that is a search bar.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) search: bool,
+    /// How an input is set, where it is not typed in.
+    #[serde(skip_serializing_if = "shaped::Shape::is_line")]
+    pub(crate) shape: shaped::Shape,
+    /// For a list: the item in the menu of what it lists that puts that on
+    /// the list and takes it off.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) menu: String,
 }
 
 /// A row of a plugin's settings page.
@@ -245,6 +254,29 @@ impl PageItem {
         }
     }
 
+    /// The row with whom and what its words mention by name.
+    pub(crate) fn with_names(&self) -> Cow<'_, Self> {
+        let (Self::Text { title, subtitle, .. }
+        | Self::Section { title, subtitle }
+        | Self::Button { title, subtitle, .. }
+        | Self::Switch { title, subtitle, .. }
+        | Self::Input { title, subtitle, .. }
+        | Self::Choice { title, subtitle, .. }) = self;
+        let (Cow::Borrowed(_), Cow::Borrowed(_)) = (shaped::named(title), shaped::named(subtitle)) else {
+            let mut item = self.clone();
+            let (Self::Text { title, subtitle, .. }
+            | Self::Section { title, subtitle }
+            | Self::Button { title, subtitle, .. }
+            | Self::Switch { title, subtitle, .. }
+            | Self::Input { title, subtitle, .. }
+            | Self::Choice { title, subtitle, .. }) = &mut item;
+            *title = shaped::named(title).into_owned();
+            *subtitle = shaped::named(subtitle).into_owned();
+            return Cow::Owned(item);
+        };
+        Cow::Borrowed(self)
+    }
+
     /// Whether it folds away under the row above it.
     pub(crate) fn is_under(&self) -> bool {
         self.look().is_some_and(|look| look.under)
@@ -265,7 +297,10 @@ fn input_of(key: &str) -> Option<(&str, u64, &str)> {
 
 /// Sends an input row's new text to its plugin: the row's ID, which it
 /// answers by reading the text.
-pub(crate) fn commit_input(key: &str, _: &str) {
+pub(crate) fn commit_input(key: &str, text: &str) {
+    if shaped::write_cell(key, text) {
+        return;
+    }
     if let Some((plugin, channel, id)) = input_of(key)
         && !dispatch(plugin, id, channel, 0)
     {
@@ -277,9 +312,29 @@ pub(crate) fn commit_input(key: &str, _: &str) {
 /// them; a field being typed in keeps what is typed.
 pub(crate) fn show_inputs(plugin: &str, channel: u64, items: &[PageItem]) {
     for item in items {
-        if let PageItem::Input { id, value, .. } = item {
-            field::set_text(&input_key(plugin, channel, id), value);
+        if let PageItem::Input { id, value, look, .. } = item {
+            let key = input_key(plugin, channel, id);
+            if !look.shape.is_line() && shaped::is_past(&key, value) {
+                continue;
+            }
+            field::set_text(&key, value);
+            if let shaped::Shape::Table(columns) = &look.shape {
+                shaped::fill(&key, value, columns.len());
+            }
         }
+    }
+    if channel == 0 {
+        shaped::offer_in_menus(plugin, items);
+    }
+}
+
+/// A slider the host draws was moved: one of a plugin's page, or one of the
+/// theme editor.
+pub(crate) fn slid(key: &'static str, along: f32, done: bool) {
+    if input_of(key).is_some() {
+        shaped::slid_along(key, along, done);
+    } else {
+        theme_editor::slid(key, along, done);
     }
 }
 
@@ -598,6 +653,7 @@ fn choose_later(id: &str, item: &str, index: u8) -> bool {
 /// Removes an unloaded plugin's settings page, UI handler and composer
 /// buttons. What the page held stays remembered.
 pub(crate) fn unregister_provider(id: &str) {
+    crate::menus::set_lists(id, Vec::new());
     PAGES
         .write()
         .unwrap_or_else(PoisonError::into_inner)

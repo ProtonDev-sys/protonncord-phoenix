@@ -543,7 +543,7 @@ mod tests {
                     Row::Button { id, title, subtitle, label } => format!("{id} [{label}] {title} | {subtitle}"),
                     Row::Switch { id, title, subtitle, checked } => format!("{id} {} {title} | {subtitle}", if *checked { "on" } else { "off" }),
                     Row::Field { id, value, hint, .. } => format!("{id} = {value} ({hint})"),
-                    Row::Input { id, .. } | Row::Choice { id, .. } => id.clone(),
+                    Row::Input { id, .. } | Row::Choice { id, .. } | Row::Shaped { id, .. } => id.clone(),
                     Row::Tagged(tag, row) => format!("{} <{tag}>", of(row)),
                     Row::Under(row) => format!("> {}", of(row)),
                 }
@@ -678,7 +678,7 @@ mod tests {
                     item["under"] = json!(true);
                     item
                 }
-                Row::Tagged(..) | Row::Input { .. } => panic!("not on the first page"),
+                Row::Tagged(..) | Row::Input { .. } | Row::Shaped { .. } => panic!("not on the first page"),
             };
             // As the manifest leaves them out.
             item.as_object_mut().unwrap().retain(|key, value| key == "title" || (*value != json!("") && *value != json!(false)));
@@ -705,7 +705,7 @@ mod tests {
                     check(row);
                 }
                 Row::Under(row) => check(row),
-                Row::Button { id, .. } | Row::Switch { id, .. } | Row::Choice { id, .. } | Row::Input { id, .. } => {
+                Row::Button { id, .. } | Row::Switch { id, .. } | Row::Choice { id, .. } | Row::Input { id, .. } | Row::Shaped { id, .. } => {
                     assert!((1..=64).contains(&id.len()), "{id}");
                 }
                 Row::Field { id, hint, .. } => assert!((1..=64).contains(&id.len()) && hint.len() <= 200, "{id}"),

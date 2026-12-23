@@ -24,16 +24,18 @@ use std::{
 
 const TITLE: &str = "CursorBuddy";
 const DESCRIPTION: &str = "A pet that follows your mouse over Phoenix's window.";
+const ONEKO_NAME: &str = "Oneko";
+const HORSE_NAME: &str = "Fatass Horse";
+/// How often the pet steps, a second.
+const STEPS: f64 = 24.0;
 const OPTIONS: &[Opt] = &[
-    Opt::section("Buddy", ""),
-    Opt::switch("horse", "Fatass Horse, not Oneko", "", false),
-    Opt::number("speed", "Pixels a step", 0.0, 200.0, "10"),
-    Opt::number("fps", "Steps a second", 1.0, 60.0, "24"),
-    Opt::section("Oneko", ""),
-    Opt::field("fur", "Fur colour", "#FFFFFF", "#FFFFFF"),
-    Opt::field("outline", "Outline colour", "#000000", "#000000"),
-    Opt::section("Fatass Horse", ""),
-    Opt::number("size", "Size (pixels)", 16.0, 480.0, "120"),
+    Opt::choice("horse", "Pet", "", &[ONEKO_NAME, HORSE_NAME], ONEKO_NAME),
+    Opt::slider("speed", "Speed", (1.0, 40.0, 1.0), "", "10"),
+    Opt::only("horse", ONEKO_NAME),
+    Opt::colour("fur", "Fur", "", "#ffffff"),
+    Opt::colour("outline", "Outline", "", "#000000"),
+    Opt::only("horse", HORSE_NAME),
+    Opt::slider("size", "Size", (40.0, 320.0, 10.0), "px", "120"),
     Opt::switch("fade", "Fade near the mouse", "", true),
     Opt::switch("roam", "Roam when the mouse is still", "", true),
 ];
@@ -357,7 +359,7 @@ impl Shared {
     }
 
     fn fetch(self: &Arc<Self>, load: u64) {
-        let horse = self.options.on("horse");
+        let horse = self.options.text("horse") == HORSE_NAME;
         let request = Request { max_response: 4 << 20, timeout: Duration::from_secs(30), ..Request::get(if horse { HORSE } else { ONEKO }) };
         let bytes = match self.host.net().and_then(|net| net.request(&request)) {
             Ok((200, bytes)) => bytes,
@@ -386,7 +388,6 @@ impl Shared {
             self.host.log(LogLevel::WARN, "the host did not take the sprites");
             return;
         };
-        let fps = number(&self.options.text("fps"), 24.0, 1.0, 60.0);
         let speed = number(&self.options.text("speed"), 10.0, 0.0, 200.0) as f32;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.load != load {
@@ -405,7 +406,7 @@ impl Shared {
             Buddy::Cat(Cat::new())
         });
         state.sheet = Some(sheet);
-        let every = Duration::from_secs_f64(1.0 / fps);
+        let every = Duration::from_secs_f64(1.0 / STEPS);
         let shared = Arc::clone(self);
         state.timer = self.host.tasks().and_then(|tasks| tasks.every(every, every, move || shared.tick(speed))).ok();
         drop(state);

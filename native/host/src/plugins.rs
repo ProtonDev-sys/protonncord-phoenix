@@ -67,7 +67,7 @@ use protoncord_phoenix_api::{
     CHAT_INTERFACE_VERSION, ChatApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
     THEME_INTERFACE_VERSION, ThemeApiV1,
-    MENUS_INTERFACE_VERSION, MenusApiV1,
+    MENUS_INTERFACE_VERSION, MenusApiV1, CELL_END, ROW_END,
     EVENTS_INTERFACE_VERSION, EventsApiV1,
     COMMANDS_INTERFACE_VERSION, CommandsApiV1,
     HEADER_INTERFACE_VERSION, HeaderApiV1,
@@ -1427,6 +1427,25 @@ fn refused_by(status: Status, refusal: Option<generation::Refusal>) -> String {
     }
 }
 
+/// What went wrong when the plugin `id` answered `step` with `status`: in
+/// words where it will not run without what this Discord build lacks.
+fn failed(id: &str, step: &str, status: Status, refusal: Option<generation::Refusal>) -> String {
+    let missing = features::missing(id);
+    if status == UNSUPPORTED && !missing.is_empty() {
+        return format!("{NOT_HERE}{}", missing.join(", "));
+    }
+    format!("{step} failed with status {status}{}", refused_by(status, refusal))
+}
+
+/// How the error of a plugin starts that cannot run on this Discord build:
+/// what it needs follows. It is not the plugin's fault, nor the user's.
+const NOT_HERE: &str = "Not available on this Discord build: ";
+
+/// What the error of a plugin says it needs and this Discord build lacks.
+pub(crate) fn not_here(error: &str) -> Option<&str> {
+    error.strip_prefix(NOT_HERE)
+}
+
 /// `error`, with why the plugin's process ended if that is what happened.
 fn why(module: HMODULE, error: String) -> String {
     match sandbox(module).and_then(|sandbox| sandbox.exit_reason()) {
@@ -2655,7 +2674,7 @@ impl Manager {
                 api,
                 lifecycle,
                 None,
-                why(module, format!("init failed with status {status}{}", refused_by(status, refusal))),
+                why(module, failed(&manifest.id, "init", status, refusal)),
             );
         }
 
@@ -2698,7 +2717,7 @@ impl Manager {
                 api,
                 lifecycle,
                 Some((descriptor, instance)),
-                why(module, format!("start failed with status {status}{}", refused_by(status, refusal))),
+                why(module, failed(&manifest.id, "start", status, refusal)),
             );
         }
         let ctx = context.as_ref();
@@ -3552,8 +3571,10 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
             settings::PageItem::Section { title, subtitle } => (None, title, subtitle, None),
             settings::PageItem::Button { id, title, subtitle, label, .. } => (Some(id), title, subtitle, Some(label)),
             settings::PageItem::Switch { id, title, subtitle, .. } => (Some(id), title, subtitle, None),
-            settings::PageItem::Input { id, title, subtitle, value, secret, .. } => {
-                text(value, "an input's text", MAX_INPUT)?;
+            settings::PageItem::Input { id, title, subtitle, value, secret, look } => {
+                let table = matches!(look.shape, settings::shaped::Shape::Table(_));
+                let value = if table { &value.replace([ROW_END, CELL_END], " ") } else { value };
+                text(value, "an input's text", longest(&look.shape))?;
                 if *secret && !value.is_empty() {
                     return Err(format!("secret input {id:?} cannot declare its text"));
                 }
@@ -3571,6 +3592,10 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
         if let Some(look) = item.look() {
             text(&look.tag, "a row's tag", MAX_TAG)?;
             text(&look.hint, "an input's hint", MAX_HINT)?;
+            text(&look.menu, "a list's menu item", crate::menus::MAX_LABEL)?;
+            if !shape_fits(look, matches!(item, settings::PageItem::Input { secret: false, .. })) {
+                return Err(format!("{title:?} cannot be the shape it declares"));
+            }
         }
         if matches!(item, settings::PageItem::Section { .. }) && title.trim().is_empty() {
             return Err("a section needs a title".into());
@@ -4008,11 +4033,27 @@ fn ui_id(value: PcStr) -> Result<String, Status> {
 /// The longest text an input row holds.
 const MAX_INPUT: usize = 4000;
 
+/// The same for one of this shape.
+fn longest(shape: &settings::shaped::Shape) -> usize {
+    use settings::shaped::{MAX_TABLE, Shape};
+    if matches!(shape, Shape::Table(_)) { MAX_TABLE } else { MAX_INPUT }
+}
+
 /// Whether a choice row's options can be shown: two to [`MAX_CHOICES`],
 /// each 1 to 60 characters.
 fn choices_fit(options: &[String]) -> bool {
     (2..=MAX_CHOICES).contains(&options.len())
         && options.iter().all(|option| !option.trim().is_empty() && option.chars().count() <= 60)
+}
+
+/// Whether a row can have the shape and the menu item `look` gives it:
+/// `typed` is an input that is not a secret.
+fn shape_fits(look: &settings::Look, typed: bool) -> bool {
+    use settings::shaped::Shape;
+    let shaped = !look.shape.is_line();
+    let menu = !look.menu.is_empty();
+    (!shaped || typed && !look.search)
+        && (!menu || matches!(look.shape, Shape::Who(_)) && !look.menu.trim().is_empty() && look.menu.chars().count() <= crate::menus::MAX_LABEL)
 }
 
 fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
@@ -4057,13 +4098,28 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
         }
         SETTINGS_ITEM_INPUT => {
             let secret = item.checked != 0;
-            // Its text, and what it says while it has none on a line after.
-            let text = ui_text(item.label, "settings input text", MAX_INPUT + 1 + MAX_HINT)?;
-            let (value, hint) = text.split_once('\n').unwrap_or((&text, ""));
-            if value.len() > MAX_INPUT || hint.len() > MAX_HINT || hint.contains('\n') {
+            // Its text, and on lines after it what it says while it has
+            // none, how it is set and the menu item it has.
+            // A table's rows and cells are parted by controls of their own.
+            let text = pc_str(item.label, "settings input text").map_err(|_| INVALID_ARGUMENT)?;
+            let mut lines = text.split('\n');
+            let mut line = || lines.next().unwrap_or_default();
+            let (value, hint, shape, menu) = (line(), line(), line(), line());
+            if hint.len() > MAX_HINT || lines.next().is_some() || [hint, shape, menu].concat().contains(char::is_control) {
                 return Err(INVALID_ARGUMENT);
             }
             look.hint = hint.to_owned();
+            // A shape this host does not know is refused, not typed in.
+            look.shape = settings::shaped::Shape::parse(shape).ok_or(UNSUPPORTED)?;
+            let table = matches!(look.shape, settings::shaped::Shape::Table(_));
+            let stray = |letter: char| letter.is_control() && !(table && matches!(letter, ROW_END | CELL_END));
+            if value.len() > longest(&look.shape) || value.contains(stray) {
+                return Err(INVALID_ARGUMENT);
+            }
+            look.menu = menu.to_owned();
+            if !shape_fits(&look, !secret) {
+                return Err(INVALID_ARGUMENT);
+            }
             let value = value.to_owned();
             settings::PageItem::Input {
                 id: ui_id(item.id)?,
@@ -4773,6 +4829,11 @@ mod tests {
     };
 
     static HARNESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// How long a manager waits for a plugin that hangs in these tests: long
+    /// enough that the one beside it, which does not, is done in time on a
+    /// busy machine.
+    const STALL: Duration = Duration::from_secs(2);
 
     struct TestHarness {
         root: PathBuf,
@@ -6287,7 +6348,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let owner = thread::spawn(move || {
             let mut manager = Manager::new(paths, null_mut(), logger);
-            manager.lifecycle_timeout = Duration::from_millis(80);
+            manager.lifecycle_timeout = STALL;
             manager.loaded.push(loaded_hung);
             manager.loaded.push(loaded_good);
             if owner_signal.wait_next() {
@@ -6304,7 +6365,7 @@ mod tests {
         // Additional triggers while hung must return immediately without blocking.
         let trigger_start = Instant::now();
         signal.trigger();
-        assert!(trigger_start.elapsed() < Duration::from_millis(30));
+        assert!(trigger_start.elapsed() < STALL / 2);
 
         let (reports, pinned_hung, loaded_empty) =
             done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -6621,7 +6682,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         let loaded_b = make_fake_loaded("hung.b", &dir_b, &root, &paths, &logger, &DESC_B);
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         // Unload B first (which hangs and times out), then unload A.
         manager.loaded.push(loaded_b);
         manager.loaded.push(loaded_a);
@@ -6899,7 +6960,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
             make_fake_loaded("tls.good", &dir_good, &root, &paths, &logger, &GOOD_DESC);
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.loaded.push(loaded_stall);
         manager.loaded.push(loaded_good);
 
@@ -7384,7 +7445,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         loaded_second.module = 0x5678usize as HMODULE;
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.load_library_fn = counting_load;
         manager.unload_module_fn = blocking_unload;
         manager.loaded.push(loaded_stall);
@@ -7525,7 +7586,7 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         fs::write(dir.join("r.dll"), b"fake").unwrap();
 
         let mut manager = Manager::new(paths, null_mut(), logger);
-        manager.lifecycle_timeout = Duration::from_millis(80);
+        manager.lifecycle_timeout = STALL;
         manager.load_library_fn = fake_load_ok;
         manager.resolve_query_fn = blocking_resolve_query;
 

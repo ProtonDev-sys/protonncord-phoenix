@@ -5,17 +5,14 @@
 //! still join it from the conversation.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, PcStr, Plugin, Status, export_plugin,
+    CHATS, Host, LogLevel, PEOPLE, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
 use protonncord_plugin_kit::ids;
 use serde_json::json;
 use std::{ffi::c_void, sync::Arc};
 
-const OPTIONS: &[Opt] = &[
-    Opt::section("Ignore", ""),
-    Opt::field("ids", "Calls from", "User or DM IDs", ""),
-];
+const OPTIONS: &[Opt] = &[Opt::list("ids", "Calls from", PEOPLE | CHATS, "Ignore Calls")];
 
 /// The rules for the IDs written in `text`.
 fn rules(text: &str) -> String {

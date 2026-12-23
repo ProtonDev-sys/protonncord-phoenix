@@ -86,7 +86,7 @@ Removes tracking parameters, such as `utm_source`, `si` and `fbclid`, from links
 
 ## TextReplace
 
-Replaces text in the messages you send by your own rules, kept in `rules.json` in the plugin's data folder: **Edit rules** opens it. String rules replace every match; regex rules are written `/pattern/flags`, as in Vencord. Changes to the file apply within two seconds, and a rule that cannot be read is named on the settings page.
+Replaces text in the messages you send by your own rules, a table on its page that is used from the top down: what to find, what to replace it with and, if you like, what a message must have for the rule to be used. Text is replaced wherever it is found; a regex is written `/pattern/flags`, as in Vencord. One that cannot be read is named under the table. Rules an earlier version kept in `rules.json` are taken over.
 
 ## SendTimestamps
 
