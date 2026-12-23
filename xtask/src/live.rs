@@ -1132,7 +1132,7 @@ pub fn drop_file(plugins: &[&str]) -> Result {
     let shared = crate::phoenix::test_data()?;
     let data = home.join("phoenix-data");
     fs::create_dir_all(&data).map_err(|error| error.to_string())?;
-    for kept in ["accounts.json", "session.json"] {
+    for kept in ["accounts.json", "session.json", crate::phoenix::SECRETS] {
         if let Ok(bytes) = fs::read(shared.join(kept)) {
             fs::write(data.join(kept), bytes).map_err(|error| error.to_string())?;
         }
