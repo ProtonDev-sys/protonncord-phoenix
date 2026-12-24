@@ -46,9 +46,8 @@ pub(crate) const MANA_THEME_TYPE: &[u8] = b"mana_gpui::theme::ManaTheme";
 pub(crate) const WINDOW_THEME_OWNERS: &[u8] = b"mana_gpui::window_theme::Owners";
 pub(crate) const BUILTIN_THEME_PARSES: &[u8] = b"built-in theme file parses";
 
-/// `ManaTheme.saturation` (`f32`) offset inside the 0xC0-byte `ManaTheme`.
-const MANA_THEME_SATURATION_OFFSET: usize = 0xA8;
-/// `ManaTheme.resolved_slot` (`ResolvedColorsSlot`) offset inside `ManaTheme`.
+/// `ManaTheme.resolved_slot` (`ResolvedColorsSlot`) offset inside `ManaTheme`
+/// (checked by [`theme_layout`]).
 const MANA_THEME_SLOT_OFFSET: usize = 0x10;
 /// `ArcInner<Colors>` header (`strong: usize`, `weak: usize`).
 const ARC_HEADER_SIZE: usize = 0x10;
@@ -84,6 +83,8 @@ struct State {
     refresh_windows: Option<RefreshWindowsFn>,
     finish_update: Option<(FinishUpdateFn, usize)>,
     rust_alloc: RustAllocFn,
+    /// Where `ManaTheme.saturation` (`f32`) is.
+    theme_saturation: usize,
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
@@ -183,17 +184,79 @@ fn find_sync_with_global(anchors: &Anchors) -> Site {
     unique(matches, "WindowThemes::sync_with_global")
 }
 
-/// Whether `body` contains `movss xmm0, dword ptr [rdi]` (reads `*const f32`
-/// saturation parameter).
-fn reads_f32_from_rdi(body: &[iced_x86::Instruction]) -> bool {
-    body.iter().any(|ins| {
-        ins.code() == Code::Movss_xmm_xmmm32
-            && ins.op0_register() == Register::XMM0
-            && ins.op1_kind() == OpKind::Memory
-            && ins.memory_base() == Register::RDI
-            && ins.memory_index() == Register::None
-            && ins.memory_displacement64() == 0
-    })
+/// Where `body` reads the `f32` its second argument points to (`movss
+/// xmm0, dword ptr [reg]`), as `update_saturation_inner(cx, &saturation)`
+/// does. Which register keeps the argument is up to the compiler: `rdi`
+/// until 2.0.102196, `r14` in 2.0.102201.
+fn saturation_reads(body: &[iced_x86::Instruction]) -> Vec<usize> {
+    body.iter()
+        .enumerate()
+        .filter(|(at, ins)| {
+            ins.code() == Code::Movss_xmm_xmmm32
+                && ins.op0_register() == Register::XMM0
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_base().is_gpr64()
+                && ins.memory_index() == Register::None
+                && ins.memory_displacement64() == 0
+                && code::argument_in(body, *at, ins.memory_base()) == Some(Register::RDX)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// What the host needs to know of `ManaTheme`, which grows now and then:
+/// 0xC0 bytes with the saturation at 0xA8 until 2.0.102196, 0xC8 and 0xB0
+/// in 2.0.102201.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemeLayout {
+    size: usize,
+    saturation: usize,
+}
+
+/// The layout of the `ManaTheme` that `update_saturation_inner` changes in
+/// its frame. `copy` is its last copy of that theme, whose length is the
+/// size; the new saturation is stored in it as soon as it is read; and
+/// `drop_slot` is given its `ResolvedColorsSlot` once `resolve_palettes` has
+/// read the theme, which must be where the host reads it.
+fn theme_layout(
+    body: &[iced_x86::Instruction],
+    copy: &code::Call,
+    resolve_palettes: usize,
+    drop_slot: usize,
+) -> Option<ThemeLayout> {
+    let (Value::Frame(base, theme), Value::Immediate(size)) = (copy.args[1], copy.args[2]) else { return None };
+    let size = usize::try_from(size).ok()?;
+    let mut saturation = None;
+    for read in saturation_reads(body) {
+        let stored = body[read + 1..].iter().take(4).find(|ins| {
+            ins.code() == Code::Movss_xmmm32_xmm && ins.op1_register() == Register::XMM0 && ins.op0_kind() == OpKind::Memory
+        })?;
+        if stored.memory_base() != base || stored.memory_index() != Register::None {
+            return None;
+        }
+        let offset = usize::try_from(stored.memory_displacement64() as i64 - theme).ok()?;
+        if *saturation.get_or_insert(offset) != offset {
+            return None;
+        }
+    }
+    let saturation = saturation?;
+    let slots: Vec<i64> = code::calls_with_frame_aliases(body)
+        .windows(2)
+        .filter(|pair| {
+            pair[0].target == resolve_palettes && pair[0].args[1] == Value::Frame(base, theme) && pair[1].target == drop_slot
+        })
+        .filter_map(|pair| match pair[1].args[0] {
+            Value::Frame(register, slot) if register == base => Some(slot - theme),
+            _ => None,
+        })
+        .collect();
+    let slot_end = MANA_THEME_SLOT_OFFSET + size_of::<ResolvedColorsSlot>();
+    (!slots.is_empty()
+        && slots.iter().all(|&slot| slot == MANA_THEME_SLOT_OFFSET as i64)
+        && saturation >= slot_end
+        && saturation % 4 == 0
+        && saturation + 4 <= size)
+        .then_some(ThemeLayout { size, saturation })
 }
 
 fn find_update_sat(image: &Image, sync_fn: usize) -> Site {
@@ -206,7 +269,7 @@ fn find_update_sat(image: &Image, sync_fn: usize) -> Site {
     callers.dedup();
     let matches: Vec<usize> = callers
         .into_iter()
-        .filter(|&func| code::function(image, func).is_some_and(|body| reads_f32_from_rdi(&body)))
+        .filter(|&func| code::function(image, func).is_some_and(|body| !saturation_reads(&body).is_empty()))
         .collect();
     unique(matches, "ManaTheme update_saturation_inner")
 }
@@ -220,6 +283,7 @@ pub(crate) struct Plan {
     refresh_windows: Option<usize>,
     finish_update: Option<(usize, usize)>,
     rust_alloc: usize,
+    theme: ThemeLayout,
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
@@ -253,7 +317,7 @@ pub(crate) fn plan(
 
     // 2. Validate `update_saturation_inner` and resolve the pipeline functions.
     let body = code::function(image, update_sat).ok_or("update_saturation_inner is unmapped")?;
-    if !reads_f32_from_rdi(&body) {
+    if saturation_reads(&body).is_empty() {
         return Err("update_saturation_inner changed".into());
     }
     let calls = code::calls(&body);
@@ -271,11 +335,11 @@ pub(crate) fn plan(
         .position(|call| matches!(call.args[0], Value::Frame(..)))
         .ok_or_else(layout)?;
     let try_global = calls.get(first_out + 1).ok_or_else(layout)?.target;
-    // The new `ManaTheme` (0xC0 bytes) is copied into the frame last of all
-    // before `set_global` takes it.
+    // The new `ManaTheme` is copied within the frame last of all before
+    // `set_global` takes it.
     let copy = calls[..sync_idx]
         .iter()
-        .rposition(|call| call.args[2] == Value::Immediate(0xC0))
+        .rposition(|call| matches!((call.args[1], call.args[2]), (Value::Frame(..), Value::Immediate(_))))
         .ok_or_else(layout)?;
     let set_global = calls.get(copy + 1).filter(|_| copy + 1 < sync_idx).ok_or_else(layout)?.target;
     // `resolve_palettes` writes the copied value's palettes, then the old
@@ -286,15 +350,17 @@ pub(crate) fn plan(
         .ok_or_else(layout)?;
     let resolve_palettes = calls[resolve].target;
     let drop_slot = calls.get(resolve + 1).ok_or_else(layout)?.target;
+    let theme = theme_layout(&body, &calls[copy], resolve_palettes, drop_slot).ok_or("ManaTheme's layout changed")?;
 
-    // 3. Locate `__rust_alloc` inside `App::set_global::<ManaTheme>` via `(0xC0, 8)`.
+    // 3. Locate `__rust_alloc` inside `App::set_global::<ManaTheme>`, which
+    //    boxes the theme: its size again, 8-byte aligned.
     let set_global_body = code::function(image, set_global).ok_or("set_global is unmapped")?;
     // 2208 calls it directly; 2498 calls an `alloc(align, size)` helper.
     let rust_alloc = code::calls(&set_global_body)
         .into_iter()
         .find_map(|call| match call.args {
-            [Value::Immediate(0xC0), Value::Immediate(8), ..] => Some(call.target),
-            [Value::Immediate(8), Value::Immediate(0xC0), ..] => {
+            [Value::Immediate(size), Value::Immediate(8), ..] if size == theme.size as u64 => Some(call.target),
+            [Value::Immediate(8), Value::Immediate(size), ..] if size == theme.size as u64 => {
                 crate::settings::rust_alloc_in(image, call.target)
             }
             _ => None,
@@ -323,6 +389,7 @@ pub(crate) fn plan(
         refresh_windows,
         finish_update,
         rust_alloc,
+        theme,
         colors_size,
         arc_inner_size,
         token_offsets,
@@ -1022,6 +1089,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
                 .finish_update
                 .map(|(addr, offset)| (f::<usize, FinishUpdateFn>(addr), offset)),
             rust_alloc: f::<usize, RustAllocFn>(plan.rust_alloc),
+            theme_saturation: plan.theme.saturation,
             colors_size: plan.colors_size,
             arc_inner_size: plan.arc_inner_size,
             token_offsets: plan.token_offsets,
@@ -1458,7 +1526,7 @@ pub(crate) fn reapply(cx: *mut c_void) -> bool {
             1.0f32
         } else {
             current
-                .add(MANA_THEME_SATURATION_OFFSET)
+                .add(state.theme_saturation)
                 .cast::<f32>()
                 .read_unaligned()
         };
@@ -1824,6 +1892,20 @@ mod tests {
                 .unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
             assert!(plan.refresh_windows.is_some(), "{}: App::refresh_windows was not located", exe.display());
             assert!(plan.finish_update.is_some(), "{}: App::finish_update was not located", exe.display());
+            // What is read of the theme's layout in the update is where
+            // `resolve_palettes(out, &theme)` reads the saturation too.
+            let resolve = code::function(&image, plan.resolve_palettes).unwrap();
+            assert!(
+                resolve.iter().enumerate().any(|(at, ins)| {
+                    ins.code() == Code::Movss_xmm_xmmm32
+                        && code::displacement(ins, ins.memory_base()) == Some(plan.theme.saturation)
+                        && code::argument_in(&resolve, at, ins.memory_base()) == Some(Register::RDX)
+                }),
+                "{}: resolve_palettes reads no saturation at {:x?}",
+                exe.display(),
+                plan.theme
+            );
+            eprintln!("{}: {:x?}", exe.display(), plan.theme);
             let init = found.init.clone().unwrap_or_default();
             let offsets = embedded_themes(&image, init).and_then(token_offsets).unwrap_or_default();
             let checked = verify_token_offsets(&image, &offsets, &found.lookups);
