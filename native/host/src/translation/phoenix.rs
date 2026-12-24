@@ -617,6 +617,78 @@ fn copies_after(body: &[iced_x86::Instruction], call: usize, size: usize) -> boo
     })
 }
 
+/// Phoenix's functions that finish an item of a menu, as one item's code
+/// calls them: the ID setter, the icon setter and the push, with the size
+/// of the item pushed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ItemCalls {
+    id: usize,
+    icon: usize,
+    push: Push,
+    size: usize,
+}
+
+/// How `function` finishes the item whose ID is `id`: the three calls after
+/// the ID's load give it the ID, its icon (`mov r8w, icon` just before, and
+/// `icon` if that is given) and a place in the menu's list.
+fn item_calls(image: &Image, function: usize, id: &[u8], icon: Option<u16>) -> Option<ItemCalls> {
+    let load = code::loads_text(image, function, id)?;
+    let calls = calls_after(image, function, load).ok()?;
+    let [set_id, set_icon, append, ..] = calls.as_slice() else { return None };
+    let &[0x66, 0x41, 0xB8, low, high] = image.read(set_icon.at - 5, 5)? else { return None };
+    if icon.is_some_and(|icon| icon != u16::from_le_bytes([low, high])) {
+        return None;
+    }
+    let read_u32 = |address: usize| image.read_u32(address).map(|size| size as usize);
+    let item_size = |size: &usize| (0x100..=MAX_ITEM).contains(size) && size % 8 == 0;
+    // The push copies one item (`mov ecx, size; ...; rep movsb`): 0x1f8
+    // bytes in 2208, 0x210 in 2498/2.0.100863. Since 2.0.101652 the push is
+    // inlined, and the call after the icon's is its `grow_one`, which names
+    // the size too; the item is then copied in at `imul reg, len, size`.
+    let (push, size) = match first_match(image, append.target, Pattern::new("B9 ?? ?? 00 00 48 8B 75 F0 F3 A4")) {
+        Some(at) => (Push::Function(append.target), read_u32(at + 1).filter(item_size)?),
+        None => {
+            let size = at(image, append.target, GROW_ONE).then(|| read_u32(append.target + 12)).flatten().filter(item_size)?;
+            if !copies_after(&code::function(image, function)?, append.at, size) {
+                return None;
+            }
+            (Push::Inlined { grow: append.target }, size)
+        }
+    };
+    Some(ItemCalls { id: set_id.target, icon: set_icon.target, push, size })
+}
+
+/// The function that builds the message menu's items for a link (Copy Link
+/// and Open Link): the menu's builder itself until 2.0.102196, the one
+/// function it calls for them in 2.0.102201.
+fn links_builder(image: &Image, menu: usize) -> Option<usize> {
+    let builds = |function: usize| {
+        [&b"copy-native-link"[..], b"open-native-link"].iter().all(|id| code::loads_text(image, function, id).is_some())
+    };
+    if builds(menu) {
+        return Some(menu);
+    }
+    let mut callees = code::call_targets(image, menu)?;
+    callees.sort_unstable();
+    callees.dedup();
+    callees.retain(|&callee| builds(callee));
+    match callees[..] {
+        [links] => Some(links),
+        _ => None,
+    }
+}
+
+/// How items of the message menu are made, read at each that shows it: Copy
+/// Text (in the builder itself until 0.1.0.2498), Copy Link (in `links`, see
+/// [`links_builder`]) and Copy Image.
+fn known_items(image: &Image, menu: usize, links: Option<usize>) -> [Option<ItemCalls>; 3] {
+    [
+        item_calls(image, menu, b"copy-text", Some(COPY_TEXT_ICON)),
+        links.and_then(|links| item_calls(image, links, b"copy-native-link", None)),
+        item_calls(image, menu, b"copy-image", None),
+    ]
+}
+
 /// Whether the function writes a byte at `[rax + displacement]` before it
 /// first returns. The item base constructor is a leaf with no unwind
 /// entry, so it is read up to its `ret`.
@@ -846,58 +918,33 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         return Err("message menu ABI changed".into());
     };
 
-    let (copy, expect_copy_icon) = match code::loads_text(image, menu, b"copy-text") {
-        Some(at) => (at, true),
-        None => (
-            code::loads_text(image, menu, b"copy-native-link")
-                .ok_or("Copy Text menu item is missing")?,
-            false,
-        ),
-    };
-    let copies = calls_after(image, menu, copy)?;
-    let [id, icon, append, ..] = copies.as_slice() else {
-        return Err("Copy Text builders changed".into());
-    };
-    let id_setter = id.target;
-    let expected_icon_pat = if expect_copy_icon {
-        Pattern::new("66 41 B8 99 00")
-    } else {
-        Pattern::new("66 41 B8 ?? ??")
-    };
-    if !at(image, icon.at - 5, expected_icon_pat) {
-        return Err("Copy Text menu structure changed".into());
+    // Any one item says how all of them are made, so that one built
+    // elsewhere in a new build loses nothing, but those read must agree.
+    let links = links_builder(image, menu);
+    let items = known_items(image, menu, links);
+    let mut made = items.iter().flatten();
+    let made_as = made.next().ok_or("no menu item is made in a known way")?;
+    if made.any(|item| item != made_as) {
+        return Err("menu items are made in several ways".into());
     }
+    let &ItemCalls { id: id_setter, icon: icon_setter, push, size } = made_as;
     let chain = |callee, index| {
         code::call_targets(image, callee).and_then(|calls| calls.get(index).copied())
     };
-    let read_u32 = |address: usize| image.read(address, 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize);
-    let item_size = |size: usize| (0x100..=MAX_ITEM).contains(&size) && size % 8 == 0;
-    // The push copies one item (`mov ecx, size; ...; rep movsb`): 0x1f8
-    // bytes in 2208, 0x210 in 2498/2.0.100863. Since 2.0.101652 the push is
-    // inlined, and the call after the icon's is its `grow_one`, which names
-    // the size too; the item is then copied in at `imul reg, len, size`.
-    let push = match first_match(image, append.target, Pattern::new("B9 ?? ?? 00 00 48 8B 75 F0 F3 A4")) {
-        Some(at) => read_u32(at + 1).filter(|&size| item_size(size)).map(|size| (Push::Function(append.target), size)),
-        None => at(image, append.target, GROW_ONE)
-            .then(|| read_u32(append.target + 12))
-            .flatten()
-            .filter(|&size| item_size(size) && copies_after(&menu_body, append.at, size))
-            .map(|size| (Push::Inlined { grow: append.target }, size)),
-    };
-    let (push, size) = push.ok_or("Copy Text menu structure changed")?;
+    let read_u32 = |address: usize| image.read_u32(address).map(|value| value as usize);
     // The icon setter stores the icon in the item's base, which starts 0x20
     // into an action item: `mov word [rax + offset], cx` in an inner function
     // (until 2.0.101321), or `mov word [rdx + rax + offset], r8w` in itself.
     let inner_icon = || {
-        chain(icon.target, 0)
+        chain(icon_setter, 0)
             .and_then(|setter| first_match(image, setter, Pattern::new("66 89 88 ?? ?? 00 00")))
             .and_then(|at| read_u32(at + 3))
     };
     let inline_icon = || {
-        has(image, icon.target, ACTION_BASE)
-            .then(|| first_match(image, icon.target, INLINE_ICON_STORE))
+        has(image, icon_setter, ACTION_BASE)
+            .then(|| first_match(image, icon_setter, INLINE_ICON_STORE))
             .flatten()
-            .filter(|&at| at - icon.target < 0x40)
+            .filter(|&at| at - icon_setter < 0x40)
             .and_then(|at| read_u32(at + 5))
     };
     // The inlined setter's first call is a `memcpy`, so it is not read as an
@@ -914,7 +961,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     if icon_offset + disabled_after >= size {
         return Err("menu item icon ABI changed".into());
     }
-    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + disabled_after, copy_text_pushed: expect_copy_icon };
+    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + disabled_after, copy_text_pushed: items[0].is_some() };
     let copy_builder = code::loads_text(image, menu, b"COPY_TEXT")
         .or_else(|| code::loads_text(image, menu, b"COPY_IMAGE_MENU_ITEM"))
         .ok_or("Copy Text label is missing")?;
@@ -939,15 +986,17 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     // (2.0.101989) by kind (see `KIND_SWITCH`).
     let helper_menu = helper_loading(image, menu, b"copy-text");
     let switches = std::cell::OnceCell::new();
+    let icon_in = |function: Option<usize>, id: &[u8]| icon_of(image, function?, icon_setter, id);
     let icons = ICONS.map(|id| {
-        icon_of(image, menu, icon.target, id)
-            .or_else(|| helper_menu.and_then(|helper| icon_of(image, helper, icon.target, id)))
+        icon_in(Some(menu), id)
+            .or_else(|| icon_in(links, id))
+            .or_else(|| icon_in(helper_menu, id))
             .or_else(|| {
-                let switches = *switches.get_or_init(|| kind_switches(image, menu, id_setter, icon.target));
+                let switches = *switches.get_or_init(|| kind_switches(image, menu, id_setter, icon_setter));
                 switches.and_then(|switches| kind_icon(image, switches, id))
             })
-            .or_else(|| (id == b"copy-text").then(|| icon_of(image, menu, icon.target, b"copy")).flatten())
-            .or_else(|| (id == b"copy-link").then(|| icon_of(image, menu, icon.target, b"copy-native-link")).flatten())
+            .or_else(|| (id == b"copy-text").then(|| icon_in(Some(menu), b"copy")).flatten())
+            .or_else(|| (id == b"copy-link").then(|| icon_in(links, b"copy-native-link")).flatten())
     });
     let others = [0, 1, 2, 3, 4].map(|index| plan_other(image, index, others[index]));
     let inlined_profile_role_open = others[PROFILE_ROLE]
@@ -1000,7 +1049,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         menu,
         push,
         item_base,
-        item_id: id.target,
+        item_id: id_setter,
         layout,
         options,
         message_size: copied_message_size(&menu_body, options),
@@ -2416,6 +2465,11 @@ mod tests {
             let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row, others)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             eprintln!("{}: planned in {:?}, {:x?}", path.display(), start.elapsed(), plan.push);
+            // How items are made is read at more than one of them, so that
+            // one moving does not cost the menu.
+            let items = known_items(&image, plan.menu, links_builder(&image, plan.menu));
+            eprintln!("{}: Copy Text, Copy Link and Copy Image read: {:?}", path.display(), items.map(|item| item.is_some()));
+            assert!(items.iter().flatten().count() >= 2, "{}: {items:x?}", path.display());
             eprintln!("{}: Markdown cache {:x?}", path.display(), plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id)));
             // The user, channel, server and both role menus each plan too,
             // on builders of their own.
