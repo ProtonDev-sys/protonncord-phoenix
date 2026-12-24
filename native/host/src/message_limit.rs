@@ -258,7 +258,7 @@ pub(crate) mod tests {
     }
 
     /// The version in a build's path, such as `.../phoenix-2.0.101989/`.
-    fn version(path: &std::path::Path) -> Option<[u64; 3]> {
+    pub(crate) fn version(path: &std::path::Path) -> Option<[u64; 3]> {
         path.ancestors().find_map(|folder| {
             let name = folder.file_name()?.to_str()?;
             let name = name.trim_start_matches("phoenix-").split('-').next()?;

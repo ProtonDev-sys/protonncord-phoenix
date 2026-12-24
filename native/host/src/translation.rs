@@ -12,7 +12,7 @@
 mod phoenix;
 pub(crate) use phoenix::{
     CHANNEL_MENU_ANCHORS, CONTENT_ANCHOR, COPY_ROLE_ID_ANCHOR, GUILD_MENU_ANCHORS, MENU_ANCHOR, Plan, ROLE_MENU_ANCHOR, USER_MENU_ANCHOR, find,
-    install,
+    fold, install,
     menu_status, plan, prepare_row, should_force_row, translate_status,
 };
 
