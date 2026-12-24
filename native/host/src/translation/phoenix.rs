@@ -21,7 +21,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering},
 };
 
+pub(crate) mod apps;
 pub(crate) mod fold;
+pub(crate) mod mention;
 
 pub(crate) const MENU_ANCHOR: &[u8] = b"MessageContextMenu";
 pub(crate) const CONTENT_ANCHOR: &[u8] = b"useMessageRenderedContent";
@@ -1265,8 +1267,16 @@ macro_rules! other_menu {
                 // SAFETY: the checked builder returned its items in `out`.
                 let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &[kind], menus::Target::on(kind, id)) });
             }
-            // SAFETY: as above.
-            unsafe { fold::arrange(out, $menu) };
+            // SAFETY: as above. The user menu's builder has the menu's host
+            // object and its vtable last.
+            unsafe {
+                if $menu == Menu::User
+                    && let Some(user) = menu_id([id as usize, a, b])
+                {
+                    mention::add(out, user, d, e);
+                }
+                fold::arrange(out, $menu);
+            }
             result
         }
     };
@@ -2075,18 +2085,31 @@ unsafe fn place_translate_item(list: Ptr, message: MenuMessage) {
     let Some(copy) = (0..before).rev().find(|&index| unsafe { is_copy_text(item(index), layout) }) else {
         return;
     };
-    if copy + 1 == before {
+    // SAFETY: as above.
+    unsafe { move_last(list, copy + 1) };
+}
+
+/// Moves the last item of a menu up to `index`.
+///
+/// # Safety
+/// `list` must be the `Vec` of native items a menu's builder returned.
+unsafe fn move_last(list: Ptr, index: usize) {
+    let size = layout().size;
+    // SAFETY: passed on from the caller.
+    let Some((pointer, length)) = (unsafe { item_list(list) }) else { return };
+    if index + 1 >= length {
         return;
     }
+    let item = |index: usize| (pointer + index * size) as *mut u8;
     // SAFETY: a native item is moved by copying its bytes, as the push
-    // does: the last one is lifted out, those after Copy Text move down by
+    // does: the last one is lifted out, those from `index` on move down by
     // one, and it goes in the place that leaves. All of it is inside the
     // list's `length` items.
     unsafe {
         let mut lifted = Item([0; MAX_ITEM]);
-        std::ptr::copy_nonoverlapping(item(before), lifted.0.as_mut_ptr(), layout.size);
-        std::ptr::copy(item(copy + 1), item(copy + 2), (before - copy - 1) * layout.size);
-        std::ptr::copy_nonoverlapping(lifted.0.as_ptr(), item(copy + 1), layout.size);
+        std::ptr::copy_nonoverlapping(item(length - 1), lifted.0.as_mut_ptr(), size);
+        std::ptr::copy(item(index), item(index + 1), (length - 1 - index) * size);
+        std::ptr::copy_nonoverlapping(lifted.0.as_ptr(), item(index), size);
     }
 }
 

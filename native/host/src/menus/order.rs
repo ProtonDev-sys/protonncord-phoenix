@@ -19,7 +19,7 @@ pub(crate) const PLUGIN_HERE: &str = "protoncord-here-";
 
 /// Phoenix's Apps submenu holds a submenu for each app. Phoenix's menus go
 /// no deeper than that, so it stands beside the host's submenu, not in it.
-const APPS: &str = "apps";
+pub(crate) const APPS: &str = "apps";
 
 /// A submenu of fewer entries than this hides more than it tidies.
 const LEAST: usize = 3;
@@ -43,6 +43,8 @@ pub(crate) enum Entry {
     Custom,
     /// An item or a submenu, with its ID if it has one.
     Item(Option<String>),
+    /// A submenu with nothing in it, which is left out.
+    Empty,
 }
 
 /// What stands at a place of the arranged menu.
@@ -117,7 +119,6 @@ const USER_RARE: &[&str] = &[
     "make-dm-owner",
     "change-identity",
     "invite-to-server",
-    "remove-friend",
     "ignore",
     "block",
     "roles",
@@ -152,7 +153,7 @@ enum Part {
 }
 
 /// The order for `menu`, or `None` where it is best left as Phoenix built
-/// it.
+/// it. Every entry but the lines and [`Entry::Empty`] has a place in it.
 pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     let ids: Vec<Option<&str>> = entries
         .iter()
@@ -213,8 +214,9 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     for (index, entry) in entries.iter().enumerate() {
         match entry {
             Entry::Line => section += 1,
+            Entry::Empty => {}
             Entry::Title => {
-                let titled = (index + 1..entries.len()).find(|&next| entries[next] != Entry::Title);
+                let titled = (index + 1..entries.len()).find(|&next| !matches!(entries[next], Entry::Title | Entry::Empty));
                 let part = titled.filter(|&next| entries[next] != Entry::Line).map_or(Part::Rest, part);
                 placed.push((index, part, section));
             }
@@ -228,23 +230,16 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
         }
     }
     let of = |wanted: Part| placed.iter().filter(move |(_, part, _)| *part == wanted);
-    // The entries of a part, with a line where Phoenix had one between them.
-    let sections = |part: Part| {
-        let mut places = Vec::new();
-        let mut last = None;
-        for &(index, _, section) in of(part) {
-            if last.is_some_and(|last| last != section) {
-                places.push(Place::Line);
-            }
-            last = Some(section);
-            places.push(Place::Entry(index));
-        }
-        places
-    };
+    let sections = |part: Part| sections_of(&placed, |of| of == part);
     let together = |part: Part| of(part).map(|&(index, ..)| Place::Entry(index)).collect::<Vec<_>>();
 
     if !folds && !clicked {
-        return None;
+        if !entries.contains(&Entry::Empty) {
+            return None;
+        }
+        // Phoenix's order, without what is empty.
+        return Some(Order { front: sections_of(&placed, |_| true), label: "", folded: Vec::new() })
+            .filter(|order| !order.front.is_empty());
     }
     let rest = sections(Part::Rest);
     let (shown, folded) = if folds { (Vec::new(), rest) } else { (rest, Vec::new()) };
@@ -267,12 +262,30 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     Some(Order { front, label, folded })
 }
 
+/// The entries whose part is `wanted`, with a line where Phoenix had one
+/// between them.
+fn sections_of(placed: &[(usize, Part, usize)], wanted: impl Fn(Part) -> bool) -> Vec<Place> {
+    let mut places = Vec::new();
+    let mut last = None;
+    for &(index, part, section) in placed {
+        if !wanted(part) {
+            continue;
+        }
+        if last.is_some_and(|last| last != section) {
+            places.push(Place::Line);
+        }
+        last = Some(section);
+        places.push(Place::Entry(index));
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A menu written as its IDs: `-` a line, `#` a title, `*` something
-    /// drawn, `?` an item without an ID.
+    /// drawn, `?` an item without an ID, `0` an empty submenu.
     fn entries(menu: &str) -> Vec<Entry> {
         menu.split_whitespace()
             .map(|entry| match entry {
@@ -280,6 +293,7 @@ mod tests {
                 "#" => Entry::Title,
                 "*" => Entry::Custom,
                 "?" => Entry::Item(None),
+                "0" => Entry::Empty,
                 id => Entry::Item(Some(id.to_owned())),
             })
             .collect()
@@ -290,6 +304,7 @@ mod tests {
             Place::Line => "-",
             Place::Entry(index) => match &entries[*index] {
                 Entry::Line => panic!("a line of Phoenix's is kept"),
+                Entry::Empty => panic!("an empty submenu is kept"),
                 Entry::Title => "#",
                 Entry::Custom => "*",
                 Entry::Item(None) => "?",
@@ -314,7 +329,7 @@ mod tests {
             })
             .collect();
         kept.sort_unstable();
-        let all: Vec<usize> = (0..entries.len()).filter(|&index| entries[index] != Entry::Line).collect();
+        let all: Vec<usize> = (0..entries.len()).filter(|&index| !matches!(entries[index], Entry::Line | Entry::Empty)).collect();
         assert_eq!(kept, all, "{text}");
         let front = written(&entries, &order.front);
         if order.folded.is_empty() { front } else { format!("{front} > {}: {}", order.label, written(&entries, &order.folded)) }
@@ -367,9 +382,31 @@ mod tests {
                 Menu::User,
                 "user-profile row-mention - ? # user-volume - row-friend-nickname note - apps row-remove-friend block - roles - devmode-copy-id-0 - protoncord-menu-0"
             ),
-            "user-profile row-mention - ? # user-volume - apps > More: row-friend-nickname note - row-remove-friend block - roles - devmode-copy-id-0 - protoncord-menu-0"
+            "user-profile row-mention - ? # user-volume - row-remove-friend - apps > More: row-friend-nickname note - block - roles - devmode-copy-id-0 - protoncord-menu-0"
         );
         assert_eq!(arranged(Menu::User, "user-profile - block devmode-copy-id-0"), "as it is");
+    }
+
+    #[test]
+    fn a_friend_is_mentioned_and_removed_from_the_front() {
+        assert_eq!(
+            arranged(
+                Menu::User,
+                "mark-channel-read pin-dm favorites-add - user-profile row-mention call note friend-nickname close-dm - \
+                 row-invite-to-listen-along - 0 - invite-to-server remove-friend ignore block - mute-dm - devmode-copy-id-1"
+            ),
+            "mark-channel-read - user-profile row-mention call close-dm - row-invite-to-listen-along - remove-friend - mute-dm - \
+             > More: pin-dm favorites-add - note friend-nickname - invite-to-server ignore block - devmode-copy-id-1"
+        );
+    }
+
+    #[test]
+    fn an_empty_apps_menu_is_left_out() {
+        let shown = arranged(Menu::Message, &PLAIN.replace(" apps", " 0"));
+        assert!(shown.contains("protoncord-translate - > More: reactions"), "{shown}");
+        // Its lines go with it, in a menu too short to fold as well.
+        assert_eq!(arranged(Menu::User, "user-profile - 0 - block"), "user-profile - block");
+        assert_eq!(arranged(Menu::User, "0"), "as it is");
     }
 
     #[test]

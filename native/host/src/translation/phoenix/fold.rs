@@ -14,6 +14,7 @@
 //! right in every menu.
 
 use super::*;
+use super::apps::Holds;
 use crate::{
     menus::order::{self, Entry, Menu, Order, Place},
     tweaks::Tweak,
@@ -31,12 +32,12 @@ const SUBMENU_BASE: usize = 0x30;
 /// The base's place in a submenu, from its place in an action item.
 const SUBMENU_SHIFT: usize = SUBMENU_BASE - 0x20;
 /// The variant of a submenu listed outside any update.
-const LISTED_BY_ITSELF: usize = 1;
+pub(super) const LISTED_BY_ITSELF: usize = 1;
 /// A list is a `Vec`: what the submenu's closure keeps.
 const VEC: usize = 0x18;
 /// `call` in a `dyn Fn` vtable, after drop, size, alignment, `call_once`
 /// and `call_mut`.
-const VTABLE_CALL: usize = 0x28;
+pub(super) const VTABLE_CALL: usize = 0x28;
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Short menus",
@@ -50,6 +51,16 @@ pub(crate) const PATTERNS: [Pattern; 1] = [SUBMENU_WRITES];
 
 type SubmenuFn = unsafe extern "C" fn(Ptr, *mut SharedString, *mut [usize; 3]) -> Ptr;
 static SUBMENU: OnceLock<SubmenuFn> = OnceLock::new();
+/// `drop` of the submenu's closure, which keeps the list alone: it drops a
+/// `Vec` of items.
+type DropFn = unsafe extern "C" fn(*mut [usize; 3]);
+static DROP: OnceLock<DropFn> = OnceLock::new();
+/// `call` of a closure that lists a submenu. The third argument is the
+/// application's context.
+type ListsFn = unsafe extern "C" fn(Ptr, Ptr, usize, usize) -> Ptr;
+static LISTS: OnceLock<ListsFn> = OnceLock::new();
+/// The vtable of the submenu's closure with [`lists_with_apps`] for `call`.
+static LISTS_WITH_APPS: OnceLock<[usize; 6]> = OnceLock::new();
 
 /// Whether `function` multiplies by `size`, as what walks a list of items
 /// of that size does.
@@ -61,8 +72,8 @@ fn strides(image: &Image, function: usize, size: usize) -> bool {
 }
 
 /// The size of the items `function` makes, if it makes a submenu of a list
-/// of them (see `SUBMENU_WRITES`).
-fn submenu_item_size(image: &Image, function: usize) -> Option<usize> {
+/// of them (see `SUBMENU_WRITES`), and the vtable of its closure.
+fn submenu_items(image: &Image, function: usize) -> Option<(usize, usize)> {
     if image.function(function).is_none_or(|(start, end)| start != function || end - start > 0x100) {
         return None;
     }
@@ -82,7 +93,8 @@ fn submenu_item_size(image: &Image, function: usize) -> Option<usize> {
         .immediate(1) as usize;
     let size = SUBMENU_BASE + base;
     let vtable = image.rel32(writes + SUBMENU_VTABLE)?;
-    if image.read_usize(vtable + 8)? != VEC || image.read_usize(vtable + 16)? != 8 {
+    let shaped = image.read_usize(vtable + 8)? == VEC && image.read_usize(vtable + 16)? == 8;
+    if !shaped || !image.is_code(image.read_usize(vtable)?) {
         return None;
     }
     // The closure clones the list it keeps, by way of a jump.
@@ -90,22 +102,34 @@ fn submenu_item_size(image: &Image, function: usize) -> Option<usize> {
     if image.read(lists, 1)? == [0xe9] {
         lists = image.rel32(lists + 1)?;
     }
-    strides(image, lists, size).then_some(size)
+    strides(image, lists, size).then_some((size, vtable))
 }
 
 fn find_sites(image: &Image) -> Vec<Site> {
     let writing = image.scan(SUBMENU_WRITES).into_iter().filter_map(|site| image.function(site).map(|(start, _)| start));
-    vec![unique(writing.filter(|&function| submenu_item_size(image, function).is_some()), "submenu constructor")]
+    vec![unique(writing.filter(|&function| submenu_items(image, function).is_some()), "submenu constructor")]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[submenu] = sites else { return Err("one site is needed".into()) };
-    submenu_item_size(image, submenu).map(|_| ()).ok_or_else(|| "the submenu constructor changed".into())
+    submenu_items(image, submenu).map(|_| ()).ok_or_else(|| "the submenu constructor changed".into())
 }
 
-unsafe fn install_constructor(_: &Image, sites: &[usize]) -> Result<(), String> {
-    // SAFETY: the check found the function to be this one.
-    let _ = SUBMENU.set(unsafe { std::mem::transmute::<usize, SubmenuFn>(sites[0]) });
+unsafe fn install_constructor(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let changed = "the submenu constructor changed";
+    let (_, at) = submenu_items(image, sites[0]).ok_or(changed)?;
+    let mut vtable = [0; 6];
+    for (slot, word) in vtable.iter_mut().enumerate() {
+        *word = image.read_usize(at + slot * 8).ok_or(changed)?;
+    }
+    // SAFETY: the check found the functions to be these.
+    unsafe {
+        let _ = DROP.set(std::mem::transmute::<usize, DropFn>(vtable[0]));
+        let _ = LISTS.set(std::mem::transmute::<usize, ListsFn>(vtable[VTABLE_CALL / 8]));
+        vtable[VTABLE_CALL / 8] = lists_with_apps as *const () as usize;
+        let _ = LISTS_WITH_APPS.set(vtable);
+        let _ = SUBMENU.set(std::mem::transmute::<usize, SubmenuFn>(sites[0]));
+    }
     Ok(())
 }
 
@@ -142,7 +166,7 @@ unsafe fn small_text<'a>(at: *const u8) -> Option<&'a str> {
 }
 
 /// `item` with this ID, by Phoenix's setter, which moves it.
-unsafe fn identified(item: &mut Item, id: &'static str) -> Item {
+pub(super) unsafe fn identified(item: &mut Item, id: &'static str) -> Item {
     let mut identified = Item([0; MAX_ITEM]);
     // SAFETY: the setter takes any item that has a base.
     unsafe { ID.get().expect("item id")(identified.0.as_mut_ptr().cast(), item.0.as_mut_ptr().cast(), id.as_ptr(), id.len()) };
@@ -229,6 +253,90 @@ unsafe fn entry(item: *const u8, fields: Fields) -> Entry {
     }
 }
 
+/// The IDs in the finished menu in `list`, if this build's items are known.
+///
+/// # Safety
+/// `list` must be the `Vec` of native items a menu's builder returned.
+pub(super) unsafe fn ids(list: Ptr) -> Option<Vec<Option<String>>> {
+    let fields = fields(*SUBMENU.get()?)?;
+    // SAFETY: passed on from the caller.
+    let (pointer, length) = unsafe { item_list(list) }?;
+    let ids = (0..length).map(|index| match unsafe { entry((pointer + index * layout().size) as *const u8, fields) } {
+        Entry::Item(id) => id,
+        _ => None,
+    });
+    Some(ids.collect())
+}
+
+/// The item of a list with just one, which is then dropped without it.
+///
+/// # Safety
+/// `list` must be a `Vec` of native items, which this takes.
+pub(super) unsafe fn take_only(list: &mut [usize; 3]) -> Option<Item> {
+    let drop = DROP.get()?;
+    // SAFETY: passed on from the caller. An item is moved by copying its
+    // bytes; the list then drops its buffer alone.
+    unsafe {
+        let only = item_list((&raw mut *list).cast()).filter(|&(_, length)| length == 1).map(|(pointer, _)| {
+            let mut item = Item([0; MAX_ITEM]);
+            std::ptr::copy_nonoverlapping(pointer as *const u8, item.0.as_mut_ptr(), layout().size);
+            list[2] = 0;
+            item
+        });
+        drop(list);
+        only
+    }
+}
+
+/// Memory of Phoenix's allocator, for what Phoenix will free.
+pub(super) fn room(size: usize) -> Option<*mut u8> {
+    #[cfg(test)]
+    // SAFETY: neither empty nor oddly sized. No test has it freed.
+    return Some(unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(size, 8).ok()?) });
+    #[cfg(not(test))]
+    settings::phoenix_alloc(size)
+}
+
+/// Drops an item left out of its menu, as Phoenix drops a list of items.
+unsafe fn discard(item: &Item) {
+    let size = layout().size;
+    if let Some((drop, buffer)) = DROP.get().zip(room(size)) {
+        // SAFETY: a `Vec` of the one item, in a buffer of Phoenix's.
+        unsafe {
+            std::ptr::copy_nonoverlapping(item.0.as_ptr(), buffer, size);
+            drop(&mut [1, buffer as usize, 1]);
+        }
+    }
+}
+
+thread_local! {
+    /// The Apps left out of the last menu whose apps Phoenix did not know,
+    /// until the menu's submenu is listed.
+    static UNKNOWN_APPS: RefCell<Option<Item>> = const { RefCell::new(None) };
+}
+
+/// Lists the host's submenu, which Phoenix does as the menu opens. It would
+/// have listed the Apps left out then too, and so fetched what is in it:
+/// that is done here, so that the next menu knows.
+unsafe extern "C" fn lists_with_apps(out: Ptr, closure: Ptr, context: usize, rest: usize) -> Ptr {
+    // SAFETY: the closure's own function, called as Phoenix called this.
+    let listed = unsafe { LISTS.get().expect("submenu's list")(out, closure, context, rest) };
+    let _ = std::panic::catch_unwind(|| {
+        let Some(apps) = UNKNOWN_APPS.take() else { return };
+        // SAFETY: Phoenix's Apps, listed by itself like the host's submenu
+        // and so with the same arguments, then dropped with its list.
+        unsafe {
+            let [_, rc, vtable] = apps.0.as_ptr().cast::<[usize; 3]>().read();
+            let lists: ListsFn = std::mem::transmute(((vtable + VTABLE_CALL) as *const usize).read());
+            let mut apps_list = [0usize, 8, 0];
+            lists((&raw mut apps_list).cast(), (rc + 16) as Ptr, context, rest);
+            DROP.get().expect("list's drop")(&raw mut apps_list);
+            discard(&apps);
+        }
+    });
+    listed
+}
+
 /// Arranges the finished menu in `list`, if this build's submenus are known
 /// and the menu has anything to arrange.
 ///
@@ -237,10 +345,10 @@ unsafe fn entry(item: *const u8, fields: Fields) -> Entry {
 /// Phoenix's UI thread.
 pub(super) unsafe fn arrange(list: Ptr, menu: Menu) {
     // SAFETY: passed on from the caller.
-    let _ = std::panic::catch_unwind(|| unsafe { arrange_with(list, menu, settings::phoenix_alloc) });
+    let _ = std::panic::catch_unwind(|| unsafe { arrange_now(list, menu) });
 }
 
-unsafe fn arrange_with(list: Ptr, menu: Menu, alloc: impl Fn(usize) -> Option<*mut u8>) -> Option<()> {
+unsafe fn arrange_now(list: Ptr, menu: Menu) -> Option<()> {
     let make = *SUBMENU.get()?;
     let append = *APPEND.get()?;
     let fields = fields(make)?;
@@ -248,13 +356,33 @@ unsafe fn arrange_with(list: Ptr, menu: Menu, alloc: impl Fn(usize) -> Option<*m
     // SAFETY: passed on from the caller.
     let (pointer, length) = unsafe { item_list(list) }?;
     let item = |index: usize| (pointer + index * layout.size) as *const u8;
-    // SAFETY: every index is below the list's length.
-    let entries: Vec<Entry> = (0..length).map(|index| unsafe { entry(item(index), fields) }).collect();
-    let order = order::order(menu, &entries)?;
+    let mut unknown = None;
+    let read = |index: usize| {
+        // SAFETY: every index is below the list's length.
+        let holds = unsafe { apps::holds(item(index)) };
+        if holds == Some(Holds::Unknown) {
+            unknown = Some(index);
+        }
+        match holds {
+            Some(Holds::Apps) => Entry::Item(Some(order::APPS.to_owned())),
+            Some(_) => Entry::Empty,
+            // SAFETY: as above.
+            None => unsafe { entry(item(index), fields) },
+        }
+    };
+    let mut entries: Vec<Entry> = (0..length).map(read).collect();
+    let mut order = order::order(menu, &entries)?;
+    // Only the host's submenu can have Phoenix fetch what is in Apps.
+    if order.folded.is_empty()
+        && let Some(index) = unknown.take()
+    {
+        entries[index] = Entry::Item(Some(order::APPS.to_owned()));
+        order = order::order(menu, &entries)?;
+    }
     note(menu, &entries, &order);
     let folded = match order.folded.len() {
         0 => None,
-        count => Some((alloc(count * layout.size)?, count)),
+        count => Some((room(count * layout.size)?, count)),
     };
     // SAFETY: as above. Phoenix moves an item by copying its bytes; all are
     // lifted out here, the list is emptied without dropping them, and
@@ -275,6 +403,7 @@ unsafe fn arrange_with(list: Ptr, menu: Menu, alloc: impl Fn(usize) -> Option<*m
         let mut line = Item([0; MAX_ITEM]);
         line.0.as_mut_ptr().cast::<usize>().write(SEPARATOR);
 
+        let mut waits = None;
         let more = folded.map(|(buffer, count)| {
             for (at, place) in order.folded.iter().enumerate() {
                 let from = match place {
@@ -284,11 +413,28 @@ unsafe fn arrange_with(list: Ptr, menu: Menu, alloc: impl Fn(usize) -> Option<*m
                 std::ptr::copy_nonoverlapping(from.0.as_ptr(), buffer.add(at * layout.size), layout.size);
             }
             let mut more = submenu(make, order.label, [count, buffer as usize, count]);
+            let lists_itself = |index: &usize| lifted[*index].0.as_ptr().cast::<usize>().read() == LISTED_BY_ITSELF;
+            if let Some(index) = unknown.filter(lists_itself)
+                && let Some(vtable) = LISTS_WITH_APPS.get()
+            {
+                more.0.as_mut_ptr().cast::<usize>().add(2).write(vtable.as_ptr() as usize);
+                let mut kept = Item([0; MAX_ITEM]);
+                std::mem::swap(&mut kept, &mut lifted[index]);
+                if let Some(before) = UNKNOWN_APPS.replace(Some(kept)) {
+                    discard(&before);
+                }
+                waits = Some(index);
+            }
             if let Some(icon) = icon {
                 more.0.as_mut_ptr().add(layout.icon + SUBMENU_SHIFT).cast::<u16>().write_unaligned(icon);
             }
             more
         });
+        for (index, _) in entries.iter().enumerate().filter(|(_, entry)| **entry == Entry::Empty) {
+            if waits != Some(index) {
+                discard(&lifted[index]);
+            }
+        }
         list.cast::<usize>().add(2).write(0);
         for place in &order.front {
             let from = match place {
@@ -318,7 +464,7 @@ fn note(menu: Menu, entries: &[Entry], order: &Order) {
                 Entry::Item(Some(id)) => without_numbers(id),
                 Entry::Item(None) => "?".into(),
                 Entry::Title => "#".into(),
-                Entry::Line | Entry::Custom => "*".into(),
+                Entry::Line | Entry::Custom | Entry::Empty => "*".into(),
             },
         });
         words.collect::<Vec<_>>().join(" ")
@@ -377,6 +523,54 @@ pub(crate) mod tests {
         assert_eq!(without_numbers("devmode-copy-id-0"), "devmode-copy-id-0");
     }
 
+    /// What was asked to list its apps, by the context it was given.
+    static LISTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn lists_apps(out: Ptr, _: Ptr, context: usize, _: usize) -> Ptr {
+        LISTED.lock().unwrap().push(context);
+        // SAFETY: the list its caller reads, of nothing.
+        unsafe { out.cast::<[usize; 3]>().write([0, 8, 0]) };
+        out
+    }
+
+    unsafe extern "C" fn keeps(_: *mut u8) {
+        panic!("a closure that is still used was dropped");
+    }
+
+    /// An action item, whose closure has `counts` for its `Rc`.
+    unsafe fn action(id: &'static str, counts: &'static mut [usize; 3]) -> Item {
+        let mut item = Item([0; MAX_ITEM]);
+        let mut label = SharedString::from_static("An item");
+        // SAFETY: as in `add_item`; the closure is never called.
+        unsafe {
+            let pointer = item.0.as_mut_ptr();
+            pointer.cast::<[usize; 4]>().write([2, 0, counts.as_mut_ptr() as usize, &raw const VTABLE as usize]);
+            BASE.get().unwrap()(pointer.add(0x20).cast(), &raw mut label, 0, 0);
+            identified(&mut item, id)
+        }
+    }
+
+    /// The host object of a person's menu, with a DM open.
+    #[unsafe(naked)]
+    unsafe extern "C" fn opened() {
+        std::arch::naked_asm!("mov eax, 1", "mov edx, 42", "ret")
+    }
+
+    unsafe extern "C" fn makes(out: *mut [usize; 3], object: usize, request: *mut [usize; 32]) -> Ptr {
+        // SAFETY: called by `mention`, as Phoenix's builder calls it.
+        unsafe {
+            let [kind, named, channel, capacity, text, length] = request.cast::<[usize; 6]>().read();
+            let text = std::slice::from_raw_parts(text as *const u8, length);
+            assert_eq!((kind, named, channel, capacity, text), (6, 1, 42, 5, &b"<@77>"[..]));
+            assert_eq!((object as *const usize).read(), 0x1234);
+            let buffer = room(layout().size).unwrap();
+            let item = action("made", Box::leak(Box::new([1, 1, 0])));
+            std::ptr::copy_nonoverlapping(item.0.as_ptr(), buffer, layout().size);
+            out.write([1, buffer as usize, 1]);
+        }
+        out.cast()
+    }
+
     /// Phoenix's own functions, run from its image: items are built, the
     /// menu arranged, and the submenu asked for its list as Phoenix asks.
     #[test]
@@ -408,6 +602,10 @@ pub(crate) mod tests {
             // mov rax, alloc; jmp rax
             let address = (as_alloc as usize).to_le_bytes();
             image.patch(allocator, &[&[0x48, 0xb8][..], &address, &[0xff, 0xe0]].concat()).unwrap();
+            // The function after it frees. Here nothing is: ret.
+            let (_, end) = image.function(allocator).unwrap();
+            let free = (end..end + 0x80).find(|&at| image.function(at).is_some_and(|(start, _)| start == at)).unwrap();
+            image.patch(free, &[0xc3]).unwrap();
             install_constructor(&image, &found).unwrap();
             let _ = BASE.set(std::mem::transmute::<usize, BaseFn>(plan.item_base));
             let _ = ID.set(std::mem::transmute::<usize, IdFn>(plan.item_id));
@@ -427,19 +625,14 @@ pub(crate) mod tests {
             let list = (&raw mut list).cast::<c_void>();
             for (at, id) in ids.into_iter().enumerate() {
                 let mut item = Item([0; MAX_ITEM]);
-                let pointer = item.0.as_mut_ptr();
                 if id == "-" {
-                    pointer.cast::<usize>().write(SEPARATOR);
+                    item.0.as_mut_ptr().cast::<usize>().write(SEPARATOR);
                 } else {
-                    let rc = Box::leak(Box::new([1usize, 1, at])).as_ptr() as usize;
-                    pointer.cast::<[usize; 4]>().write([2, 0, rc, &raw const VTABLE as usize]);
-                    let mut label = SharedString::from_static("An item");
-                    BASE.get().unwrap()(pointer.add(0x20).cast(), &raw mut label, 0, 0);
-                    item = identified(&mut item, id);
+                    item = action(id, Box::leak(Box::new([1, 1, at])));
                 }
                 push_inlined(list, item.0.as_mut_ptr().cast());
             }
-            arrange_with(list, Menu::Message, |size| Some(alloc(size, 8))).expect("arranged");
+            arrange_now(list, Menu::Message).expect("arranged");
 
             let fields = fields(*SUBMENU.get().unwrap()).unwrap();
             let read = |list: Ptr| {
@@ -469,6 +662,62 @@ pub(crate) mod tests {
             // The items listed are clones that share their closures.
             let (pointer, _) = item_list(list).unwrap();
             assert_eq!((pointer as *const usize).read(), 2);
+
+            // A message's Apps with apps, without any, and not known.
+            let nothing: usize = 0;
+            let vtable = Box::leak(Box::new([keeps as usize, 24, 8, nothing, nothing, lists_apps as usize]));
+            apps::tests::stand_in(lists_apps as usize);
+            for (answer, shown) in [(5, true), (0, false), (usize::MAX, false)] {
+                let [answer, channel, kind] = apps::tests::closure(answer);
+                let closure = Box::leak(Box::new([2usize, 1, answer, channel, kind]));
+                let mut menu = [ROOM, alloc(ROOM * size, 8) as usize, 0];
+                let menu = (&raw mut menu).cast::<c_void>();
+                for id in ["reply", "copy-text", "apps", "pin", "tts", "copy-id"] {
+                    let mut item = action(id, Box::leak(Box::new([1, 1, 0])));
+                    if id == "apps" {
+                        item = submenu(*SUBMENU.get().unwrap(), "Apps", [0, 8, 0]);
+                        let words = item.0.as_mut_ptr().cast::<usize>();
+                        words.add(1).write(closure.as_ptr() as usize);
+                        words.add(2).write(vtable.as_ptr() as usize);
+                        item = identified(&mut item, id);
+                    }
+                    push_inlined(menu, item.0.as_mut_ptr().cast());
+                }
+                arrange_now(menu, Menu::Message).expect("arranged");
+                let (front, more) = read(menu);
+                let apps = if shown { "apps " } else { "" };
+                assert_eq!(front, format!("reply copy-text - {apps}protoncord-more"));
+                // Phoenix lists the submenu as the menu opens, twice here.
+                let [_, rc, vtable] = more.cast::<[usize; 3]>().read();
+                let lists: ListsFn = std::mem::transmute(((vtable + VTABLE_CALL) as *const usize).read());
+                for _ in 0..2 {
+                    let mut listed = [0usize; 3];
+                    lists((&raw mut listed).cast(), (rc + 16) as Ptr, answer, 0);
+                    assert_eq!(read((&raw mut listed).cast()).0, "pin tts copy-id");
+                }
+                // Left out, it is dropped, once it was listed if it has to be.
+                assert_eq!(closure[0], if shown { 2 } else { 1 }, "{answer}");
+                assert_eq!(*LISTED.lock().unwrap(), if answer == usize::MAX { vec![answer] } else { Vec::new() });
+            }
+
+            // Mention, asked of the object a person's menu was given.
+            let mut host = [opened as usize; 15];
+            [host[1], host[2], host[14]] = [16, 8, makes as usize];
+            mention::tests::anywhere();
+            for (ids, arranged) in [
+                (&["user-profile", "close-dm", "note"][..], "user-profile row-mention close-dm note"),
+                (&["row-user-profile", "row-mention"], "row-user-profile row-mention"),
+                (&["close-dm"], "close-dm"),
+            ] {
+                let mut menu = [ROOM, alloc(ROOM * size, 8) as usize, 0];
+                let menu = (&raw mut menu).cast::<c_void>();
+                for id in ids {
+                    push_inlined(menu, action(id, Box::leak(Box::new([1, 1, 0]))).0.as_mut_ptr().cast());
+                }
+                let object = [0x1234usize, 0];
+                let _ = mention::add_to(menu, 77, (object.as_ptr() as usize, host.as_ptr() as usize), |channel| channel == 42);
+                assert_eq!(read(menu).0, arranged);
+            }
         }
     }
 }
