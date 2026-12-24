@@ -1,16 +1,17 @@
 //! Puts a built native menu in the order `menus::order` gives it, with what
 //! is rarely used in a submenu of Phoenix's own at the end.
 //!
-//! A submenu is an item too: variant 0 or 1, then the `Rc<dyn Fn() ->
-//! Vec<Item>>` that lists it, and its base 0x10 further on than an action
-//! item's. Phoenix makes one of a list with `fn(out, &mut label, &mut
-//! Vec<Item>) -> out`, which boxes the list into a closure that clones it.
+//! A submenu is an item too: its variant, then the `Rc<dyn Fn>` that lists
+//! it, and its base 0x10 further on than an action item's. Phoenix makes
+//! one of a list with `fn(out, &mut label, &mut Vec<Item>) -> out`, which
+//! boxes the list into a closure that clones it.
 //!
-//! Phoenix shows a submenu in a submenu and no deeper: the function that
-//! makes an open menu's rows, `fn(out, items, len, path, path_len, depth,
-//! state)`, leaves out submenus at a depth of 2 and more. An app's commands
-//! are that deep already (Apps, the app), so once Apps is itself in a
-//! submenu the rows are made for one depth less.
+//! The variant says how it is listed: 0 inside an update of the Workspace,
+//! 1 by itself. Phoenix lists every submenu as a menu opens, and a message's
+//! menu opens inside an update of the Workspace, where a second one panics:
+//! there Phoenix has variant 1 alone. That constructor makes a 0, but its
+//! closure takes nothing from its caller, so it is as good as a 1, which is
+//! right in every menu.
 
 use super::*;
 use crate::{
@@ -29,32 +30,26 @@ const SUBMENU_VTABLE: usize = 14;
 const SUBMENU_BASE: usize = 0x30;
 /// The base's place in a submenu, from its place in an action item.
 const SUBMENU_SHIFT: usize = SUBMENU_BASE - 0x20;
+/// The variant of a submenu listed outside any update.
+const LISTED_BY_ITSELF: usize = 1;
 /// A list is a `Vec`: what the submenu's closure keeps.
 const VEC: usize = 0x18;
 /// `call` in a `dyn Fn` vtable, after drop, size, alignment, `call_once`
 /// and `call_mut`.
 const VTABLE_CALL: usize = 0x28;
 
-/// `cmp depth, 1; jbe; cmp dword [item], 2; jb`: a submenu at a depth of 2
-/// or more is passed over.
-const ROWS_DEPTH: Pattern = Pattern::new("49 83 FE 01 76 09 83 3A 02 0F 82");
-/// Its prologue: eight pushes and `sub rsp, frame`.
-const ROWS_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
-
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Short menus",
-    sites: &["menu_submenu", "menu_rows"],
+    sites: &["menu_submenu"],
     find: find_sites,
     check,
-    install: install_hooks,
+    install: install_constructor,
 };
 
-pub(crate) const PATTERNS: [Pattern; 2] = [SUBMENU_WRITES, ROWS_DEPTH];
+pub(crate) const PATTERNS: [Pattern; 1] = [SUBMENU_WRITES];
 
 type SubmenuFn = unsafe extern "C" fn(Ptr, *mut SharedString, *mut [usize; 3]) -> Ptr;
 static SUBMENU: OnceLock<SubmenuFn> = OnceLock::new();
-type RowsFn = unsafe extern "C" fn(Ptr, Ptr, usize, Ptr, usize, usize, Ptr) -> Ptr;
-static ROWS: OnceLock<RowsFn> = OnceLock::new();
 
 /// Whether `function` multiplies by `size`, as what walks a list of items
 /// of that size does.
@@ -98,58 +93,20 @@ fn submenu_item_size(image: &Image, function: usize) -> Option<usize> {
     strides(image, lists, size).then_some(size)
 }
 
-/// Whether `function` makes a menu's rows and is given the depth sixth.
-fn makes_rows(image: &Image, function: usize) -> bool {
-    let frame = at(image, function, ROWS_ENTRY).then(|| image.read_u32(function + 15)).flatten();
-    let (Some(frame), Some(body)) = (frame, code::function(image, function)) else { return false };
-    let Some(test) = first_match(image, function, ROWS_DEPTH) else { return false };
-    // `lea rbp, [rsp + 0x80]` after the pushes and the frame: the sixth
-    // argument is 0x30 above the return address.
-    let sixth = (frame as usize + 0x40 + 0x30).wrapping_sub(0x80);
-    let loads: Vec<_> = body
-        .iter()
-        .take_while(|instruction| (instruction.ip() as usize) < test)
-        .filter(|instruction| instruction.op0_kind() == OpKind::Register && instruction.op0_register().full_register() == Register::R14)
-        .filter(|instruction| instruction.mnemonic() != iced_x86::Mnemonic::Push)
-        .collect();
-    matches!(loads[..], [load] if load.code() == Code::Mov_r64_rm64 && code::displacement(load, Register::RBP) == Some(sixth))
-}
-
-fn containing(image: &Image, pattern: Pattern) -> impl Iterator<Item = usize> {
-    image.scan(pattern).into_iter().filter_map(|site| image.function(site).map(|(start, _)| start))
-}
-
 fn find_sites(image: &Image) -> Vec<Site> {
-    vec![
-        unique(containing(image, SUBMENU_WRITES).filter(|&function| submenu_item_size(image, function).is_some()), "submenu constructor"),
-        unique(containing(image, ROWS_DEPTH).filter(|&function| makes_rows(image, function)), "menu rows"),
-    ]
+    let writing = image.scan(SUBMENU_WRITES).into_iter().filter_map(|site| image.function(site).map(|(start, _)| start));
+    vec![unique(writing.filter(|&function| submenu_item_size(image, function).is_some()), "submenu constructor")]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let &[submenu, rows] = sites else { return Err("two sites are needed".into()) };
-    let size = submenu_item_size(image, submenu).ok_or("the submenu constructor changed")?;
-    if !makes_rows(image, rows) || !strides(image, rows, size) {
-        return Err("a menu's rows changed".into());
-    }
-    Ok(())
+    let &[submenu] = sites else { return Err("one site is needed".into()) };
+    submenu_item_size(image, submenu).map(|_| ()).ok_or_else(|| "the submenu constructor changed".into())
 }
 
-unsafe fn install_hooks(image: &Image, sites: &[usize]) -> Result<(), String> {
-    // SAFETY: the caller guarantees no thread runs the function, which the
-    // check found to be this one.
-    unsafe {
-        let original = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(rows, 7))?;
-        let _ = ROWS.set(std::mem::transmute::<usize, RowsFn>(original));
-        let _ = SUBMENU.set(std::mem::transmute::<usize, SubmenuFn>(sites[0]));
-    }
+unsafe fn install_constructor(_: &Image, sites: &[usize]) -> Result<(), String> {
+    // SAFETY: the check found the function to be this one.
+    let _ = SUBMENU.set(unsafe { std::mem::transmute::<usize, SubmenuFn>(sites[0]) });
     Ok(())
-}
-
-/// A menu's rows, with submenus one level deeper than Phoenix has them.
-unsafe extern "C" fn rows(out: Ptr, items: Ptr, len: usize, path: Ptr, path_len: usize, depth: usize, state: Ptr) -> Ptr {
-    // SAFETY: Phoenix's own call; it only compares the depth.
-    unsafe { ROWS.get().expect("menu rows original")(out, items, len, path, path_len, depth.saturating_sub(1), state) }
 }
 
 /// Where an item keeps what this reads, as Phoenix's own setters write it.
@@ -199,6 +156,7 @@ unsafe fn submenu(make: SubmenuFn, label: &'static str, mut list: [usize; 3]) ->
     // SAFETY: the checked constructor, which moves both into `item`.
     unsafe {
         make(item.0.as_mut_ptr().cast(), &raw mut label, &raw mut list);
+        item.0.as_mut_ptr().cast::<usize>().write(LISTED_BY_ITSELF);
         identified(&mut item, order::MORE)
     }
 }
@@ -340,7 +298,6 @@ unsafe fn arrange_with(list: Ptr, menu: Menu, alloc: impl Fn(usize) -> Option<*m
             append(list, from.0.as_mut_ptr().cast());
         }
         if let Some(mut more) = more {
-            append(list, line.0.as_mut_ptr().cast());
             append(list, more.0.as_mut_ptr().cast());
         }
     }
@@ -451,7 +408,7 @@ pub(crate) mod tests {
             // mov rax, alloc; jmp rax
             let address = (as_alloc as usize).to_le_bytes();
             image.patch(allocator, &[&[0x48, 0xb8][..], &address, &[0xff, 0xe0]].concat()).unwrap();
-            install_hooks(&image, &found).unwrap();
+            install_constructor(&image, &found).unwrap();
             let _ = BASE.set(std::mem::transmute::<usize, BaseFn>(plan.item_base));
             let _ = ID.set(std::mem::transmute::<usize, IdFn>(plan.item_id));
             let _ = LAYOUT.set(plan.layout);
@@ -460,7 +417,7 @@ pub(crate) mod tests {
         let size = plan.layout.size;
         let ids = [
             "add-reaction", "-", "reply", "forward", "thread", "-", "copy-text", "pin", "-", "copy-native-link", "open-native-link", "-",
-            "an-id-too-long-to-be-kept-inside-the-item", "report",
+            "apps", "an-id-too-long-to-be-kept-inside-the-item", "report",
         ];
         const ROOM: usize = 32;
         // SAFETY: as above; the list has room for more than the menu needs.
@@ -496,10 +453,11 @@ pub(crate) mod tests {
                 (ids.collect::<Vec<_>>().join(" "), items.last().unwrap())
             };
             let (front, more) = read(list);
-            assert_eq!(front, "copy-native-link open-native-link - protoncord-more");
+            assert_eq!(front, "copy-native-link open-native-link - apps protoncord-more");
             // The submenu's closure, called as `dyn Fn() -> Vec<Item>` is.
             let [variant, rc, vtable, own_click] = more.cast::<[usize; 4]>().read();
-            assert!(variant == 0 && own_click == 2);
+            // Listing any other kind here would update the Workspace twice.
+            assert_eq!((variant, own_click), (LISTED_BY_ITSELF, 2));
             let lists: unsafe extern "C" fn(Ptr, usize) -> Ptr =
                 std::mem::transmute(((vtable + VTABLE_CALL) as *const usize).read());
             for _ in 0..2 {

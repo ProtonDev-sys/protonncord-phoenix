@@ -17,6 +17,10 @@ pub(crate) const PLUGIN: &str = "protoncord-menu-";
 /// or an emoji's item, or one of the row a message is drawn as.
 pub(crate) const PLUGIN_HERE: &str = "protoncord-here-";
 
+/// Phoenix's Apps submenu holds a submenu for each app. Phoenix's menus go
+/// no deeper than that, so it stands beside the host's submenu, not in it.
+const APPS: &str = "apps";
+
 /// A submenu of fewer entries than this hides more than it tidies.
 const LEAST: usize = 3;
 
@@ -51,6 +55,7 @@ pub(crate) enum Place {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Order {
+    /// What stays in sight, up to and with the line above the submenu.
     pub(crate) front: Vec<Place>,
     /// The submenu's label and its places, none if there is no submenu.
     pub(crate) label: &'static str,
@@ -110,7 +115,6 @@ const USER_RARE: &[&str] = &[
     "pin-dm",
     "mark-channel-unread",
     "make-dm-owner",
-    "apps",
     "change-identity",
     "invite-to-server",
     "remove-friend",
@@ -143,6 +147,8 @@ enum Part {
     Beside,
     Front,
     Rest,
+    /// Beside the submenu, or with the rest where there is none.
+    Apps,
 }
 
 /// The order for `menu`, or `None` where it is best left as Phoenix built
@@ -173,6 +179,9 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
         let is = |known: &[&str]| id.is_some_and(|id| known.contains(&id));
         let starts = |start: &str| id.is_some_and(|id| id.starts_with(start));
         let front = |yes: bool| if yes { Part::Front } else { Part::Rest };
+        if id == Some(APPS) {
+            return Part::Apps;
+        }
         match menu {
             Menu::Message if clicked => {
                 if is(LINK) || is(MEDIA) || starts(PLUGIN_HERE) {
@@ -212,6 +221,12 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
             _ => placed.push((index, part(index), section)),
         }
     }
+    let folds = placed.iter().filter(|(_, part, _)| *part == Part::Rest).count() >= LEAST;
+    if !folds {
+        for (_, part, _) in placed.iter_mut().filter(|(_, part, _)| *part == Part::Apps) {
+            *part = Part::Rest;
+        }
+    }
     let of = |wanted: Part| placed.iter().filter(move |(_, part, _)| *part == wanted);
     // The entries of a part, with a line where Phoenix had one between them.
     let sections = |part: Part| {
@@ -228,7 +243,6 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     };
     let together = |part: Part| of(part).map(|&(index, ..)| Place::Entry(index)).collect::<Vec<_>>();
 
-    let folds = of(Part::Rest).count() >= LEAST;
     if !folds && !clicked {
         return None;
     }
@@ -243,6 +257,10 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     }
     if front.is_empty() {
         return None;
+    }
+    if folds {
+        front.push(Place::Line);
+        front.extend(together(Part::Apps));
     }
     // Beside a link's own items, what is left is its message's.
     let label = if clicked && !media { "Message" } else { "More" };
@@ -309,7 +327,7 @@ mod tests {
     fn a_message_shows_what_is_used_daily() {
         assert_eq!(
             arranged(Menu::Message, PLAIN),
-            "* add-reaction - reply forward - copy-text protoncord-translate > More: reactions - thread - pin apps \
+            "* add-reaction - reply forward - copy-text protoncord-translate - apps > More: reactions - thread - pin \
              mark-unread copy-link tts - report - copy-id - protoncord-menu-0 protoncord-menu-1"
         );
     }
@@ -318,7 +336,7 @@ mod tests {
     fn a_link_comes_first_and_its_message_is_one_step_away() {
         let menu = PLAIN.replace("- report", "- copy-native-link open-native-link - report") + " protoncord-here-2";
         let shown = arranged(Menu::Message, &menu);
-        assert!(shown.starts_with("copy-native-link open-native-link protoncord-here-2 > Message: * add-reaction"), "{shown}");
+        assert!(shown.starts_with("copy-native-link open-native-link protoncord-here-2 - apps > Message: * add-reaction"), "{shown}");
     }
 
     #[test]
@@ -328,7 +346,7 @@ mod tests {
                 Menu::Message,
                 "add-reaction edit reply - copy-text pin - delete - copy-image save-image - copy-native-link open-native-link - copy-id"
             ),
-            "copy-image save-image copy-native-link open-native-link - reply delete > More: add-reaction edit - copy-text pin - copy-id"
+            "copy-image save-image copy-native-link open-native-link - reply delete - > More: add-reaction edit - copy-text pin - copy-id"
         );
     }
 
@@ -336,10 +354,10 @@ mod tests {
     fn selected_text_is_what_was_clicked() {
         assert_eq!(
             arranged(Menu::Message, "copy search-google - add-reaction reply - copy-text"),
-            "copy search-google > Message: add-reaction reply - copy-text"
+            "copy search-google - > Message: add-reaction reply - copy-text"
         );
         // Too little left to fold is shown below.
-        assert_eq!(arranged(Menu::Message, "add-reaction - reply - copy"), "copy - add-reaction - reply");
+        assert_eq!(arranged(Menu::Message, "add-reaction - apps - copy"), "copy - add-reaction - apps");
     }
 
     #[test]
@@ -349,7 +367,7 @@ mod tests {
                 Menu::User,
                 "user-profile row-mention - ? # user-volume - row-friend-nickname note - apps row-remove-friend block - roles - devmode-copy-id-0 - protoncord-menu-0"
             ),
-            "user-profile row-mention - ? # user-volume > More: row-friend-nickname note - apps row-remove-friend block - roles - devmode-copy-id-0 - protoncord-menu-0"
+            "user-profile row-mention - ? # user-volume - apps > More: row-friend-nickname note - row-remove-friend block - roles - devmode-copy-id-0 - protoncord-menu-0"
         );
         assert_eq!(arranged(Menu::User, "user-profile - block devmode-copy-id-0"), "as it is");
     }
@@ -358,7 +376,7 @@ mod tests {
     fn a_channel_folds_what_edits_the_list() {
         assert_eq!(
             arranged(Menu::Channel, "? - invite-people channel-copy-link - ? ? - edit-channel-1 ? ? - ? - devmode-copy-id-0"),
-            "? - invite-people channel-copy-link - ? ? - edit-channel-1 > More: ? ? - ? - devmode-copy-id-0"
+            "? - invite-people channel-copy-link - ? ? - edit-channel-1 - > More: ? ? - ? - devmode-copy-id-0"
         );
         assert_eq!(arranged(Menu::Channel, "? - ? channel-copy-link - ? ?"), "as it is");
     }
@@ -370,7 +388,7 @@ mod tests {
                 Menu::Server,
                 "mark-guild-read - invite-people - mute-guild guild-notifications hide-muted-channels - guild-settings privacy change-identity - create-channel - leave - ?"
             ),
-            "mark-guild-read - invite-people - mute-guild guild-notifications - guild-settings - leave > More: hide-muted-channels - privacy change-identity - create-channel - ?"
+            "mark-guild-read - invite-people - mute-guild guild-notifications - guild-settings - leave - > More: hide-muted-channels - privacy change-identity - create-channel - ?"
         );
     }
 
@@ -386,7 +404,7 @@ mod tests {
     fn a_title_goes_with_what_it_names() {
         assert_eq!(
             arranged(Menu::Server, "# leave # - # ? ? invite-people ?"),
-            "# leave - invite-people > More: # - # ? ? ?"
+            "# leave - invite-people - > More: # - # ? ? ?"
         );
     }
 }
