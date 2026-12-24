@@ -23,8 +23,8 @@ mod theme_editor;
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
     Anchors, StyleFields, visibility_patterns,
-    all_needles, find_section, find_style_debug, find_switch_row, find_upload_row,
-    find_visibility, rc_setter, rust_alloc_in, style_fields,
+    all_needles, find_heading_row, find_section, find_style_debug, find_switch_row,
+    find_upload_row, find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
 pub(crate) use sidebar::{GROUP_LOAD as SIDEBAR_GROUP_LOAD, find_call as find_sidebar_call};
 
@@ -951,6 +951,7 @@ fn builders_at(image: &Image, sites: &Sites) -> Result<(locate::Section, locate:
         &section,
         (sites.upload_row.clone()?, sites.upload_id.clone()?),
         (sites.switch_section.clone()?, sites.switch_id.clone()?),
+        (sites.heading_section.clone()?, sites.heading_id.clone()?),
         sites.style_debug.clone()?,
     )?;
     Ok((section, gpui))
