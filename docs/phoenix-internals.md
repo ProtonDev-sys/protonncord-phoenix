@@ -37,7 +37,7 @@ What ProtonnCord knows about Discord's native client and how each site is found.
 
 The builder is `fn(out, client: &&Client, request: &Request, flag: u8)`. Logged with a development REST probe, since removed, during `cargo xtask smoke`:
 
-- `client` (second argument) points at the client configuration: API base URL `https://discord.com/api/v9`, user agent, locale, and the account's **token**. The probe must never read it; it did once, and that log was deleted.
+- `client` (second argument) is where a handle is, whose first word is an `Arc` of the client all of an account's requests share (2.0.102170 `0xd6ca05d` reads `[rdx]`, then +0x10 past the counts). The executor's future keeps the argument at `+0x2e0`. An upload has a copy of the handle, so the argument's own address tells no accounts apart. Behind it is the client configuration: API base URL `https://discord.com/api/v9`, user agent, locale, and the account's **token**. The probe must never read it; it did once, and that log was deleted.
 - `request` (third argument) for ordinary requests: the path is a `String` at `+0x218` (capacity) / `+0x220` (pointer) / `+0x228` (length), e.g. `/users/@me/entitlements`. The builder itself reads only optional header fields (`Option<String>`s at `+0xD8..+0x148`, an `Option` at `+0x10` with value 2 meaning none, `+0x1A0..+0x1B0`, `+0x1E8`, `+0x1F0`, `+0x208`).
 - `/science` telemetry POSTs use a different layout: content type `application/json` as a `String` at `+0x158`, a header list at `+0x1A8`, an `Authorization` value under `+0x1F0` (redacted by the probe), and the path under `+0x218`.
 - So the description is an enum or differs per request kind.

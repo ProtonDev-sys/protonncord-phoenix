@@ -743,14 +743,14 @@ dependencies = [
 
 [[package]]
 name = "protoncord-diagnostics"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protoncord-hook"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "aho-corasick",
  "iced-x86",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "protoncord-installer"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "ed25519-dalek",
  "protoncord-hook",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "protoncord-launcher"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "ed25519-dalek",
  "protoncord-hook",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "protoncord-link-menu-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -793,14 +793,14 @@ dependencies = [
 
 [[package]]
 name = "protoncord-menu-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protoncord-messaging-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-pcem",
@@ -809,11 +809,11 @@ dependencies = [
 
 [[package]]
 name = "protoncord-phoenix-api"
-version = "0.4.32"
+version = "0.4.34"
 
 [[package]]
 name = "protoncord-phoenix-host"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "aho-corasick",
  "ed25519-dalek",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "protoncord-render-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -844,14 +844,14 @@ dependencies = [
 
 [[package]]
 name = "protoncord-requests-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protoncord-sandbox"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde",
@@ -861,14 +861,14 @@ dependencies = [
 
 [[package]]
 name = "protoncord-sandbox-escape"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protoncord-server-menu-check"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "protoncord-update"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-agents-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "base64",
  "protoncord-phoenix-api",
@@ -896,21 +896,21 @@ dependencies = [
 
 [[package]]
 name = "protonncord-always-expand-roles-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-always-trust-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-animalese-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-anonymise-file-names-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-at-someone-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-auto-codeblock-language-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-auto-zipper-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-base-decoder-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-better-activities-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-better-role-context-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-better-sessions-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-block-keywords-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-bypass-pin-prompt-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-clean-channel-name-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-clear-urls-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-client-theme-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-command-palette-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-content-warning-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-attachment-links-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-channel-mention-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-emoji-markdown-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-file-contents-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-message-timestamp-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-profile-colors-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-role-mention-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-user-media-urls-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-user-mention-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-copy-user-urls-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-cursor-buddy-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-custom-commands-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1147,14 +1147,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-custom-idle-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-custom-rpc-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-custom-sounds-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-custom-timestamps-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-custom-user-colors-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1187,14 +1187,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-disable-call-idle-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-discord-mcp"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "serde",
  "serde_json",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-discord-mcp-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-discord-mcp-service",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-discord-mcp-service"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-download-all-attachments-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1230,14 +1230,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-experiments-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-export-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-fake-profile-themes-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-fav-emoji-first-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-find-reply-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1269,21 +1269,21 @@ dependencies = [
 
 [[package]]
 name = "protonncord-fix-file-extensions-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-fix-images-quality-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-font-loader-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-friend-codes-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-friend-invites-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-friendship-ranks-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-game-activity-toggle-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-ghosted-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-gif-paste-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-github-repos-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1349,14 +1349,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-google-that-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-guild-picker-dumper-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-hide-attachments-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-hide-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-husk-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-i-remember-you-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-ignore-activities-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-ignore-calls-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-image-link-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-implicit-relationships-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-in-role-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-ingtoninator-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-invisible-chat-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "aes",
  "ctr",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-irc-colors-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-jump-to-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-jumpscare-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-keep-current-channel-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-keyboard-sounds-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-keyword-notify-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-last-active-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-message-colors-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-message-compression-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-message-logger-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-message-notifier-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-message-tags-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1562,14 +1562,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-middle-click-tweaks-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-more-commands-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1577,14 +1577,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-more-quick-reactions-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-more-user-tags-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-moyai-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1601,14 +1601,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-multi-voice-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-mutual-group-dms-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-blocked-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1625,28 +1625,28 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-f1-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-no-masked-url-paste-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-no-pending-count-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-no-profile-themes-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-reply-mention-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1662,14 +1662,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-rpc-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-no-server-emojis-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1677,21 +1677,21 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-system-badge-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-no-track-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-normalize-message-links-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1700,28 +1700,28 @@ dependencies = [
 
 [[package]]
 name = "protonncord-notification-volume-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-one-ping-per-dm-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-open-in-app-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-pcem"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-permissions-viewer-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-pin-icon-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-ping-notifications-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-platform-indicators-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1772,14 +1772,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-platform-spoofer-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-plugin-kit"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-polish-wording-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-questify-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-quick-theme-switcher-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-relationship-notifier-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-repeat-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-reply-ping-control-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-reveal-all-spoilers-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-reverse-image-search-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-role-color-everywhere-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-rpc-editor-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-rpc-stats-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1881,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-save-favorite-gifs-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-scheduled-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1898,14 +1898,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-secret-ring-tone-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-secure-messaging-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-send-timestamps-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-server-info-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1943,14 +1943,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-all-message-buttons-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-show-badges-in-chat-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-me-your-name-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-roles-in-chat-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-song-name-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-timeout-duration-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-signature-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-silence-users-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-silent-message-toggle-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2017,14 +2017,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-silent-typing-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-song-link-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-split-large-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-spotify-activity-toggle-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-spotify-share-commands-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2057,14 +2057,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-spotifycrack-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-sticker-blocker-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-sticker-paste-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-tab-complete-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "miniz_oxide",
  "protoncord-phoenix-api",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-talk-in-reverse-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-text-replace-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-timezones-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2117,14 +2117,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-title-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-toast-notifications-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-tone-indicators-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-translate-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "serde",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-unindent-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2158,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-unit-converter-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-unsuppress-embeds-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-url-highlighter-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-user-messages-pronouns-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-view-icons-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-view-raw-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-voice-channel-log-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-voice-join-messages-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "protonncord-write-upper-case-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2233,14 +2233,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-youtube-adblock-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
 ]
 
 [[package]]
 name = "protonncord-zip-preview-plugin"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.32"
+version = "0.4.34"
 dependencies = [
  "ed25519-dalek",
  "protoncord-hook",
