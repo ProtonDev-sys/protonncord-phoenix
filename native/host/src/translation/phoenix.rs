@@ -2,11 +2,14 @@
 //!
 //! The message menu's builder is hooked here for Translate, and the items
 //! plugins add through `protoncord.menus` go into the same menu: after the
-//! builder returns its list of items, below a separator.
+//! builder returns its list of items, below a separator. Last, [`fold`]
+//! puts the menu in order.
 
 use super::{Action, MAX_TEXT, Message, TOUCHED, action, invoke, keep_built, rebuild, registered, replacement, row_translation};
 use crate::{
-    code, menus, send,
+    code,
+    menus::{self, order::Menu},
+    send,
     settings::{self, SharedString},
     sites::Site,
 };
@@ -17,6 +20,10 @@ use std::{
     ffi::c_void,
     sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering},
 };
+
+pub(crate) mod apps;
+pub(crate) mod fold;
+pub(crate) mod mention;
 
 pub(crate) const MENU_ANCHOR: &[u8] = b"MessageContextMenu";
 pub(crate) const CONTENT_ANCHOR: &[u8] = b"useMessageRenderedContent";
@@ -1238,7 +1245,7 @@ type OtherFn = unsafe extern "C" fn(Ptr, u64, usize, usize, usize, usize, usize,
 static OTHER: [OnceLock<OtherFn>; 5] = [const { OnceLock::new() }; 5];
 
 macro_rules! other_menu {
-    ($name:ident, $index:expr) => {
+    ($name:ident, $index:expr, $menu:expr) => {
         unsafe extern "C" fn $name(
             out: Ptr,
             id: u64,
@@ -1260,6 +1267,16 @@ macro_rules! other_menu {
                 // SAFETY: the checked builder returned its items in `out`.
                 let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &[kind], menus::Target::on(kind, id)) });
             }
+            // SAFETY: as above. The user menu's builder has the menu's host
+            // object and its vtable last.
+            unsafe {
+                if $menu == Menu::User
+                    && let Some(user) = menu_id([id as usize, a, b])
+                {
+                    mention::add(out, user, d, e);
+                }
+                fold::arrange(out, $menu);
+            }
             result
         }
     };
@@ -1275,9 +1292,9 @@ fn menu_id(arguments: [usize; 3]) -> Option<u64> {
         .find(|&argument| (1 << 48..1 << 63).contains(&argument))
 }
 
-other_menu!(user_menu, 0);
-other_menu!(channel_menu, 1);
-other_menu!(guild_menu, 2);
+other_menu!(user_menu, 0, Menu::User);
+other_menu!(channel_menu, 1, Menu::Channel);
+other_menu!(guild_menu, 2, Menu::Server);
 
 /// The role menu's builder: `fn(out, server tag, server, role, ...)`.
 unsafe extern "C" fn role_menu(
@@ -1589,6 +1606,9 @@ unsafe extern "C" fn menu(
     if let Some(target) = target {
         let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &MESSAGE_MENU_KINDS, target) });
     }
+    // Last, with every item there. SAFETY: the builder returned its items in
+    // `out`.
+    unsafe { fold::arrange(out, Menu::Message) };
     result
 }
 
@@ -1715,7 +1735,14 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
         let target = Arc::clone(&target);
         // Phoenix keeps an item's ID for good; by place, there are only as
         // many as the longest list of plugin items ever shown.
-        let id = settings::intern(&format!("protoncord-menu-{place}"));
+        // The prefix tells `fold` whether the item is about what was clicked.
+        let here = item.row
+            || matches!(
+                item.menu,
+                protoncord_phoenix_api::MENU_MEDIA | protoncord_phoenix_api::MENU_LINK | protoncord_phoenix_api::MENU_EMOJI
+            );
+        let prefix = if here { menus::order::PLUGIN_HERE } else { menus::order::PLUGIN };
+        let id = settings::intern(&format!("{prefix}{place}"));
         let (owner, menu, item_id, row, listing) = (item.owner, item.menu, item.id, item.row, item.list);
         let on_click: OnClick = Box::new(move || {
             if let Some(listing) = &listing {
@@ -2058,18 +2085,31 @@ unsafe fn place_translate_item(list: Ptr, message: MenuMessage) {
     let Some(copy) = (0..before).rev().find(|&index| unsafe { is_copy_text(item(index), layout) }) else {
         return;
     };
-    if copy + 1 == before {
+    // SAFETY: as above.
+    unsafe { move_last(list, copy + 1) };
+}
+
+/// Moves the last item of a menu up to `index`.
+///
+/// # Safety
+/// `list` must be the `Vec` of native items a menu's builder returned.
+unsafe fn move_last(list: Ptr, index: usize) {
+    let size = layout().size;
+    // SAFETY: passed on from the caller.
+    let Some((pointer, length)) = (unsafe { item_list(list) }) else { return };
+    if index + 1 >= length {
         return;
     }
+    let item = |index: usize| (pointer + index * size) as *mut u8;
     // SAFETY: a native item is moved by copying its bytes, as the push
-    // does: the last one is lifted out, those after Copy Text move down by
+    // does: the last one is lifted out, those from `index` on move down by
     // one, and it goes in the place that leaves. All of it is inside the
     // list's `length` items.
     unsafe {
         let mut lifted = Item([0; MAX_ITEM]);
-        std::ptr::copy_nonoverlapping(item(before), lifted.0.as_mut_ptr(), layout.size);
-        std::ptr::copy(item(copy + 1), item(copy + 2), (before - copy - 1) * layout.size);
-        std::ptr::copy_nonoverlapping(lifted.0.as_ptr(), item(copy + 1), layout.size);
+        std::ptr::copy_nonoverlapping(item(length - 1), lifted.0.as_mut_ptr(), size);
+        std::ptr::copy(item(index), item(index + 1), (length - 1 - index) * size);
+        std::ptr::copy_nonoverlapping(lifted.0.as_ptr(), item(index), size);
     }
 }
 

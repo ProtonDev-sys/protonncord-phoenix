@@ -915,12 +915,18 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            // Only the count of characters is left as it is on an old build.
+            // Only the count of characters and the menus are left as they are
+            // on an old build.
             let old_count = crate::message_limit::tests::counts_otherwise(path);
+            let old_menus = !crate::translation::fold::tests::orders_menus(path);
+            let menus = [&crate::translation::fold::TWEAK, &crate::translation::apps::TWEAK, &crate::translation::mention::TWEAK];
+            let left = |title: &str| {
+                old_count && title == crate::message_limit::COUNT.title || old_menus && menus.iter().any(|menu| title == menu.title)
+            };
             for (feature, result) in crate::startup::plan_results(&image, &sites, ui, target) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
-                    if *required && !(old_count && feature == crate::message_limit::COUNT.title) {
+                    if *required && !left(feature) {
                         failures.push(format!("{target}: {feature}: {why}"));
                     }
                 }
@@ -931,6 +937,7 @@ mod tests {
                 failures.extend(
                     names.zip(&found)
                         .filter(|(name, _)| !(old_count && name.starts_with("encrypted_count")))
+                        .filter(|(name, _)| !(old_menus && menus.iter().any(|menu| menu.sites.contains(name))))
                         .filter_map(|(name, site)| Some(format!("{target}: {name}: {}", site.as_ref().err()?))),
                 );
             }

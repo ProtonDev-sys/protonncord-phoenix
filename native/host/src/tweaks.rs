@@ -73,6 +73,9 @@ const TWEAKS: &[&Tweak] = &[
     &crate::spans::TWEAK,
     &crate::send_wait::TWEAK,
     &crate::quests::TILE_TWEAK,
+    &crate::translation::fold::TWEAK,
+    &crate::translation::apps::TWEAK,
+    &crate::translation::mention::TWEAK,
 ];
 
 /// What became of each tweak at startup.
@@ -140,6 +143,9 @@ pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
     let mut patterns = vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH, crate::members::VALUE_HASH];
     patterns.extend(crate::client::MULTI_VOICE_LOCKS);
     patterns.extend(crate::message_limit::PATTERNS);
+    patterns.extend(crate::translation::fold::PATTERNS);
+    patterns.extend(crate::translation::apps::PATTERNS);
+    patterns.extend(crate::translation::mention::PATTERNS);
     patterns
 }
 
