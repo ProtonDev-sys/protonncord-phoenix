@@ -43,8 +43,8 @@ pub(crate) enum Entry {
     Custom,
     /// An item or a submenu, with its ID if it has one.
     Item(Option<String>),
-    /// A submenu with nothing in it, which is left out.
-    Empty,
+    /// Left out: a submenu with nothing in it, or an item of `USELESS`.
+    LeftOut,
 }
 
 /// What stands at a place of the arranged menu.
@@ -82,8 +82,9 @@ const MEDIA: &[&str] = &[
 /// What stays beside an image's items: a picture is often the whole
 /// message.
 const BESIDE_MEDIA: &[&str] = &["reply", "delete"];
+/// What a message's menu goes without: the bar over the message has it.
+const USELESS: &[&str] = &["add-reaction"];
 const MESSAGE: &[&str] = &[
-    "add-reaction",
     "resend",
     "edit",
     "reply",
@@ -152,8 +153,16 @@ enum Part {
     Apps,
 }
 
+/// `entry` of `menu`, or that it is left out.
+pub(crate) fn wanted(menu: Menu, entry: Entry) -> Entry {
+    match &entry {
+        Entry::Item(Some(id)) if menu == Menu::Message && USELESS.contains(&id.as_str()) => Entry::LeftOut,
+        _ => entry,
+    }
+}
+
 /// The order for `menu`, or `None` where it is best left as Phoenix built
-/// it. Every entry but the lines and [`Entry::Empty`] has a place in it.
+/// it. Every entry but the lines and [`Entry::LeftOut`] has a place in it.
 pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     let ids: Vec<Option<&str>> = entries
         .iter()
@@ -214,9 +223,9 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     for (index, entry) in entries.iter().enumerate() {
         match entry {
             Entry::Line => section += 1,
-            Entry::Empty => {}
+            Entry::LeftOut => {}
             Entry::Title => {
-                let titled = (index + 1..entries.len()).find(|&next| !matches!(entries[next], Entry::Title | Entry::Empty));
+                let titled = (index + 1..entries.len()).find(|&next| !matches!(entries[next], Entry::Title | Entry::LeftOut));
                 let part = titled.filter(|&next| entries[next] != Entry::Line).map_or(Part::Rest, part);
                 placed.push((index, part, section));
             }
@@ -234,7 +243,7 @@ pub(crate) fn order(menu: Menu, entries: &[Entry]) -> Option<Order> {
     let together = |part: Part| of(part).map(|&(index, ..)| Place::Entry(index)).collect::<Vec<_>>();
 
     if !folds && !clicked {
-        if !entries.contains(&Entry::Empty) {
+        if !entries.contains(&Entry::LeftOut) {
             return None;
         }
         // Phoenix's order, without what is empty.
@@ -293,7 +302,7 @@ mod tests {
                 "#" => Entry::Title,
                 "*" => Entry::Custom,
                 "?" => Entry::Item(None),
-                "0" => Entry::Empty,
+                "0" => Entry::LeftOut,
                 id => Entry::Item(Some(id.to_owned())),
             })
             .collect()
@@ -304,7 +313,7 @@ mod tests {
             Place::Line => "-",
             Place::Entry(index) => match &entries[*index] {
                 Entry::Line => panic!("a line of Phoenix's is kept"),
-                Entry::Empty => panic!("an empty submenu is kept"),
+                Entry::LeftOut => panic!("what is left out is kept"),
                 Entry::Title => "#",
                 Entry::Custom => "*",
                 Entry::Item(None) => "?",
@@ -317,7 +326,7 @@ mod tests {
     /// The arranged menu, `front > label: folded`, having checked that
     /// nothing was lost or doubled.
     fn arranged(menu: Menu, text: &str) -> String {
-        let entries = entries(text);
+        let entries: Vec<Entry> = entries(text).into_iter().map(|entry| wanted(menu, entry)).collect();
         let Some(order) = order(menu, &entries) else { return "as it is".into() };
         let mut kept: Vec<usize> = order
             .front
@@ -329,7 +338,7 @@ mod tests {
             })
             .collect();
         kept.sort_unstable();
-        let all: Vec<usize> = (0..entries.len()).filter(|&index| !matches!(entries[index], Entry::Line | Entry::Empty)).collect();
+        let all: Vec<usize> = (0..entries.len()).filter(|&index| !matches!(entries[index], Entry::Line | Entry::LeftOut)).collect();
         assert_eq!(kept, all, "{text}");
         let front = written(&entries, &order.front);
         if order.folded.is_empty() { front } else { format!("{front} > {}: {}", order.label, written(&entries, &order.folded)) }
@@ -342,7 +351,7 @@ mod tests {
     fn a_message_shows_what_is_used_daily() {
         assert_eq!(
             arranged(Menu::Message, PLAIN),
-            "* add-reaction - reply forward - copy-text protoncord-translate - apps > More: reactions - thread - pin \
+            "* - reply forward - copy-text protoncord-translate - apps > More: reactions - thread - pin \
              mark-unread copy-link tts - report - copy-id - protoncord-menu-0 protoncord-menu-1"
         );
     }
@@ -351,7 +360,7 @@ mod tests {
     fn a_link_comes_first_and_its_message_is_one_step_away() {
         let menu = PLAIN.replace("- report", "- copy-native-link open-native-link - report") + " protoncord-here-2";
         let shown = arranged(Menu::Message, &menu);
-        assert!(shown.starts_with("copy-native-link open-native-link protoncord-here-2 - apps > Message: * add-reaction"), "{shown}");
+        assert!(shown.starts_with("copy-native-link open-native-link protoncord-here-2 - apps > Message: * reactions - reply"), "{shown}");
     }
 
     #[test]
@@ -361,7 +370,7 @@ mod tests {
                 Menu::Message,
                 "add-reaction edit reply - copy-text pin - delete - copy-image save-image - copy-native-link open-native-link - copy-id"
             ),
-            "copy-image save-image copy-native-link open-native-link - reply delete - > More: add-reaction edit - copy-text pin - copy-id"
+            "copy-image save-image copy-native-link open-native-link - reply delete - > More: edit - copy-text pin - copy-id"
         );
     }
 
@@ -369,10 +378,10 @@ mod tests {
     fn selected_text_is_what_was_clicked() {
         assert_eq!(
             arranged(Menu::Message, "copy search-google - add-reaction reply - copy-text"),
-            "copy search-google - > Message: add-reaction reply - copy-text"
+            "copy search-google - reply - copy-text"
         );
         // Too little left to fold is shown below.
-        assert_eq!(arranged(Menu::Message, "add-reaction - apps - copy"), "copy - add-reaction - apps");
+        assert_eq!(arranged(Menu::Message, "reply - apps - copy"), "copy - reply - apps");
     }
 
     #[test]

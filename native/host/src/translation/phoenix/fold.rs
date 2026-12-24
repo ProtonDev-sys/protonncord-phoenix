@@ -365,9 +365,9 @@ unsafe fn arrange_now(list: Ptr, menu: Menu) -> Option<()> {
         }
         match holds {
             Some(Holds::Apps) => Entry::Item(Some(order::APPS.to_owned())),
-            Some(_) => Entry::Empty,
+            Some(_) => Entry::LeftOut,
             // SAFETY: as above.
-            None => unsafe { entry(item(index), fields) },
+            None => order::wanted(menu, unsafe { entry(item(index), fields) }),
         }
     };
     let mut entries: Vec<Entry> = (0..length).map(read).collect();
@@ -430,7 +430,7 @@ unsafe fn arrange_now(list: Ptr, menu: Menu) -> Option<()> {
             }
             more
         });
-        for (index, _) in entries.iter().enumerate().filter(|(_, entry)| **entry == Entry::Empty) {
+        for (index, _) in entries.iter().enumerate().filter(|(_, entry)| **entry == Entry::LeftOut) {
             if waits != Some(index) {
                 discard(&lifted[index]);
             }
@@ -464,7 +464,7 @@ fn note(menu: Menu, entries: &[Entry], order: &Order) {
                 Entry::Item(Some(id)) => without_numbers(id),
                 Entry::Item(None) => "?".into(),
                 Entry::Title => "#".into(),
-                Entry::Line | Entry::Custom | Entry::Empty => "*".into(),
+                Entry::Line | Entry::Custom | Entry::LeftOut => "*".into(),
             },
         });
         words.collect::<Vec<_>>().join(" ")
@@ -620,6 +620,7 @@ pub(crate) mod tests {
         const ROOM: usize = 32;
         // SAFETY: as above; the list has room for more than the menu needs.
         unsafe {
+            let clicked = Arc::new(());
             let buffer = alloc(ROOM * size, 8);
             let mut list = [ROOM, buffer as usize, 0];
             let list = (&raw mut list).cast::<c_void>();
@@ -629,10 +630,19 @@ pub(crate) mod tests {
                     item.0.as_mut_ptr().cast::<usize>().write(SEPARATOR);
                 } else {
                     item = action(id, Box::leak(Box::new([1, 1, at])));
+                    if id == "add-reaction" {
+                        // Left out, so its closure is one that can be dropped.
+                        let clicked = Arc::clone(&clicked);
+                        let on_click: OnClick = Box::new(move || drop(Arc::clone(&clicked)));
+                        let callback = Box::leak(Box::new(MenuCallback { strong: 1, weak: 1, on_click }));
+                        item.0.as_mut_ptr().cast::<usize>().add(2).write(&raw mut *callback as usize);
+                    }
                 }
                 push_inlined(list, item.0.as_mut_ptr().cast());
             }
+            assert_eq!(Arc::strong_count(&clicked), 2);
             arrange_now(list, Menu::Message).expect("arranged");
+            assert_eq!(Arc::strong_count(&clicked), 1, "Phoenix dropped what was left out, once");
 
             let fields = fields(*SUBMENU.get().unwrap()).unwrap();
             let read = |list: Ptr| {
@@ -657,7 +667,7 @@ pub(crate) mod tests {
                 let mut listed = [0usize; 3];
                 lists((&raw mut listed).cast(), rc + 16);
                 let (ids, _) = read((&raw mut listed).cast());
-                assert_eq!(ids, "add-reaction - reply forward thread - copy-text pin - an-id-too-long-to-be-kept-inside-the-item report");
+                assert_eq!(ids, "reply forward thread - copy-text pin - an-id-too-long-to-be-kept-inside-the-item report");
             }
             // The items listed are clones that share their closures.
             let (pointer, _) = item_list(list).unwrap();
