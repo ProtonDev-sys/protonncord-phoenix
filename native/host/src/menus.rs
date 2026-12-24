@@ -5,7 +5,10 @@
 //! menu was opened on.
 //!
 //! Every plugin's items come after Phoenix's own, in the order the plugins
-//! first set them, below a separator of their own.
+//! first set them, below a separator of their own; [`order`] then says what
+//! of the menu stays in sight.
+
+pub(crate) mod order;
 
 use protoncord_phoenix_api::{
     MENU_CHANNEL, MENU_EMOJI, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_EMBEDS, MENU_ITEM_NEEDS_MANAGE,

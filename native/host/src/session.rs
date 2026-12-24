@@ -60,6 +60,7 @@ pub(crate) const DM: u64 = 1;
 pub(crate) const GROUP_DM: u64 = 3;
 
 struct Session {
+    /// The account's REST client, as `shared` tells it.
     client: usize,
     /// Where the token's `(pointer, length)` pair was found, and the offset
     /// of its bytes from that pointer.
@@ -84,6 +85,8 @@ struct Store {
     focused: Option<u64>,
     /// The client the chat pane's rows were last drawn with.
     window: Option<Window>,
+    /// The channels Discord said an account cannot see.
+    refused: HashSet<(u64, u64)>,
     /// The account of each client rows were drawn with, once known. None
     /// for one that was said to be two accounts': it tells nothing.
     owners: HashMap<usize, Option<u64>>,
@@ -122,13 +125,23 @@ impl Store {
     /// The session of the account whose window shows `channel` in its chat
     /// pane: the one whose rows these are, else the one that last reached
     /// that conversation, else the one `note` last saw the window ask for,
-    /// else the one found last.
+    /// else the one found last. Never one Discord said cannot see it, while
+    /// there is another.
     fn viewing(&self, channel: Option<u64>) -> Option<&Session> {
+        let sees = |account: &u64| channel.is_none_or(|channel| self.sees(*account, channel));
         channel
-            .and_then(|channel| self.drawn_for(channel).or_else(|| self.channels.get(&channel).copied()))
-            .or(self.focused)
+            .and_then(|channel| {
+                self.drawn_for(channel).filter(sees).or_else(|| self.channels.get(&channel).copied().filter(sees))
+            })
+            .or(self.focused.filter(sees))
             .and_then(|account| self.of_account(account))
+            .or_else(|| self.sessions.iter().rev().find(|session| sees(&session.account)))
             .or_else(|| self.sessions.last())
+    }
+
+    /// Whether Discord did not say that `account` cannot see `channel`.
+    fn sees(&self, account: u64, channel: u64) -> bool {
+        !self.refused.contains(&(channel, account))
     }
 
     /// The account the rows of `channel` were last drawn for, if the last
@@ -152,14 +165,18 @@ impl Store {
         }
         self.channels
             .get(&channel)
+            .filter(|&&account| self.sees(account, channel))
             .and_then(|&account| self.of_account(account))
-            .or_else(|| self.shown())
+            .or_else(|| self.shown().filter(|session| self.sees(session.account, channel)))
+            .or_else(|| self.viewing(Some(channel)))
     }
 
     /// Keeps `session` as its account's, in place of any earlier one of
     /// that account or that client.
     fn keep(&mut self, session: Session) {
         let (account, client) = (session.account, session.client);
+        let known = self.sessions.iter().any(|old| old.account == account && old.token == session.token);
+        let moved = self.sessions.iter().any(|old| old.client == client && old.account != account);
         self.sessions.retain(|old| old.account != account && old.client != client);
         if self.sessions.len() >= MOST_SESSIONS {
             self.sessions.remove(0);
@@ -169,10 +186,33 @@ impl Store {
         if self.focused.is_none() {
             self.focused = Some(account);
         }
-        // A client made since may be where one signed out was.
-        self.owners.clear();
-        self.traced.clear();
+        if !known || moved {
+            // A client made since may be where one signed out was.
+            self.owners.clear();
+            self.traced.clear();
+            self.refused.clear();
+        }
         self.count();
+    }
+
+    /// Discord said that `account` cannot see `channel`: whatever named it
+    /// as the one to ask as was wrong.
+    fn refuse(&mut self, account: u64, channel: u64) {
+        if self.refused.len() >= MOST_CHANNELS {
+            self.refused.clear();
+        }
+        self.refused.insert((channel, account));
+        if self.drawn_for(channel) == Some(account)
+            && let Some(window) = self.window
+        {
+            self.owners.insert(window.client, None);
+        }
+        if self.channels.get(&channel) == Some(&account) {
+            self.channels.remove(&channel);
+        }
+        if crate::chat::shown() == Some(channel) {
+            self.focused = self.viewing(Some(channel)).map(|session| session.account);
+        }
     }
 
     fn count(&self) {
@@ -203,6 +243,7 @@ impl Store {
         }
         for &(channel, _) in routes {
             self.channels.insert(channel, account);
+            self.refused.remove(&(channel, account));
         }
         if let Some(&(channel, _)) = routes.iter().find(|(_, typing)| *typing) {
             self.typed(account, channel, now);
@@ -340,10 +381,7 @@ fn holder(arc: usize, clients: &[(usize, u64)]) -> Option<u64> {
     /// The client itself is larger than what it points at.
     const ROOT: usize = 0x2000;
     const STEPS: usize = 3;
-    // Held as an `Arc`, whose counts come first, or as a plain reference.
-    let named = |word: usize| {
-        clients.iter().find(|&&(client, _)| word == client || word + 16 == client).map(|&(_, account)| account)
-    };
+    let named = |word: usize| clients.iter().find(|&&(client, _)| holds(word, client)).map(|&(_, account)| account);
     let mut seen = HashSet::from([arc]);
     // Each block, and where in the client the way to it starts.
     let mut level = vec![(arc, None)];
@@ -386,15 +424,35 @@ fn store() -> MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Called with the REST builder's client argument, which points at the
-/// client configuration, on every Discord request. Cheap when nothing
+/// The REST client behind the builder's client argument, by which accounts
+/// are told apart. The argument is where a handle is, whose first word is an
+/// `Arc` of the client: every request may bring a handle of its own, as each
+/// upload does, and what was one's address is another's later. The argument
+/// itself where it is no such handle.
+fn shared(handle: usize) -> usize {
+    let counted = |client: &usize| {
+        let count = |at: usize| memory::read_usize(at).is_some_and(|count| (1..1 << 32).contains(&count));
+        plausible(*client) && count(*client) && count(*client + 8)
+    };
+    memory::read_usize(handle).filter(counted).unwrap_or(handle)
+}
+
+/// Whether `word` points at `client`: at its counts, as an `Arc` does, or
+/// at what comes after them, as a reference does.
+fn holds(word: usize, client: usize) -> bool {
+    word == client || word == client + 16
+}
+
+/// Called with the REST builder's client argument, where the client's
+/// handle is, on every Discord request. Cheap when nothing
 /// changed: one re-read of the client's remembered token. Searching runs on
 /// its own thread, since heavy work on Phoenix's request threads
 /// destabilizes it.
-pub(crate) fn observe(client: usize) {
-    if !plausible(client) {
+pub(crate) fn observe(handle: usize) {
+    if !plausible(handle) {
         return;
     }
+    let client = shared(handle);
     let mut guard = store();
     if let Some(index) = guard.sessions.iter().position(|session| session.client == client) {
         if still_there(&guard.sessions[index]) {
@@ -438,16 +496,17 @@ pub(crate) fn several() -> bool {
     SEVERAL.load(Ordering::Acquire)
 }
 
-/// Notes the routes of a request `client` made: each channel it is about
-/// is one `client`'s account reaches. Only Phoenix's window sends typing
+/// Notes the routes of a request made with the client of `handle`: each
+/// channel it is about is one that client's account reaches. Only Phoenix's window sends typing
 /// indicators, and it asks about the conversation its chat pane shows: the
 /// account such a request is made for is the one the window shows, unless
 /// the rows there are known to be another's.
-pub(crate) fn note(client: usize, paths: &[String]) {
+pub(crate) fn note(handle: usize, paths: &[String]) {
     let routes: Vec<(u64, bool)> = paths.iter().filter_map(|path| channel_route(path)).collect();
     if routes.is_empty() {
         return;
     }
+    let client = shared(handle);
     let mut store = store();
     let Some(account) = store.sessions.iter().find(|session| session.client == client).map(|session| session.account)
     else {
@@ -538,7 +597,9 @@ pub(crate) fn account_in(future: usize) -> Option<u64> {
     let words = memory::read(future, WINDOW)?;
     let mut found = None;
     for word in words.chunks_exact(8).map(|word| usize::from_le_bytes(word.try_into().unwrap())) {
-        if let Some(&(_, account)) = clients.iter().find(|&&(client, _)| client == word) {
+        // It keeps where the handle is, or a handle.
+        let held = |client| holds(word, client) || (plausible(word) && memory::read_usize(word) == Some(client));
+        if let Some(&(_, account)) = clients.iter().find(|&&(client, _)| held(client)) {
             if found.is_some_and(|other| other != account) {
                 return None;
             }
@@ -724,8 +785,43 @@ pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, 
 }
 
 /// A Discord API call as `account`, which must be signed in, or as the one
-/// `api` makes it as.
+/// `api` makes it as: if that one turns out not to see the channel, as the
+/// one that does, where nothing is said in anyone's name.
 fn api_as(account: Option<u64>, method: &str, path: &str, body: Option<&str>) -> Result<(u32, Vec<u8>), String> {
+    let (asked, status, answer) = call(account, method, path, body)?;
+    let Some((channel, _)) = channel_route(path).filter(|_| status == FORBIDDEN && several()) else {
+        return Ok((status, answer));
+    };
+    let about = format!("/channels/{channel}");
+    // Discord also forbids what an account may not do in a channel it sees.
+    let unseen = (method == "GET" && path == about)
+        || call(Some(asked), "GET", &about, None).is_ok_and(|(_, status, _)| status == FORBIDDEN);
+    if !unseen {
+        return Ok((status, answer));
+    }
+    let next = {
+        let mut store = store();
+        store.refuse(asked, channel);
+        let next = store.of_channel(channel).map(|session| session.account);
+        settle(store);
+        next
+    };
+    crate::log("session", "WARN", &format!("account {asked} cannot see channel {channel}"));
+    // What is written was written for the account it was first sent as.
+    let anyones = method == "GET" || path == format!("{about}/attachments");
+    match next.filter(|&next| account.is_none() && anyones && next != asked) {
+        // Nothing came of the refused call.
+        Some(next) => call(Some(next), method, path, body).map(|(_, status, answer)| (status, answer)),
+        None => Ok((status, answer)),
+    }
+}
+
+/// Discord's answer to who may not.
+const FORBIDDEN: u32 = 403;
+
+/// One Discord API call, as `api_as` first makes it: the account it was made
+/// as, the answer's status and its body.
+fn call(account: Option<u64>, method: &str, path: &str, body: Option<&str>) -> Result<(u64, u32, Vec<u8>), String> {
     let (account, headers) = {
         let store = store();
         let session = match (account, channel_route(path)) {
@@ -751,6 +847,7 @@ fn api_as(account: Option<u64>, method: &str, path: &str, body: Option<&str>) ->
     crate::pace::send(account, method, path, || {
         net::discord_api(method, &format!("{API}{path}"), body.map(str::as_bytes), &headers)
     })
+    .map(|(status, answer)| (account, status, answer))
 }
 
 /// `answer` without any signed-in account's token, should Discord have
@@ -793,9 +890,19 @@ pub(crate) fn json_as(account: Option<u64>, method: &str, path: &str, body: Opti
 /// `api` picks does, and its kind. The members Discord lists in it are the
 /// others: whoever asks is not one.
 pub(crate) fn dm_channel(account: Option<u64>, channel: u64) -> Result<(u64, Value), String> {
-    let asker = account.or_else(|| account_for(channel));
+    let mut asker = account.or_else(|| account_for(channel));
     let changes = rosters().changes;
-    let body = json_as(asker, "GET", &format!("/channels/{channel}"), None)?;
+    let ask = |asker| json_as(asker, "GET", &format!("/channels/{channel}"), None);
+    let mut answer = ask(asker);
+    if answer.is_err() && account.is_none() {
+        // The one picked may have turned out not to see it.
+        let next = account_for(channel);
+        if next != asker {
+            asker = next;
+            answer = ask(asker);
+        }
+    }
+    let body = answer?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid channel JSON")?;
     let kind = value["type"].as_u64().ok_or("channel has no type")?;
     store().kinds.insert(channel, kind);
@@ -883,13 +990,13 @@ pub(crate) fn members(account: Option<u64>, channel: u64) -> Result<(u64, Vec<u6
     if let Some(roster) = known() {
         return Ok(roster);
     }
-    dm_channel(Some(asker), channel).map(|(kind, value)| (kind, listed(&value)))
+    dm_channel(account, channel).map(|(kind, value)| (kind, listed(&value)))
 }
 
-/// Called with the routes of a request `client` made. Where it says that the
+/// Called with the routes of a request made with `handle`'s client. Where it says that the
 /// user types in a group that is protected, the group's members are asked
 /// for now, so the message does not wait for them.
-pub(crate) fn expect_message(client: usize, paths: &[String]) {
+pub(crate) fn expect_message(handle: usize, paths: &[String]) {
     let Some((channel, _)) = paths.iter().filter_map(|path| channel_route(path)).find(|(_, typing)| *typing) else {
         return;
     };
@@ -898,6 +1005,7 @@ pub(crate) fn expect_message(client: usize, paths: &[String]) {
         if store.kinds.get(&channel) == Some(&DM) {
             return;
         }
+        let client = shared(handle);
         store.sessions.iter().find(|session| session.client == client).map(|session| session.account)
     };
     let Some(account) = account else { return };
@@ -1094,6 +1202,9 @@ mod tests {
         assert_eq!(viewer(&store, GROUP), Some(7));
         store.asked(8, &[(GROUP, true)], Some(GROUP), later + SETTLED);
         assert_eq!(viewer(&store, GROUP), Some(8));
+        // The same sign-in found again changes nothing of that.
+        store.keep(session(0x28, 8));
+        assert_eq!(store.owners.len(), 1);
         // A new sign-in may have a client where another's was.
         store.keep(session(0x30, 9));
         assert!(store.owners.is_empty() && store.traced.is_empty());
@@ -1108,8 +1219,11 @@ mod tests {
             Box::leak(block).as_ptr() as usize
         }
         let (rest, other) = (holding(&[1, 1]), holding(&[1, 1]));
-        // The builder is given what an `Arc` points at past its counts.
-        let clients = [(rest + 16, 7), (other + 16, 8)];
+        let clients = [(rest, 7), (other, 8)];
+        // Each request may bring a handle of its own to the same client.
+        let (first, second) = (holding(&[rest, 5]), holding(&[rest, 6]));
+        assert_eq!((shared(first), shared(second), shared(holding(&[other]))), (rest, rest, other));
+        assert_eq!(shared(rest), rest, "no handle: its first word is a count");
         assert_eq!(holder(holding(&[1, 1, 5, rest]), &clients), Some(7));
         assert_eq!(holder(holding(&[1, 1, 5, other + 16]), &clients), Some(8), "a plain reference");
         // Held by something it holds; the list of every client is farther.
@@ -1124,6 +1238,29 @@ mod tests {
         assert_eq!(holder(holding(&[1, 1, holding(&[rest, other])]), &clients), None);
         assert_eq!(holder(holding(&[1, 1, holding(&[5])]), &clients), None);
         assert_eq!(holder(0x1_0000_0000_0008, &clients), None, "nothing there");
+    }
+
+    #[test]
+    fn an_account_that_cannot_see_a_channel_is_not_asked_as_again() {
+        const CHAT: u64 = 99;
+        let mut store = Store::default();
+        store.keep(session(0x10, 7));
+        store.keep(session(0x20, 8));
+        store.asked(7, &[(CHAT, false)], Some(CHAT), Instant::now());
+        store.owners.insert(0x7000, Some(8));
+        store.drew(0x7000, CHAT, Instant::now());
+        assert_eq!(viewer(&store, CHAT), Some(8));
+        store.refuse(8, CHAT);
+        assert_eq!(viewer(&store, CHAT), Some(7));
+        assert_eq!(store.of_channel(CHAT).map(|session| session.account), Some(7));
+        // Also where nothing else says who can, and not with nobody left.
+        store.channels.clear();
+        assert_eq!(viewer(&store, CHAT), Some(7));
+        store.refuse(7, CHAT);
+        assert!(viewer(&store, CHAT).is_some());
+        // Phoenix asking as it means that it can by now.
+        store.asked(8, &[(CHAT, false)], Some(CHAT), Instant::now());
+        assert_eq!(viewer(&store, CHAT), Some(8));
     }
 
     #[test]

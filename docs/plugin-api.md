@@ -353,7 +353,7 @@ In Rust: `host.devices()?.security_key(&SecurityKeyRequest { .. })?` and `host.d
 
 Adds items to Phoenix's menus, and tells the plugin which was clicked on what.
 
-- `set_items(items, count)` replaces the plugin's items, at most `PC_MAX_MENU_ITEMS` (32); none removes them. An item (`pc_menu_item_v1`) names the kind of menu (`PC_MENU_*`), an ID of 1 to 64 printable ASCII characters that comes back on a click, a label of 1 to 64 characters, and an icon. Items go at the end of the menu, below a line, in the order plugins set them.
+- `set_items(items, count)` replaces the plugin's items, at most `PC_MAX_MENU_ITEMS` (32); none removes them. An item (`pc_menu_item_v1`) names the kind of menu (`PC_MENU_*`), an ID of 1 to 64 printable ASCII characters that comes back on a click, a label of 1 to 64 characters, and an icon. Items go after Phoenix's own, below a line, in the order plugins set them. A menu shows the everyday items and keeps the rest, plugins' items among them, in a submenu at its end (**More**, or **Message** when a link or selected text was clicked).
 - `PC_MENU_ITEM_NEEDS_TEXT` shows the item only on messages that have text.
 - `PC_MENU_ITEM_NEEDS_STICKER` (2) shows it only on messages that have a sticker.
 - `PC_MENU_ITEM_NEEDS_ATTACHMENT` (4) shows it only on messages that have an attachment, and never in a conversation Secure Messaging protects.
@@ -377,7 +377,7 @@ This Phoenix build has a place for these kinds of menu:
 | `PC_MENU_EMOJI` | a message, opened on a server emoji in it | the message's, with `"emoji": {"id", "name", "animated"}` |
 | `PC_MENU_ROLE` | a server role: its name in a profile's roles | `{"role": {"id", "guild_id"}}` |
 
-Image and link items go in the message's menu, below its own items, and only when the menu was opened on an image or a link. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
+Image, link and emoji items go in the message's menu, at its top beside Phoenix's own items for what was clicked, and only when the menu was opened on one. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
 
 Emoji items go in the message's menu the same way, only when it was opened on a server emoji. Phoenix's menu knows only the emoji's ID and whether it is animated; `name` is read from the message's text (`<:name:id>`) and is `null` when the text does not write it. A standard emoji and a sticker give no emoji items. Hosts before this one return `PC_UNSUPPORTED` for `PC_MENU_EMOJI`.
 
