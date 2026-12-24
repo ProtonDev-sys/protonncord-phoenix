@@ -27,6 +27,8 @@ pub(crate) struct Sites {
     pub(crate) upload_id: Site,
     pub(crate) switch_section: Site,
     pub(crate) switch_id: Site,
+    pub(crate) heading_section: Site,
+    pub(crate) heading_id: Site,
     pub(crate) style_debug: Site,
     pub(crate) sidebar_call: Site,
     pub(crate) refresh_check: Site,
@@ -115,8 +117,8 @@ pub(crate) struct Sites {
 
 // Rediscover previously missing message constructors on the first launch
 // after updating, even if the previous incomplete cache is still fresh.
-const FORMAT: &str = "protoncord-sites 35";
-const NAMES: [&str; 78] = [
+const FORMAT: &str = "protoncord-sites 36";
+const NAMES: [&str; 80] = [
     "label",
     "visibility",
     "section",
@@ -124,6 +126,8 @@ const NAMES: [&str; 78] = [
     "upload_id",
     "switch_section",
     "switch_id",
+    "heading_section",
+    "heading_id",
     "style_debug",
     "sidebar_call",
     "refresh_check",
@@ -256,7 +260,7 @@ impl Sites {
         let anchors = settings::Anchors::new(image, ui);
 
         let (
-            (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
+            (upload, switch, heading, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
             (label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar,
                 bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
             tweaks,
@@ -285,11 +289,12 @@ impl Sites {
             ));
             let upload = check(|| settings::find_upload_row(&anchors));
             let switch = check(|| settings::find_switch_row(&anchors));
+            let heading = check(|| settings::find_heading_row(&anchors));
             let markdown = group(ui.messaging, || reveal::find_markdown(&anchors));
             let send_rest = check(|| send::find_rest(&anchors));
             let send_executor = check(|| send::find_executor(image, &send_rest));
             (
-                (upload, switch, theme(), comp(), markdown, translation(), spotify(), blocked(), send_rest, send_executor),
+                (upload, switch, heading, theme(), comp(), markdown, translation(), spotify(), blocked(), send_rest, send_executor),
                 misc(),
                 tweaks(),
             )
@@ -318,6 +323,11 @@ impl Sites {
                 .map(|&(section, _)| section)
                 .map_err(Clone::clone),
             switch_id: switch.map(|(_, id)| id),
+            heading_section: heading
+                .as_ref()
+                .map(|&(section, _)| section)
+                .map_err(Clone::clone),
+            heading_id: heading.map(|(_, id)| id),
             style_debug,
             sidebar_call,
             refresh_check,
@@ -412,6 +422,8 @@ impl Sites {
             &self.upload_id,
             &self.switch_section,
             &self.switch_id,
+            &self.heading_section,
+            &self.heading_id,
             &self.style_debug,
             &self.sidebar_call,
             &self.refresh_check,
@@ -500,6 +512,8 @@ impl Sites {
             upload_id: next()?,
             switch_section: next()?,
             switch_id: next()?,
+            heading_section: next()?,
+            heading_id: next()?,
             style_debug: next()?,
             sidebar_call: next()?,
             refresh_check: next()?,
@@ -758,7 +772,7 @@ mod tests {
         assert!(parse(&text.replace(&label, "label 2")).is_none());
         assert!(parse(&text[..text.len() - 1]).is_none());
         let payload = crate::compatibility::verified(&text).unwrap();
-        let old = payload.replacen(super::FORMAT, "protoncord-sites 34", 1);
+        let old = payload.replacen(super::FORMAT, "protoncord-sites 35", 1);
         assert!(parse(&crate::compatibility::checked(&old)).is_none());
         for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
             assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());

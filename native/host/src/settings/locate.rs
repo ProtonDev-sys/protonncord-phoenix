@@ -20,8 +20,14 @@ pub(super) fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &s
 
 /// The string literals the locators anchor on.
 const COMMON: &[&[u8]] = &[
-    ROW_SWITCHES[0].0,
-    ROW_SWITCHES[1].0,
+    ROW_SWITCHES[0],
+    ROW_SWITCHES[1],
+    ROW_SWITCHES[2],
+    ROW_SWITCHES[3],
+    SECTION_HEADINGS[0],
+    SECTION_HEADINGS[1],
+    SECTION_HEADINGS[2],
+    SECTION_HEADINGS[3],
     SECTION_IDS[0],
     SECTION_IDS[1],
     SECTION_IDS[2],
@@ -979,23 +985,40 @@ pub(crate) fn style_fields(image: &Image, function: usize) -> Result<StyleFields
 
 const UPLOAD: &[u8] = b"phoenix-upload-logs";
 
-/// Switches of Phoenix's Accessibility page and, for each, a heading that the
-/// same function adds to its column: "Always underline links" under Text
-/// Readability, and "Apply saturation setting to custom colors" under Color &
-/// Contrast. Since 2.0.102155 the first is a function of its own, which hands
-/// the ID to a settings row and calls no `Switch::new`. The second is built in
-/// its section in every build checked.
-const ROW_SWITCHES: [(&[u8], &[u8]); 2] = [
-    (b"a11y-underline", b"ACCESSIBILITY_TEXT_READABILITY"),
-    (b"a11y-desaturate", b"ACCESSIBILITY_COLOR_AND_CONTRAST"),
+/// Switches of Phoenix's settings pages that are laid out with the padded
+/// settings switch row (`Switch::new`, `on_change`, then the row wrapper):
+/// "Always underline links" and "Apply saturation setting to custom colors" on
+/// the Accessibility page, and "Use Compatibility Mode" and "Enable overlay
+/// clickable regions" on the Game Overlay page. Since 2.0.102155 the first,
+/// and since 2.0.102196 the second, are functions of their own that hand their
+/// ID to a shared settings row and call no `Switch::new`. The Game Overlay
+/// switches use the same padded row in place from 2.0.101652 on.
+const ROW_SWITCHES: [&[u8]; 4] = [
+    b"a11y-underline",
+    b"a11y-desaturate",
+    b"overlay-limited-interaction",
+    b"overlay-clickable-regions",
 ];
 
-/// A section of Phoenix's Accessibility page, and where it loads the ID of
-/// the switch in [`ROW_SWITCHES`] that it builds.
+/// Section titles of Phoenix's settings pages that are localized, turned into
+/// a heading, and added to the section's column: three sections of the
+/// Accessibility page and "Current Game" on the Registered Games page. Each
+/// string is also loaded by `section_nav` for search; only a page renderer
+/// passes the localized text to the heading builder and adds that heading to a
+/// column.
+const SECTION_HEADINGS: [&[u8]; 4] = [
+    b"ACCESSIBILITY_TEXT_READABILITY",
+    b"ACCESSIBILITY_COLOR_AND_CONTRAST",
+    b"ACCESSIBILITY_AUDIO_AND_SCREEN_READER",
+    b"SETTINGS_GAMES_CURRENT_GAME_LABEL",
+];
+
+/// A settings page function that builds one of [`ROW_SWITCHES`] in place, and
+/// where it loads the switch's ID.
 pub(crate) fn find_switch_row(anchors: &Anchors) -> Result<(usize, usize), String> {
     let mut errors = Vec::new();
-    for (id, heading) in ROW_SWITCHES {
-        match switch_section(anchors, id, heading) {
+    for id in ROW_SWITCHES {
+        match switch_section(anchors, id) {
             Ok(found) => return Ok(found),
             Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(id))),
         }
@@ -1003,14 +1026,16 @@ pub(crate) fn find_switch_row(anchors: &Anchors) -> Result<(usize, usize), Strin
     Err(errors.join("; "))
 }
 
-/// The function that builds the switch `id` and the heading `heading`, and
-/// where it loads the ID.
-fn switch_section(anchors: &Anchors, id: &[u8], heading: &[u8]) -> Result<(usize, usize), String> {
-    let section = unique(anchors.functions_loading(id), "accessibility switch row")?;
-    let site = anchors.load_site(section, id).ok_or("accessibility switch ID is not loaded")?;
-    let body = code::function(anchors.image, section).ok_or("accessibility section is unmapped")?;
-    switch_calls(anchors.image, &code::calls_with_frame_aliases(&body), site, id)?;
-    code::loads_text(anchors.image, section, heading).ok_or("accessibility section has no title")?;
+/// The function that builds the switch `id`, and where it loads the ID.
+fn switch_section(anchors: &Anchors, id: &[u8]) -> Result<(usize, usize), String> {
+    let section = unique(anchors.functions_loading(id), "settings switch row")?;
+    let site = anchors.load_site(section, id).ok_or("settings switch ID is not loaded")?;
+    let body = code::function(anchors.image, section).ok_or("settings switch section is unmapped")?;
+    let calls = code::calls_with_frame_aliases(&body);
+    let (_, builders) = switch_calls(anchors.image, &calls, site, id)?;
+    if switch_builder_pair(anchors.image, &builders, None, None).is_none() {
+        return Err("switch builders disagree on the switch layout".into());
+    }
     Ok((section, site))
 }
 
@@ -1019,17 +1044,48 @@ fn switch_section(anchors: &Anchors, id: &[u8], heading: &[u8]) -> Result<(usize
 /// it, up to the next switch made: its label, description, handler and row.
 fn switch_calls<'a>(image: &Image, calls: &'a [Call], site: usize, id: &[u8]) -> Result<(&'a Call, Vec<&'a Call>), String> {
     let mut after = calls.iter().skip_while(|call| call.at <= site);
-    let switch = after.next().ok_or("accessibility switch row is incomplete")?;
+    let switch = after.next().ok_or("settings switch row is incomplete")?;
     let [Value::Frame(..), Value::Static(text), Value::Immediate(len), _] = switch.args else {
-        return Err("accessibility switch constructor has unexpected arguments".into());
+        return Err("settings switch constructor has unexpected arguments".into());
     };
     if len != id.len() as u64 || image.read(text, id.len()) != Some(id) {
-        return Err("accessibility switch constructor does not receive the switch ID".into());
+        return Err("settings switch constructor does not receive the switch ID".into());
     }
     Ok((switch, after.take_while(|call| call.target != switch.target).take(16).collect()))
 }
 
-/// What a section of the Accessibility page shows of switches and headings.
+fn switch_builder_pair(
+    image: &Image,
+    builders: &[&Call],
+    div_new: Option<usize>,
+    alloc: Option<usize>,
+) -> Option<(RcSetter, usize)> {
+    builders.windows(2).find_map(|pair| {
+        let [on_change, row] = pair else { return None };
+        if !matches!(on_change.args[0], Value::Frame(..)) || row.args[1] != on_change.args[0] {
+            return None;
+        }
+        if let Some(div_new) = div_new
+            && code::call_targets(image, row.target).and_then(|targets| targets.first().copied())
+                != Some(div_new)
+        {
+            return None;
+        }
+        let setter = rc_setter(image, on_change.target)?;
+        let found = rust_alloc_in(image, setter.alloc)
+            .or_else(|| rust_alloc_in(image, on_change.target))?;
+        if let Some(alloc) = alloc
+            && found != alloc
+        {
+            return None;
+        }
+        let size_agrees = super::native::moves(image, row.target, setter.size)
+            || builders.iter().take(2).all(|call| copies(image, call.target, setter.size));
+        size_agrees.then_some((setter, row.target))
+    })
+}
+
+/// What a settings switch row shows of `Switch`.
 #[derive(Debug, PartialEq)]
 struct SwitchParts {
     /// `Switch::new(out, id, len, checked)`.
@@ -1039,62 +1095,103 @@ struct SwitchParts {
     size: usize,
     /// The switch's boxed handler.
     on_change: usize,
+}
+
+/// Reads the switch whose ID the function at `section` loads at `site`.
+/// `div_new` and `alloc` are as other rows gave them.
+fn switch_parts(image: &Image, (section, site): (usize, usize), div_new: usize, alloc: usize) -> Result<SwitchParts, String> {
+    let id = ROW_SWITCHES
+        .into_iter()
+        .find(|id| code::loads_text(image, section, id) == Some(site))
+        .ok_or("settings switch row changed")?;
+    let body = code::function(image, section).ok_or("settings switch section is unmapped")?;
+    let calls = code::calls_with_frame_aliases(&body);
+    // Some builds inline the label or description into copies of the switch.
+    let (switch, builders) = switch_calls(image, &calls, site, id)?;
+    let (change, row) = switch_builder_pair(image, &builders, Some(div_new), Some(alloc))
+        .ok_or("switch builders disagree on the switch layout")?;
+    Ok(SwitchParts {
+        new: switch.target,
+        row,
+        size: change.size,
+        on_change: change.field,
+    })
+}
+
+/// What a settings section heading shows of heading elements.
+#[derive(Debug, PartialEq)]
+struct HeadingParts {
     /// `fn(out, text)`: a section's heading.
     heading: usize,
     /// `fn(out, div, heading)`: `Div::child` of a heading.
     child_heading: usize,
 }
 
-/// Reads the switch whose ID the function at `section` loads at `site`, and
-/// the heading it adds. `div_new` and `alloc` are as other rows gave them.
-fn switch_parts(image: &Image, (section, site): (usize, usize), div_new: usize, alloc: usize) -> Result<SwitchParts, String> {
-    let (id, title) = ROW_SWITCHES
-        .into_iter()
-        .find(|(id, _)| code::loads_text(image, section, id) == Some(site))
-        .ok_or("accessibility switch row changed")?;
-    let body = code::function(image, section).ok_or("accessibility section is unmapped")?;
-    let calls = code::calls_with_frame_aliases(&body);
-    // Some builds inline the label or description into copies of the switch.
-    let (switch, builders) = switch_calls(image, &calls, site, id)?;
-    let (change, row) = builders.windows(2).find_map(|pair| {
-        let [on_change, row] = pair else { return None };
-        if !matches!(on_change.args[0], Value::Frame(..)) || row.args[1] != on_change.args[0]
-            || code::call_targets(image, row.target).and_then(|targets| targets.first().copied())
-                != Some(div_new)
-        {
-            return None;
+/// A settings page function that builds one of [`SECTION_HEADINGS`] and adds
+/// it to its column, and where it loads the title's key.
+pub(crate) fn find_heading_row(anchors: &Anchors) -> Result<(usize, usize), String> {
+    let mut errors = Vec::new();
+    for title in SECTION_HEADINGS {
+        match heading_section(anchors, title) {
+            Ok(found) => return Ok(found),
+            Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(title))),
         }
-        let setter = rc_setter(image, on_change.target)?;
-        let found = rust_alloc_in(image, setter.alloc)
-            .or_else(|| rust_alloc_in(image, on_change.target))?;
-        if found != alloc {
-            return None;
-        }
-        let size_agrees = super::native::moves(image, row.target, setter.size)
-            || builders.iter().take(2).all(|call| copies(image, call.target, setter.size));
-        size_agrees.then_some((setter, row.target))
-    }).ok_or("switch builders disagree on the switch layout")?;
+    }
+    Err(errors.join("; "))
+}
 
-    // The section title: its ID is loaded, localized, turned into a heading,
-    // and added to the section's column.
-    let title = code::loads_text(image, section, title).ok_or("accessibility section has no title")?;
-    let title_calls: Vec<&Call> = calls.iter().filter(|call| call.at > title).take(3).collect();
-    let [_, heading, child_heading] = title_calls[..] else {
-        return Err("accessibility section title is incomplete".into());
+fn heading_section(anchors: &Anchors, title: &[u8]) -> Result<(usize, usize), String> {
+    let mut found = Vec::new();
+    for section in anchors.functions_loading(title) {
+        let Some(site) = anchors.load_site(section, title) else { continue };
+        if heading_calls(anchors.image, section, site, title).is_ok() {
+            found.push((section, site));
+        }
+    }
+    unique(found, "settings section heading")
+}
+
+/// The three calls after `site` (where `title` is loaded): localize `title`,
+/// build the heading from the localized text, and add it to the column.
+fn heading_calls(image: &Image, section: usize, site: usize, title: &[u8]) -> Result<HeadingParts, String> {
+    let body = code::function(image, section).ok_or("settings heading section is unmapped")?;
+    let calls = code::calls_with_frame_aliases(&body);
+    let title_calls: Vec<&Call> = calls.iter().filter(|call| call.at > site).take(3).collect();
+    let [localize, heading, child_heading] = title_calls[..] else {
+        return Err("settings section title is incomplete".into());
     };
-    if child_heading.args[2] != heading.args[0]
+    let loads_title = matches!(
+        localize.args[1],
+        Value::Static(text) if image.read(text, title.len()) == Some(title)
+    );
+    if !loads_title
+        || !matches!(localize.args[0], Value::Frame(..))
+        || !matches!(heading.args[0], Value::Frame(..))
+        || heading.args[1] != localize.args[0]
+        || heading.target == localize.target
+        || child_heading.args[2] != heading.args[0]
         || !matches!(child_heading.args[1], Value::Frame(..))
     {
-        return Err("accessibility section title is not added to its column".into());
+        return Err("settings section title is not added to its column".into());
     }
-    Ok(SwitchParts {
-        new: switch.target,
-        row,
-        size: change.size,
-        on_change: change.field,
+    Ok(HeadingParts {
         heading: heading.target,
         child_heading: child_heading.target,
     })
+}
+
+fn heading_parts(image: &Image, (section, site): (usize, usize), div_size: usize) -> Result<HeadingParts, String> {
+    let title = SECTION_HEADINGS
+        .into_iter()
+        .find(|title| code::loads_text(image, section, title) == Some(site))
+        .ok_or("settings section heading changed")?;
+    let parts = heading_calls(image, section, site, title)?;
+    if !copies(image, parts.child_heading, div_size)
+        && !super::native::moves(image, parts.child_heading, div_size)
+    {
+        return Err("settings section heading child builder disagrees on Div size".into());
+    }
+    Ok(parts)
 }
 
 /// Phoenix's debug-log upload row, and where it loads the button's ID.
@@ -1121,6 +1218,7 @@ pub(crate) fn gpui_at(
     section: &Section,
     (page, site): (usize, usize),
     switch_row: (usize, usize),
+    heading_row: (usize, usize),
     style_debug: usize,
 ) -> Result<Gpui, String> {
     if code::loads_text(image, page, UPLOAD) != Some(site) {
@@ -1287,6 +1385,7 @@ pub(crate) fn gpui_at(
     )?;
 
     let switch = switch_parts(image, switch_row, first.div_new, click.alloc)?;
+    let heading = heading_parts(image, heading_row, flex.div_size)?;
     // Some renderers inline the Developer Mode switch, which provides a
     // second reference to the same constructor.
     let devmode = section
@@ -1314,8 +1413,8 @@ pub(crate) fn gpui_at(
         switch_row: switch.row,
         switch_size: switch.size,
         on_change: switch.on_change,
-        heading: switch.heading,
-        child_heading: switch.child_heading,
+        heading: heading.heading,
+        child_heading: heading.child_heading,
         location: first.location,
         div_new: first.div_new,
         flex: first.flex,
@@ -1360,10 +1459,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// The first of [`ROW_SWITCHES`] a build has is what is used; the others are
-    /// only worth keeping while they read the same switch and heading.
+    /// The first of [`ROW_SWITCHES`] and [`SECTION_HEADINGS`] a build has is
+    /// what is used; the others are only worth keeping while they read the
+    /// same switch and heading builders.
     #[test]
-    fn the_switches_of_the_accessibility_page_agree() {
+    fn the_switches_and_headings_of_the_settings_pages_agree() {
         use protoncord_hook::builds;
         let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
         let mut paths = builds::windows_history();
@@ -1373,14 +1473,28 @@ mod tests {
             let sites = crate::sites::Sites::find(&image, ui);
             let (_, gpui) = crate::settings::builders_at(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}"));
             let anchors = Anchors::new(&image, ui);
-            let mut read = Vec::new();
-            for (id, heading) in ROW_SWITCHES {
-                let parts = switch_section(&anchors, id, heading)
+            let mut switches = Vec::new();
+            for id in ROW_SWITCHES {
+                let parts = switch_section(&anchors, id)
                     .and_then(|found| switch_parts(&image, found, gpui.div_new, gpui.alloc));
                 eprintln!("{target}: {} {parts:x?}", String::from_utf8_lossy(id));
-                read.extend(parts.ok());
+                switches.extend(parts.ok());
             }
-            assert!(!read.is_empty() && read.iter().all(|parts| *parts == read[0]), "{target}: switches {read:x?}");
+            assert!(
+                switches.len() >= 2 && switches.iter().all(|parts| *parts == switches[0]),
+                "{target}: switches {switches:x?}"
+            );
+            let mut headings = Vec::new();
+            for title in SECTION_HEADINGS {
+                let parts = heading_section(&anchors, title)
+                    .and_then(|found| heading_parts(&image, found, gpui.div_size));
+                eprintln!("{target}: {} {parts:x?}", String::from_utf8_lossy(title));
+                headings.extend(parts.ok());
+            }
+            assert!(
+                headings.len() >= 2 && headings.iter().all(|parts| *parts == headings[0]),
+                "{target}: headings {headings:x?}"
+            );
         }
     }
 
@@ -1530,6 +1644,10 @@ mod tests {
             (
                 sites.switch_section.clone().unwrap(),
                 sites.switch_id.clone().unwrap(),
+            ),
+            (
+                sites.heading_section.clone().unwrap(),
+                sites.heading_id.clone().unwrap(),
             ),
             sites.style_debug.clone().unwrap(),
         )
