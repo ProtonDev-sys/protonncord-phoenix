@@ -5661,7 +5661,22 @@ fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), want
     if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
         shown.extend(screen::read_text_in(&menu, (x, y - 220, x + 360, y + 220), 3)?);
     }
+    if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
+        shown.extend(open_more(window, captures, name, &shown)?);
+    }
     Ok(shown)
+}
+
+/// Opens the submenu the host puts a menu's rarer items in, if the menu,
+/// which reads `shown`, has one, and returns the reading of both.
+fn open_more(window: HWND, captures: &Path, name: &str, shown: &[screen::Line]) -> Result<Vec<screen::Line>> {
+    let Some(more) = menu_entry(shown, "More").or_else(|| menu_entry(shown, "Message")) else { return Ok(Vec::new()) };
+    let (x, y) = more.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    let opened = screen::capture(window)?;
+    opened.save(&captures.join(format!("{name}-more.bmp")));
+    screen::read_text(&opened)
 }
 
 /// The text of an area of `capture` (left, top, right, bottom), read at
@@ -5862,7 +5877,8 @@ fn menu_reads(
     thread::sleep(Duration::from_secs(2));
     let menu = screen::capture(window)?;
     menu.save(&captures.join(format!("{name}-menu.bmp")));
-    let shown = screen::read_text(&menu)?;
+    let mut shown = screen::read_text(&menu)?;
+    shown.extend(open_more(window, captures, name, &shown)?);
     let items: Vec<String> = shown.iter().map(|shown| squeezed(&shown.text)).collect();
     let fail = |why: String| {
         screen::press_escape(window);
@@ -5953,7 +5969,17 @@ fn pick_quietly(window: HWND, places: &[(i32, i32)], item: &str) -> Result {
             thread::sleep(Duration::from_secs(1));
             continue;
         }
-        let Some(entry) = menu_entry(&shown, item) else {
+        // As `open_more`, saving nothing.
+        let mut entry = menu_entry(&shown, item);
+        if entry.is_none()
+            && let Some(more) = menu_entry(&shown, "More")
+        {
+            let (x, y) = more.center();
+            screen::click(window, x, y);
+            thread::sleep(Duration::from_secs(1));
+            entry = menu_entry(&screen::read_text(&screen::capture(window)?)?, item);
+        }
+        let Some(entry) = entry else {
             screen::press_escape(window);
             return Err(format!("a message's menu has no \"{item}\""));
         };
@@ -7318,7 +7344,9 @@ fn menu_lacks(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), ite
     thread::sleep(Duration::from_secs(2));
     let menu = screen::capture(window)?;
     menu.save(&captures.join(format!("{name}-menu.bmp")));
-    let shown: Vec<String> = screen::read_text(&menu)?.iter().map(|shown| squeezed(&shown.text)).collect();
+    let mut shown = screen::read_text(&menu)?;
+    shown.extend(open_more(window, captures, name, &shown)?);
+    let shown: Vec<String> = shown.iter().map(|shown| squeezed(&shown.text)).collect();
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(1));
     if !shown.iter().any(|text| text.contains("copytext")) {

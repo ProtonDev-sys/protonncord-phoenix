@@ -64,6 +64,9 @@ struct Draft {
     /// Where the loopback server keeps the file.
     sink: String,
     file: Option<(String, String)>,
+    /// Where Discord takes a held draft, if its file has to go there after
+    /// all.
+    url: Option<String>,
     order: u64,
     at: Instant,
 }
@@ -265,6 +268,8 @@ pub(crate) fn redirect(body: &mut [u8]) -> Option<Redirected> {
         };
         let entry = reserved.remove(index).expect("found above");
         let counts = redirected.get_or_insert_with(Redirected::default);
+        // The value as JSON, quotes included.
+        let url = entry.held.then(|| serde_json::from_slice(&body[start - 1..=end]).ok()).flatten();
         let sink = media::draft_sink().ok().and_then(|(sink, url)| {
             let fits = put(body, (start, end), &url);
             if !fits {
@@ -296,6 +301,7 @@ pub(crate) fn redirect(body: &mut [u8]) -> Option<Redirected> {
                 held: entry.held,
                 sink,
                 file: entry.file,
+                url,
                 order: entry.order,
                 at: Instant::now(),
             },
@@ -325,6 +331,9 @@ pub(crate) struct Claimed {
     /// Each attachment's file, in order: `None` for one that was not such
     /// a draft or never reached the loopback server.
     pub(crate) files: Vec<Option<File>>,
+    /// Where Discord takes each of them as Phoenix reserved it, for held
+    /// ones.
+    pub(crate) slots: Vec<Option<Slot>>,
 }
 
 /// The conversation of a message whose attachments were uploaded as
@@ -335,6 +344,14 @@ pub(crate) fn claim(uploaded: &[String]) -> Option<Claimed> {
     let found: Vec<Option<Draft>> = uploaded.iter().map(|name| drafts.remove(name)).collect();
     let channel = found.iter().flatten().next()?.channel;
     let held = found.iter().flatten().all(|draft| draft.held);
+    let slots = found
+        .iter()
+        .zip(uploaded)
+        .map(|(draft, uploaded)| {
+            let url = draft.as_ref().filter(|draft| draft.held)?.url.clone()?;
+            Some(Slot { uploaded: uploaded.clone(), url })
+        })
+        .collect();
     let files = found
         .into_iter()
         .map(|draft| {
@@ -343,7 +360,7 @@ pub(crate) fn claim(uploaded: &[String]) -> Option<Claimed> {
                 .and_then(|draft| media::take_draft(&draft.sink))
         })
         .collect();
-    Some(Claimed { channel, held, files })
+    Some(Claimed { channel, held, files, slots })
 }
 
 /// A protected draft in the composer, with its file.
@@ -424,7 +441,7 @@ fn unescaped(part: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Where Discord takes one encrypted file.
+/// Where Discord takes one file.
 pub(crate) struct Slot {
     /// The name the message knows the upload by.
     pub(crate) uploaded: String,
@@ -438,11 +455,15 @@ impl Slot {
     }
 }
 
-/// Uploads encrypted files to `channel` as `account`, who sends their
-/// message, and returns each file's uploaded name once all of them are
-/// there.
-pub(crate) fn upload(account: Option<u64>, channel: u64, files: Vec<(String, Vec<u8>)>) -> Result<Vec<String>, String> {
-    let slots = reserve(account, channel, &files)?;
+/// Uploads files to `channel` as `account`, who sends their message, and
+/// returns each file's uploaded name once all of them are there.
+pub(crate) fn upload(account: Option<u64>, channel: u64, files: &[(String, Vec<u8>)]) -> Result<Vec<String>, String> {
+    upload_to(reserve(account, channel, files)?, files.to_vec())
+}
+
+/// Uploads each of `files` to its slot, and returns their uploaded names
+/// once all of them are there.
+pub(crate) fn upload_to(slots: Vec<Slot>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<String>, String> {
     let uploaded = slots.iter().map(|slot| slot.uploaded.clone()).collect();
     Transfer::start(slots, files).wait()?;
     Ok(uploaded)
@@ -861,6 +882,12 @@ mod tests {
         assert_eq!(answer["attachments"][1]["upload_url"], "https://bucket/y/large.bin");
         let claimed = claim(&[format!("abc/{small}"), "abc/large.bin".to_owned()]).unwrap();
         assert!(claimed.held && claimed.channel == 9 && claimed.files.len() == 2);
+        // Where Phoenix would have uploaded it is kept, should it have to go
+        // there after all.
+        let slot = claimed.slots[0].as_ref().unwrap();
+        assert_eq!(slot.uploaded, format!("abc/{small}"));
+        assert_eq!(slot.url, format!("https://bucket/x/{small}?{}", "s".repeat(300)));
+        assert!(claimed.slots[1].is_none(), "not held");
 
         // A held draft whose URL cannot be pointed at the loopback server
         // keeps Discord's.

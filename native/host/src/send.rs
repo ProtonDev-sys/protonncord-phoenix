@@ -866,11 +866,11 @@ fn guard_files(message: usize, list: usize, count: usize) {
         // The transport gate still refuses it in a protected conversation.
         return log("send", "WARN", "cannot read the names of a message's attachments");
     };
-    let Some(crate::drafts::Claimed { channel, held, files }) = crate::drafts::claim(&uploaded) else {
+    let Some(crate::drafts::Claimed { channel, held, files, slots }) = crate::drafts::claim(&uploaded) else {
         return;
     };
     if held && !policy::channel_protected(channel) {
-        return match hook_files(channel, &entries, &names, files) {
+        return match hook_files(channel, &entries, &names, files, slots) {
             Ok(0) => {}
             Ok(count) => log("send", "INFO", &format!("uploaded {count} file(s) of a message as the upload hooks left them")),
             Err(error) => {
@@ -898,12 +898,15 @@ fn guard_files(message: usize, list: usize, count: usize) {
 /// The files of a message held for upload hooks: each is given to the
 /// hooks, uploaded under the name they leave, and the message's entry
 /// rewritten to carry it. An attachment that was not held is left as
-/// Phoenix uploaded it. Returns how many were uploaded.
+/// Phoenix uploaded it. Should Discord reserve no new uploads, the files go
+/// to `slots`, those Phoenix reserved: a message never names a file that is
+/// not there. Returns how many were uploaded.
 fn hook_files(
     channel: u64,
     entries: &[usize],
     names: &[String],
     files: Vec<Option<crate::drafts::File>>,
+    mut slots: Vec<Option<crate::drafts::Slot>>,
 ) -> Result<usize, String> {
     let from = sender(channel);
     let account = from.unwrap_or(0);
@@ -921,7 +924,15 @@ fn hook_files(
     }
     let files: Vec<(String, Vec<u8>)> =
         hooked.iter().map(|(_, file)| (file.name.clone(), file.bytes.clone())).collect();
-    let uploaded = crate::drafts::upload(from, channel, files)?;
+    let uploaded = match crate::drafts::upload(crate::session::account_in(polling_future()), channel, &files) {
+        Ok(uploaded) => uploaded,
+        Err(error) => {
+            let reserved = hooked.iter().map(|(index, _)| slots[*index].take()).collect::<Option<Vec<_>>>();
+            let reserved = reserved.ok_or_else(|| error.clone())?;
+            log("send", "WARN", &format!("the files of a message go where Phoenix reserved: {error}"));
+            crate::drafts::upload_to(reserved, files)?
+        }
+    };
     for ((index, file), uploaded) in hooked.iter().zip(uploaded) {
         let entry = entries[*index];
         if !replace(entry + FILENAME, &file.name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
@@ -1603,7 +1614,9 @@ fn hold_uploads(request: usize, stage: Stage, out: usize) -> bool {
         Some(Route::Upload(channel)) => Some(channel),
         _ => None,
     }) else {
-        if stage == Stage::Description && paths.iter().any(|path| path.contains("/attachments")) {
+        // Removing a draft is about an attachment too, by its name.
+        let reserves = |path: &String| path.contains("/attachments") && !path.starts_with("/attachments/");
+        if stage == Stage::Description && paths.iter().any(reserves) {
             log("send", "WARN", "an upload reservation's route was not understood; its files are not held");
         }
         return true;
@@ -2151,7 +2164,7 @@ fn forward(
     let names: Vec<String> = sealed.files.iter().map(|(name, _)| name.clone()).collect();
     let size = sealed.files.iter().map(|(_, bytes)| bytes.len()).sum();
     let uploaded =
-        if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(Some(account), channel, sealed.files)? };
+        if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(Some(account), channel, &sealed.files)? };
     if FORWARDER
         .read()
         .unwrap_or_else(PoisonError::into_inner)
