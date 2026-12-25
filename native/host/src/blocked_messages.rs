@@ -463,10 +463,13 @@ fn ignored_predicate(image: &Image, body: &[Instruction]) -> Option<usize> {
 /// How Phoenix asks whether a message comes from a blocked or ignored user:
 /// `is_message_blocked` and `is_message_ignored`, which the timeline still
 /// calls one after the other, and, from 2.0.102036, a check that does both
-/// at once, which badges, notifications and sounds call instead of the two.
+/// at once, which badges, notifications and sounds use instead of the two.
+/// They call it until 2.0.102217. From 2.0.102220 it is inlined into them,
+/// and what they call is the check of one user, for each of the message's.
 struct MessageChecks {
     blocked: usize,
     ignored: usize,
+    shape: Option<EitherShape>,
     /// The checks that do both, where the build has them.
     either: Vec<usize>,
 }
@@ -475,20 +478,34 @@ impl MessageChecks {
     /// With every check that does both: found through the calls to the
     /// predicate, so cheap only while the image's calls are indexed.
     fn found(image: &Image, blocked: usize, ignored: usize) -> Self {
-        let either = EitherShape::of(image, blocked, ignored)
+        let shape = EitherShape::of(image, blocked, ignored);
+        let either = shape
+            .as_ref()
             .map(|shape| {
-                caller_functions(image, shape.predicate)
-                    .into_iter()
+                let asking = caller_functions(image, shape.predicate);
+                let through_users = asking
+                    .iter()
+                    .filter(|&&function| shape.checks_user(image, function))
+                    .flat_map(|&check| caller_functions(image, check));
+                let mut either: Vec<usize> = asking
+                    .iter()
+                    .copied()
+                    .chain(through_users)
                     .filter(|&function| shape.matches(image, function))
-                    .collect()
+                    .collect();
+                either.sort_unstable();
+                either.dedup();
+                either
             })
             .unwrap_or_default();
-        Self { blocked, ignored, either }
+        Self { blocked, ignored, shape, either }
     }
 
     /// With the checks that do both among the functions `callers` call.
     fn called_by(image: &Image, blocked: usize, ignored: usize, callers: &[usize]) -> Self {
-        let either = EitherShape::of(image, blocked, ignored)
+        let shape = EitherShape::of(image, blocked, ignored);
+        let either = shape
+            .as_ref()
             .map(|shape| {
                 let mut either: Vec<usize> = callers
                     .iter()
@@ -501,24 +518,28 @@ impl MessageChecks {
                 either
             })
             .unwrap_or_default();
-        Self { blocked, ignored, either }
+        Self { blocked, ignored, shape, either }
     }
 
     /// Whether `function` asks about a message's users: it calls both
-    /// checks, or one that does both.
+    /// checks, or one that does both, or has that one inlined.
     fn made_by(&self, image: &Image, function: usize) -> bool {
         code::call_targets(image, function).is_some_and(|targets| {
             (targets.contains(&self.blocked) && targets.contains(&self.ignored))
                 || targets.iter().any(|target| self.either.contains(target))
-        })
+        }) || (!self.either.contains(&function)
+            && self.shape.as_ref().is_some_and(|shape| shape.asks_each_user(image, function).is_some()))
     }
 }
 
-/// What a check that asks in one go whether a message's author, or the user
-/// behind its interaction, is blocked or ignored looks like (2.0.102036). It
-/// reads the same `Message` fields and relationship table as
-/// `is_message_blocked`, tests the blocked type itself, and calls the
-/// "ignored and not blocked" predicate `is_message_ignored` calls.
+/// What a check that asks in one go whether a message's author, or a user
+/// behind its interaction, is blocked or ignored looks like. It reads the
+/// same `Message` fields as `is_message_blocked`.
+///
+/// Until 2.0.102217 it looks each user up itself: it reads the relationship
+/// table `is_message_blocked` reads, tests the blocked type, and calls the
+/// "ignored and not blocked" predicate `is_message_ignored` calls. In
+/// 2.0.102220 it calls a check of one user that does so.
 struct EitherShape {
     blocked: usize,
     ignored: usize,
@@ -537,15 +558,87 @@ impl EitherShape {
         Some(Self { blocked, ignored, layout, table, predicate })
     }
 
+    /// Whether `function` is a check that does both, and only that.
     fn matches(&self, image: &Image, function: usize) -> bool {
         function != self.blocked
             && function != self.ignored
-            && code::function(image, function).is_some_and(|body| {
-                detect_message_layout(&body) == Some(self.layout)
-                    && uses_disp(&body, self.table)
-                    && checks_byte_imm(&body, -5, u64::from(RELATIONSHIP_BLOCKED))
-                    && ignored_predicate(image, &body) == Some(self.predicate)
-            })
+            && (code::function(image, function).is_some_and(|body| {
+                detect_message_layout(&body) == Some(self.layout) && self.looks_up(image, &body)
+            }) || self.asks_each_user(image, function).is_some_and(|check| {
+                code::call_targets(image, function)
+                    .is_some_and(|targets| targets.iter().all(|&target| target == check))
+            }))
+    }
+
+    /// Whether `body` looks a user up in the relationship table and tests
+    /// the entry for blocked, and for ignored.
+    fn looks_up(&self, image: &Image, body: &[Instruction]) -> bool {
+        uses_disp(body, self.table)
+            && checks_byte_imm(body, -5, u64::from(RELATIONSHIP_BLOCKED))
+            && ignored_predicate(image, body) == Some(self.predicate)
+    }
+
+    /// Whether `function` is a check of one user, `fn(store, user) -> bool`:
+    /// it looks up one, in the table of the store it is given first.
+    fn checks_user(&self, image: &Image, function: usize) -> bool {
+        code::function(image, function).is_some_and(|body| {
+            let mut empty = body.iter().enumerate().filter(|(_, ins)| {
+                ins.mnemonic() == Mnemonic::Cmp
+                    && ins.op0_kind() == OpKind::Memory
+                    && code::displacement(ins, ins.memory_base()) == Some(self.table as usize)
+            });
+            let (Some((at, first)), None) = (empty.next(), empty.next()) else { return false };
+            code::argument_in(&body, at, first.memory_base()) == Some(Register::RCX)
+                && self.looks_up(image, &body)
+        })
+    }
+
+    /// The check of one user that `function` calls for the users of the
+    /// message it is given second: for its author, and again for those
+    /// behind its interaction.
+    fn asks_each_user(&self, image: &Image, function: usize) -> Option<usize> {
+        let body = code::function(image, function)?;
+        // Most functions end here, before the longer look at their fields.
+        if detect_message_layout(&body) != Some(self.layout) {
+            return None;
+        }
+        let fields = code::argument_fields(&body, Register::RDX);
+        if ![self.layout.msg_author, self.layout.msg_interaction, self.layout.msg_interaction_meta]
+            .iter()
+            .all(|field| fields.contains(field))
+        {
+            return None;
+        }
+        let calls: Vec<(usize, usize)> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call && ins.op0_kind() == OpKind::NearBranch64)
+            .map(|(at, ins)| (at, ins.near_branch64() as usize))
+            .collect();
+        let check = calls
+            .iter()
+            .find(|&&(at, check)| self.given_author(&body, at) && self.checks_user(image, check))?
+            .1;
+        (calls.iter().filter(|&&(_, target)| target == check).count() > 1).then_some(check)
+    }
+
+    /// Whether the call at `body[at]` is given, second, the ID of the author
+    /// of the message the function itself is given second.
+    fn given_author(&self, body: &[Instruction], at: usize) -> bool {
+        // The field the register held at an instruction was loaded from.
+        let loaded = |at: usize, register: Register, field: usize| {
+            let from = code::last_write(body, at, register)?;
+            let load = &body[from];
+            let base = load.memory_base();
+            (load.mnemonic() == Mnemonic::Mov
+                && load.op0_register() == register
+                && load.op1_kind() == OpKind::Memory
+                && code::displacement(load, base) == Some(field))
+            .then_some((from, base))
+        };
+        loaded(at, Register::RDX, self.layout.arc_user_id)
+            .and_then(|(from, author)| loaded(from, author, self.layout.msg_author))
+            .is_some_and(|(from, message)| code::argument_in(body, from, message) == Some(Register::RDX))
     }
 }
 
@@ -1233,7 +1326,8 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         Ok(checks) => {
             let msg_kind = layout.map(|layout| layout.msg_kind);
             // The sound settings page loads the name too, but calls no
-            // message check.
+            // message check. How big the function is changes with what the
+            // compiler inlines into it.
             unique(
                 anchors
                     .functions_loading(SOUND_MESSAGE_ANCHOR)
@@ -1241,8 +1335,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                     .filter_map(|dispatcher| code::call_targets(image, dispatcher))
                     .flatten()
                     .filter(|&t| {
-                        fn_size(image, t).is_some_and(|sz| (120..350).contains(&sz))
-                            && checks.made_by(image, t)
+                        checks.made_by(image, t)
                             && code::function(image, t).is_some_and(|body| match msg_kind {
                                 Some(off) => checks_byte_imm(
                                     &body,
@@ -2647,6 +2740,31 @@ mod tests {
             .collect();
         assert!(!others.is_empty(), "the builder has a second caller to leave alone");
         assert!(others.iter().all(|&site| reply_call_at(&image, site, quote).is_none()));
+    }
+
+    /// As the functions that ask about a message's users do from
+    /// 2.0.102220: each user's ID goes to the check of one user.
+    #[test]
+    fn a_check_of_one_user_is_known_by_the_authors_id() {
+        let shape = EitherShape { blocked: 0, ignored: 0, layout: LAYOUT_V2, table: 0, predicate: 0 };
+        // mov rsi,rcx; mov rcx,[rdx+0x1d0]; mov rdx,[rcx+0x38]; mov rcx,rsi; call +0
+        let author = [
+            0x48, 0x89, 0xce, 0x48, 0x8b, 0x8a, 0xd0, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x51, 0x38, 0x48, 0x89,
+            0xf1, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let given_author = |code: &[u8]| {
+            let body: Vec<_> = code::instructions(code, 0x1000).collect();
+            assert_eq!(body.len(), 5);
+            shape.given_author(&body, 4)
+        };
+        assert!(given_author(&author));
+        // The user behind the interaction, another field of the author, and
+        // the same fields of something other than the message.
+        for (at, other) in [(6, &[0x40, 0x02][..]), (13, &[0x28]), (5, &[0x89])] {
+            let mut code = author;
+            code[at..at + other.len()].copy_from_slice(other);
+            assert!(!given_author(&code), "{at}");
+        }
     }
 
     fn default_cfg() -> Config {
