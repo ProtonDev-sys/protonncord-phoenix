@@ -462,7 +462,8 @@ fn is_shared_parse(image: &Image, parse: usize) -> bool {
 /// The size of the value `read` puts in its slot, if it is a type's method
 /// `fn(slot, deserializer) -> error`: a small function that first reads the
 /// value through `deserialize`, handing it the deserializer untouched, and
-/// at last copies it into the slot.
+/// at last copies it into the slot. Since 2.0.102217 it first drops what the
+/// slot has, and keeps the slot's address in its frame meanwhile.
 fn read_size(image: &Image, read: usize, deserialize: Option<usize>) -> Option<usize> {
     use iced_x86::Register;
     let (start, end) = image.function(read)?;
@@ -483,7 +484,7 @@ fn read_size(image: &Image, read: usize, deserialize: Option<usize>) -> Option<u
     let copy = calls.last()?;
     match copy.args[2] {
         crate::code::Value::Immediate(size)
-            if crate::code::argument_in(&body, index(copy)?, Register::RCX) == Some(Register::RCX) =>
+            if crate::code::argument_in_or_slot(&body, index(copy)?, Register::RCX) == Some(Register::RCX) =>
         {
             usize::try_from(size).ok()
         }
