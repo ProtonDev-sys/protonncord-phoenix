@@ -51,9 +51,19 @@ pub(crate) const BUILTIN_THEME_PARSES: &[u8] = b"built-in theme file parses";
 const MANA_THEME_SLOT_OFFSET: usize = 0x10;
 /// `ArcInner<Colors>` header (`strong: usize`, `weak: usize`).
 const ARC_HEADER_SIZE: usize = 0x10;
-/// Offset of `Colors` inside `ArcInner<BuiltInTheme>` (`0x10` header + `0x30` metadata).
-const BUILTIN_ARC_COLORS_OFFSET: usize = 0x40;
 
+/// What a palette reference (a tag, then a pointer) points to: a `Colors`
+/// for good, one inside an `ArcInner<BuiltInTheme>`, or an `ArcInner<Colors>`.
+const STATIC_COLORS: u64 = 0;
+const BUILTIN_COLORS: u64 = 1;
+const OWN_COLORS: u64 = 2;
+/// From 2.0.102220, an `Arc` of two palette references, which a part of the
+/// interface is drawn with where the theme's colours are not a built-in
+/// theme's: the theme's own, then the built-in theme's. Colours are read from
+/// the first.
+const LAYERED_COLORS: u64 = 3;
+
+/// `active` and, where its tag is not -1, `base_opt` are palette references.
 #[repr(C)]
 struct ResolvedColorsSlot {
     active_tag: u64,
@@ -87,6 +97,8 @@ struct State {
     theme_saturation: usize,
     colors_size: usize,
     arc_inner_size: usize,
+    /// Where an `ArcInner<BuiltInTheme>` has its `Colors`.
+    builtin_colors: usize,
     token_offsets: BTreeMap<String, usize>,
     /// The themes built into Phoenix, as the JSON it reads them from.
     themes: &'static [u8],
@@ -286,6 +298,7 @@ pub(crate) struct Plan {
     theme: ThemeLayout,
     colors_size: usize,
     arc_inner_size: usize,
+    builtin_colors: usize,
     token_offsets: BTreeMap<String, usize>,
     /// Where the themes built into Phoenix are, and how long they are.
     themes: (usize, usize),
@@ -373,6 +386,8 @@ pub(crate) fn plan(
     //    colours it hands Phoenix at this size, as Phoenix frees them.
     let arc_inner_size = arc_inner_size(image, drop_slot, tokens_size)?;
     let colors_size = arc_inner_size - ARC_HEADER_SIZE;
+    let builtin_colors = builtin_colors(image, resolve_palettes)
+        .ok_or("where a built-in theme has its colours was not found")?;
 
     // 5. Locate `gpui::App::refresh_windows(&mut App)` from the app-wide redraw
     //    call right after `WindowThemes::sync_with_global`, and its sibling
@@ -392,6 +407,7 @@ pub(crate) fn plan(
         theme,
         colors_size,
         arc_inner_size,
+        builtin_colors,
         token_offsets,
         themes: (themes.as_ptr() as usize, themes.len()),
     })
@@ -553,6 +569,34 @@ fn builtin_colours(themes: &[u8], tokens: usize) -> BTreeMap<String, BTreeMap<St
             (colors.len() == tokens).then(|| (id.to_owned(), colors))
         })
         .collect()
+}
+
+/// Where an `ArcInner<BuiltInTheme>` has its `Colors`, as `resolve_palettes`
+/// reads one: `cmp tag, 2; jne other; add pointer, 0x10; jmp read; other:
+/// add pointer, offset`. 0x40 until 2.0.100863, 0x70 since
+/// 2.0.101321.
+fn builtin_colors(image: &Image, resolve_palettes: usize) -> Option<usize> {
+    let body = code::function(image, resolve_palettes)?;
+    let added = |ins: &iced_x86::Instruction| {
+        (ins.code() == Code::Add_rm64_imm8 && ins.op0_kind() == OpKind::Register)
+            .then(|| (ins.op0_register(), ins.immediate(1) as usize))
+    };
+    let mut found = body.windows(5).filter_map(|window| {
+        let [tag, skip, own, read, other] = window else { return None };
+        if tag.code() != Code::Cmp_rm32_imm8
+            || tag.op0_kind() != OpKind::Register
+            || tag.immediate(1) != OWN_COLORS
+            || skip.mnemonic() != Mnemonic::Jne
+            || skip.near_branch_target() != other.ip()
+            || read.mnemonic() != Mnemonic::Jmp
+        {
+            return None;
+        }
+        let ((pointer, ARC_HEADER_SIZE), (same, offset)) = (added(own)?, added(other)?) else { return None };
+        (pointer == same).then_some(offset)
+    });
+    let offset = found.next()?;
+    found.all(|other| other == offset).then_some(offset)
 }
 
 /// The most bytes of `Colors`' own fields after its tokens.
@@ -1092,6 +1136,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
             theme_saturation: plan.theme.saturation,
             colors_size: plan.colors_size,
             arc_inner_size: plan.arc_inner_size,
+            builtin_colors: plan.builtin_colors,
             token_offsets: plan.token_offsets,
             // The plan read them there, in read-only data of the image,
             // which stays mapped as long as the process runs.
@@ -1540,8 +1585,44 @@ pub(crate) fn reapply(cx: *mut c_void) -> bool {
     true
 }
 
+/// The palette reference that colours are read from for this one: the first
+/// of a [layered](LAYERED_COLORS) one's two, for as long as that is another.
+///
+/// # Safety
+/// The reference must be a live one.
+unsafe fn read_from(mut tag: u64, mut ptr: usize) -> (u64, usize) {
+    while tag == LAYERED_COLORS && ptr != 0 {
+        // SAFETY: a live `Arc` of two references keeps them after its header.
+        let [first_tag, first] = unsafe { ((ptr + ARC_HEADER_SIZE) as *const [u64; 2]).read() };
+        (tag, ptr) = (first_tag, first as usize);
+    }
+    (tag, ptr)
+}
+
+/// The `Colors` of a palette reference, given where a built-in theme has
+/// its own.
+///
+/// # Safety
+/// The reference must be a live one.
+unsafe fn colors_of(tag: u64, ptr: usize, builtin_colors: usize) -> Option<*const u8> {
+    // SAFETY: the caller's guarantee.
+    let (tag, ptr) = unsafe { read_from(tag, ptr) };
+    if ptr == 0 {
+        return None;
+    }
+    let colors = match tag {
+        STATIC_COLORS => ptr,
+        BUILTIN_COLORS => ptr + builtin_colors,
+        OWN_COLORS => ptr + ARC_HEADER_SIZE,
+        _ => return None,
+    };
+    Some(colors as *const u8)
+}
+
 fn lookup_wrapped(tag: u64, ptr: usize, colors_size: usize) -> Option<Vec<u8>> {
-    if tag != 2 || ptr == 0 {
+    // SAFETY: only given the references of a slot Phoenix keeps meanwhile.
+    let (tag, ptr) = unsafe { read_from(tag, ptr) };
+    if tag != OWN_COLORS || ptr == 0 {
         return None;
     }
     let mut table = WRAPPED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1594,12 +1675,10 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
     let (is_ours, pristine) = match prev_pristine {
         Some(base) => (true, base),
         None => {
-            let src: *const u8 = match slot_ref.active_tag {
-                _ if slot_ref.active_ptr == 0 => return,
-                0 => slot_ref.active_ptr as *const u8,
-                1 => (slot_ref.active_ptr + BUILTIN_ARC_COLORS_OFFSET) as *const u8,
-                2 => (slot_ref.active_ptr + ARC_HEADER_SIZE) as *const u8,
-                _ => return,
+            // SAFETY: the slot's own reference is live.
+            let Some(src) = (unsafe { colors_of(slot_ref.active_tag, slot_ref.active_ptr, state.builtin_colors) })
+            else {
+                return;
             };
             // SAFETY: `src` points to a valid `Colors` of `state.colors_size` bytes.
             let base = unsafe { std::slice::from_raw_parts(src, state.colors_size) }.to_vec();
@@ -1703,7 +1782,7 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
             };
             (state.drop_slot)(&raw mut old);
         }
-        slot_ref.active_tag = 2;
+        slot_ref.active_tag = OWN_COLORS;
         slot_ref.active_ptr = alloc as usize;
         digest
     };
@@ -1759,22 +1838,17 @@ unsafe extern "C" fn set_global_detour(cx: *mut c_void, theme: *mut c_void) {
                 .cast::<u8>()
                 .add(MANA_THEME_SLOT_OFFSET)
                 .cast::<ResolvedColorsSlot>();
-            if (*slot).active_tag == 0 && (*slot).base_opt_tag == -1 {
+            if (*slot).active_tag == STATIC_COLORS && (*slot).base_opt_tag == -1 {
                 wrap_slot(slot, None);
             }
             // The theme of the whole application: its colours before any
             // theme of ours are the interface's own.
             let slot = &*slot;
             let own = find_wrapped_in_slot(slot, state.colors_size).or_else(|| {
-                let colours = match slot.active_tag {
-                    _ if slot.active_ptr == 0 => return None,
-                    0 => slot.active_ptr,
-                    1 => slot.active_ptr + BUILTIN_ARC_COLORS_OFFSET,
-                    2 => slot.active_ptr + ARC_HEADER_SIZE,
-                    _ => return None,
-                };
-                // SAFETY: a valid `Colors` of `colors_size` bytes, as in `wrap_slot`.
-                Some(std::slice::from_raw_parts(colours as *const u8, state.colors_size).to_vec())
+                // SAFETY: as in `wrap_slot`: a live reference, to a valid
+                // `Colors` of `colors_size` bytes.
+                let colours = colors_of(slot.active_tag, slot.active_ptr, state.builtin_colors)?;
+                Some(std::slice::from_raw_parts(colours, state.colors_size).to_vec())
             });
             if let Some(own) = own {
                 remember_base(&own, true);
@@ -1876,6 +1950,24 @@ mod tests {
     }
 
     #[test]
+    fn a_layered_palettes_colours_are_its_firsts() {
+        // Each an `Arc`: its two counts, then two references.
+        let own = (OWN_COLORS, 0x2000);
+        let inner = [1, 1, own.0, own.1 as u64, STATIC_COLORS, 0x1000];
+        let outer = [1, 1, LAYERED_COLORS, &raw const inner as u64, STATIC_COLORS, 0x3000];
+        let colors = |tag: u64, ptr: usize| unsafe { colors_of(tag, ptr, 0x70) }.map(|colors| colors as usize);
+        for layered in [&raw const inner as usize, &raw const outer as usize] {
+            assert_eq!(unsafe { read_from(LAYERED_COLORS, layered) }, own);
+            assert_eq!(colors(LAYERED_COLORS, layered), Some(0x2010));
+        }
+        assert_eq!(colors(STATIC_COLORS, 0x1000), Some(0x1000));
+        assert_eq!(colors(BUILTIN_COLORS, 0x1000), Some(0x1070));
+        assert_eq!(colors(OWN_COLORS, 0x1000), Some(0x1010));
+        assert_eq!(colors(LAYERED_COLORS, 0), None);
+        assert_eq!(colors(4, 0x1000), None);
+    }
+
+    #[test]
     fn plans_the_palette_on_every_windows_build() {
         for exe in crate::windows_builds() {
             let image = Image::open(&exe, None).unwrap();
@@ -1906,6 +1998,23 @@ mod tests {
                 plan.theme
             );
             eprintln!("{}: {:x?}", exe.display(), plan.theme);
+            // A built-in theme is freed at a size that holds its colours
+            // where they were found, and little after them.
+            let end = plan.builtin_colors + plan.colors_size;
+            let freed = code::function(&image, plan.drop_slot)
+                .unwrap()
+                .iter()
+                .filter(|ins| matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) && ins.op0_kind() == OpKind::NearBranch64)
+                .filter_map(|ins| code::function(&image, ins.near_branch64() as usize))
+                .any(|body| {
+                    body.iter().any(|ins| {
+                        ins.code() == Code::Mov_r32_imm32
+                            && ins.op0_register() == Register::EDX
+                            && (end..end + MOST_TRAILING).contains(&(ins.immediate(1) as usize))
+                    })
+                });
+            assert!(freed, "{}: no built-in theme with its colours up to {end:#x} is freed", exe.display());
+            eprintln!("{}: a built-in theme has its colours at {:#x}", exe.display(), plan.builtin_colors);
             let init = found.init.clone().unwrap_or_default();
             let offsets = embedded_themes(&image, init).and_then(token_offsets).unwrap_or_default();
             let checked = verify_token_offsets(&image, &offsets, &found.lookups);
