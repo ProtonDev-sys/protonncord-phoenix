@@ -791,3 +791,13 @@ Checked offline against canary 2.0.102213 and 2.0.102203, and the Windows x64 bu
   - The parsers, their key fillers and the cache (`0x11f5f9a0`, 2.0.102203 `0xee764e0`) are the same code as on 2.0.102203, and the ID is still 0x60 into the key.
   - The test `every_menu_plans_on_every_windows_build` also checks that every function the builder calls after the toggle that parses the message's own text names the same cache and the same place for the ID.
 - **The prepared message** is 0x6b0 bytes (was 0x700). The host reads its size and where its media are from the row renderer, so nothing changed there.
+
+## Changes in 2.0.102217 (canary)
+
+Checked offline against canary 2.0.102217 and 2.0.102213, and the Windows x64 builds in the build PC's `C:\pcb\phx`.
+
+- **Profiles** (`native/host/src/profiles.rs`). A type's method that reads a value into its slot (`UserProfile`'s: `0xd776500`, 2.0.102213 `0xe29eec0`) now replaces what the slot has: it reads the value and checks that nothing follows it as before, then drops the slot's old value, if there is one (the tag 2 is `None`), and copies the new one in.
+  - The slot's address has to outlive that drop, for the unwinder too, so the method keeps it in its frame (`mov [rbp + 0x910], r15`) and loads it from there for the last `memcpy`. The host looked for the slot in a register only, and so did not take the function for the method. It now follows the address through the frame slot (`code::argument_in_or_slot`), which must be written once and hold the method's first argument. The size copied must still be the one in the type's table.
+  - `UserProfile`'s table (`0x1947ae10`, 2.0.102213 `0x1918cd80`) now has a function that drops the slot's value (`0xd595c70`), where it had null. Its size, alignment and method are where they were.
+  - The rest of the way is the same: the closure's table (`0x19467178`), its method (`0xd61eb60`) and the function that reads every type's text (`0xffe8c00`, 2.0.102213 `0xf6b25d0`), which is the same code. The site cache's format is `protoncord-sites 38`, so a cache without the profile sites is not used.
+- **Moved, and read from the code by the host**: a button is 0x378 bytes (was 0x370) and its size is at `+0x369` (was `+0x361`); the stores' and the message rows' fields moved too. None of the offsets that moved is a constant in the host. The address builder for images (`0x1167ab64`) also leaves `res://` addresses alone.

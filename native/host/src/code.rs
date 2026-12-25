@@ -730,4 +730,32 @@ mod tests {
         assert_eq!(last_write(&body, 2, Register::RAX), Some(1));
         assert_eq!(last_write(&body, 2, Register::RBX), None);
     }
+
+    /// As the method that reads a type's value into its slot does since
+    /// 2.0.102217, dropping what the slot has before copying the value in.
+    #[test]
+    fn an_argument_kept_in_one_frame_slot_is_still_the_argument() {
+        // mov r15,rcx; call +0; mov [rbp+0x910],r15; mov rcx,[rbp+0x910];
+        // call +0; mov r8d,0x4b8; mov rcx,[rbp+0x910]; call +0
+        let code = [
+            0x49, 0x89, 0xcf, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xbd, 0x10, 0x09, 0x00,
+            0x00, 0x48, 0x8b, 0x8d, 0x10, 0x09, 0x00, 0x00, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x41,
+            0xb8, 0xb8, 0x04, 0x00, 0x00, 0x48, 0x8b, 0x8d, 0x10, 0x09, 0x00, 0x00, 0xe8, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let rcx = |code: &[u8]| {
+            let body: Vec<_> = instructions(code, 0x1000).collect();
+            assert_eq!(body.len(), 8);
+            assert_eq!(argument_in(&body, 7, Register::RCX), None);
+            argument_in_or_slot(&body, 7, Register::RCX)
+        };
+        assert_eq!(rcx(&code), Some(Register::RCX));
+        // In place of the first load, `mov [rbp+0x910],rax` stores something
+        // else there, and with `lea rcx,[rbp+0x910]` the call may.
+        for other in [[0x48, 0x89, 0x85], [0x48, 0x8d, 0x8d]] {
+            let mut code = code;
+            code[15..18].copy_from_slice(&other);
+            assert_eq!(rcx(&code), None);
+        }
+    }
 }
