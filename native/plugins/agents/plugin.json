@@ -1,7 +1,7 @@
 {
   "id": "protonncord.agents",
   "name": "Agents",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "library": "protonncord_agents_plugin.dll",
   "programs": ["protonncord-discord-mcp.exe"],
   "abi_major": 1,
@@ -23,7 +23,7 @@
   "tags": ["Chat", "Fun"],
   "settings": {
     "title": "Agents",
-    "description": "Start a message with a keyword and a request: the answer follows as your next message, written as you. With the keyword's slash command, only you see it.",
+    "description": "Start a message with a keyword and a request: the answer follows as your next message. With the keyword's slash command, only you see it.",
     "items": [
       {"kind": "section", "title": "Keywords"},
       {"kind": "choice", "id": "pick", "title": "Keyword", "options": ["@claude", "@grok", "@gemini", "@codex"], "chosen": 0},
@@ -40,7 +40,7 @@
       {"kind": "input", "id": "history", "title": "Recent messages it reads", "value": "30", "shape": "slider 5 50 1"},
       {"kind": "switch", "id": "web", "title": "Search the web", "checked": true},
       {"kind": "switch", "id": "ping", "title": "Ping who you reply to", "checked": false},
-      {"kind": "input", "id": "about", "title": "About you", "hint": "What it should know", "value": ""},
+      {"kind": "input", "id": "about", "title": "About you", "hint": "And how it should answer you", "value": ""},
       {"kind": "section", "title": "Try it", "subtitle": "About the open conversation; the answer shows here"},
       {"kind": "input", "id": "try", "title": "Question", "value": "", "hint": "@grok is this true"},
       {"kind": "button", "id": "ask", "title": "Ask it", "label": "Ask"}
