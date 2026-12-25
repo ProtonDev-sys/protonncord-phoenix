@@ -1026,23 +1026,9 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         let (_, _, msg_layout) = crate::projection::row_with_layout(image, row)?;
         let toggle = crate::projection::content_toggle(image, content)
             .ok_or("message rendering anchor changed")?;
-        // The parser is given the toggle's answer, two calls on. In 2.0.100863
-        // it is wrapped in a short helper that tail-jumps to the real parser.
-        let mut parser = calls_after(image, content, toggle)?
-            .get(1)
-            .ok_or("message parser is missing")?
-            .target;
-        if let Some(body) = code::function(image, parser)
-            && let Some(last) = body.last()
-            && last.mnemonic() == iced_x86::Mnemonic::Jmp
-            && last.op0_kind() == OpKind::NearBranch64
-        {
-            let tail = last.near_branch64() as usize;
-            if image.function(tail).is_some_and(|(start, _)| start == tail) {
-                parser = tail;
-            }
-        }
-        markdown_cache(image, parser, msg_layout)
+        // The nearest parser says it. That the others agree is checked
+        // offline, so a start need not read every function called here.
+        own_text_caches(image, content, toggle, msg_layout)?.next().ok_or_else(|| "message parser is missing".into())
     })();
 
     Ok(Plan {
@@ -1159,6 +1145,38 @@ fn switches_on_media(image: &Image, body: &[iced_x86::Instruction], options: Opt
             case(table, 2) == Some(none) && case(table, 3) == Some(none) && case(table, 0).is_some_and(|attachment| attachment != none)
         })
     })
+}
+
+/// The Markdown cache as each message parser that the content builder calls
+/// after its toggle gives it the message's own text, in order (see
+/// [`markdown_cache`]). The parser is told from the builder's other calls by
+/// that text, not by its place among them: it is the second call until
+/// 2.0.102203, but in 2.0.102213 the parsers of a forwarded message come
+/// first, which give the cache the text of its snapshot.
+fn own_text_caches<'a>(
+    image: &'a Image,
+    content: usize,
+    toggle: usize,
+    msg_layout: &'a crate::projection::MessageLayout,
+) -> Result<impl Iterator<Item = (usize, usize)> + 'a, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    Ok(calls_after(image, content, toggle)?
+        .into_iter()
+        .filter(move |call| seen.insert(call.target))
+        .filter_map(move |call| markdown_cache(image, unwrapped(image, call.target), msg_layout).ok()))
+}
+
+/// What `function` ends in a jump to, or itself: in 2.0.100863 the message
+/// parser is wrapped in a short helper that tail-jumps to the real one.
+fn unwrapped(image: &Image, function: usize) -> usize {
+    code::function(image, function)
+        .and_then(|body| {
+            let last = body.last()?;
+            (last.mnemonic() == iced_x86::Mnemonic::Jmp && last.op0_kind() == OpKind::NearBranch64)
+                .then(|| last.near_branch64() as usize)
+        })
+        .filter(|&tail| image.function(tail).is_some_and(|(start, _)| start == tail))
+        .unwrap_or(function)
 }
 
 /// The Markdown cache the message parser calls, `cache(out, store, &key,
@@ -2508,6 +2526,14 @@ mod tests {
                 plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id))
             );
             plan.translate().unwrap_or_else(|error| panic!("{}: Translate: {error}", path.display()));
+            // Every parser of the message's own text that the content
+            // builder calls gives it to one cache, with the ID in one place.
+            let content = *sites.translation_content.as_ref().unwrap();
+            let toggle = crate::projection::content_toggle(&image, content).unwrap();
+            let (_, _, layout) = crate::projection::row_with_layout(&image, *sites.translation_row.as_ref().unwrap()).unwrap();
+            let caches: Vec<_> = own_text_caches(&image, content, toggle, layout).unwrap().collect();
+            eprintln!("{}: {} parsers of a message's own text", path.display(), caches.len());
+            assert!(caches.iter().all(|cache| Ok(cache) == plan.parse.as_ref()), "{}: {caches:x?}", path.display());
             // An action item's base is 0x20 in; the icon and the disabled
             // flag lie inside the item.
             assert!(plan.layout.icon > 0x20 && plan.layout.disabled < plan.layout.size);
