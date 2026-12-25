@@ -48,7 +48,7 @@ use std::{
 };
 
 const TITLE: &str = "Agents";
-const DESCRIPTION: &str = "Start a message with a keyword and a request: the answer follows as your next message, written as you. With the keyword's slash command, only you see it.";
+const DESCRIPTION: &str = "Start a message with a keyword and a request: the answer follows as your next message. With the keyword's slash command, only you see it.";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
@@ -56,12 +56,12 @@ const OPTIONS: &[Opt] = &[
     Opt::slider("history", "Recent messages it reads", (5.0, 50.0, 1.0), "", "30"),
     Opt::switch("web", "Search the web", "", true),
     Opt::switch("ping", "Ping who you reply to", "", false),
-    Opt::field("about", "About you", "What it should know", ""),
+    Opt::field("about", "About you", "And how it should answer you", ""),
 ];
 
 /// This plugin's ID, which names its folders.
 const ID: &str = "protonncord.agents";
-const VERSION: &str = "0.5.1";
+const VERSION: &str = "0.5.2";
 /// Where the page is, for a refusal to name the setting.
 const PLACE: &str = "ProtonnCord > Plugins > Agents";
 /// The folder in the plugin's own the Discord tools ask through.
@@ -88,6 +88,9 @@ const LISTED_FOR: Duration = Duration::from_secs(24 * 3600);
 const LISTED_FOR_PICKED: Duration = Duration::from_secs(3600);
 /// Where the automations are kept.
 const AUTOMATIONS: &str = "automations";
+/// Where the newest messages the plugin posted are kept, so that an agent
+/// asked after a restart still reads them as agents' answers.
+const ANSWERS: &str = "answers";
 /// The most times an automation runs in a while: a reaction or a reply in a
 /// minute, and its agent in an hour.
 const RUNS_A_MINUTE: usize = 20;
@@ -281,8 +284,9 @@ struct State {
     automations: Mutex<Vec<Automation>>,
     /// When each automation last ran, for its limit.
     runs: Mutex<HashMap<u32, VecDeque<Instant>>>,
-    /// The newest messages the plugin posted.
-    posted: Mutex<VecDeque<u64>>,
+    /// The newest messages the plugin posted, each with the keyword it was
+    /// asked with.
+    posted: Mutex<VecDeque<(u64, String)>>,
     /// The kinds of event subscribed to: new messages for automations, and
     /// those the runs' Discord tools wait for.
     watching: AtomicU64,
@@ -1775,7 +1779,7 @@ impl State {
         if event.kind != EVENT_MESSAGE_CREATE || event.message == 0 {
             return;
         }
-        if self.posted.lock().unwrap_or_else(PoisonError::into_inner).contains(&event.message) {
+        if self.posted.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(id, _)| *id == event.message) {
             return;
         }
         let now = now_ms();
@@ -1823,7 +1827,7 @@ impl State {
                     if let Ok(actions) = self.host.actions()
                         && let Ok(id) = actions.post(event.channel, &text, event.message, POST_NO_PINGS)
                     {
-                        self.remember_posted(id);
+                        self.remember_posted(id, &automation.keyword);
                     }
                 }
                 Action::Ask(ask) => {
@@ -1847,11 +1851,28 @@ impl State {
         }
     }
 
-    fn remember_posted(&self, id: u64) {
+    fn load_posted(host: Host) -> VecDeque<(u64, String)> {
+        let read = host.storage().and_then(|storage| storage.begin_read(ANSWERS)).ok();
+        read.and_then(|read| read.get("list").ok().flatten())
+            .and_then(|kept| serde_json::from_slice(&kept).ok())
+            .unwrap_or_default()
+    }
+
+    fn remember_posted(&self, id: u64, keyword: &str) {
         let mut posted = self.posted.lock().unwrap_or_else(PoisonError::into_inner);
-        posted.push_back(id);
+        posted.push_back((id, keyword.to_owned()));
         if posted.len() > POSTED {
             posted.pop_front();
+        }
+        // Written with the list held, so that of two answers at once the
+        // later list is the one kept.
+        let kept = || -> Result<(), Status> {
+            let mut write = self.host.storage()?.begin_write(ANSWERS)?;
+            write.put("list", json!(*posted).to_string().as_bytes())?;
+            write.commit()
+        };
+        if let Err(status) = kept() {
+            self.host.log(LogLevel::WARN, &format!("the answers posted are not kept ({status})"));
         }
     }
 
@@ -1982,7 +2003,7 @@ impl State {
                 DENIED => "Allow Send messages first".to_owned(),
                 status => format!("Discord did not take the answer ({status})"),
             })?;
-            self.remember_posted(id);
+            self.remember_posted(id, &job.asker.keyword);
         }
         Ok(Done { posted: message.is_some(), private, changes })
     }
@@ -2056,7 +2077,9 @@ impl State {
         };
 
         let target = messages.iter().find(|message| id_of(&message["id"]) == job.target).cloned();
-        let target_line = target.as_ref().map(|target| context::target_line(target, job.account, &names));
+        let answers: context::Answers = self.posted.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
+        let answered = messages.iter().any(|message| answers.contains_key(&id_of(&message["id"])));
+        let target_line = target.as_ref().map(|target| context::target_line(target, job.account, &names, &answers));
 
         let mut wanted: Vec<u64> = Vec::new();
         if let Some(target) = &target {
@@ -2110,8 +2133,7 @@ impl State {
             }
         }
 
-        let transcript = context::transcript(&messages, job.account, job.target, &names);
-        let about = self.options.text("about");
+        let transcript = context::transcript(&messages, job.account, job.target, &names, &answers);
         let question = context::readable(&job.question, &names);
         let now = utc(now_ms());
         // The automations there are, for an agent that may change them.
@@ -2129,7 +2151,7 @@ impl State {
             transcript: &transcript,
             target: target_line.as_deref().map(|line| (job.target, line)),
             people: &people,
-            about_me: &about,
+            answered,
             question: &question,
             images: pictures.len(),
             sees_images: !images.is_empty(),
@@ -2138,7 +2160,7 @@ impl State {
             automations: &automations,
         });
         let act = how.act;
-        let mut system = context::instructions(how);
+        let mut system = context::instructions(how, &self.options.text("about"));
         if act && job.asker.t3.unwrap_or(self.old_t3) {
             system.push_str(context::T3_CODE);
         }
@@ -2289,7 +2311,7 @@ impl Plugin for Agents {
                 busy: Mutex::new(HashSet::new()),
                 automations: Mutex::new(State::load_automations(host)),
                 runs: Mutex::new(HashMap::new()),
-                posted: Mutex::new(VecDeque::new()),
+                posted: Mutex::new(State::load_posted(host)),
                 watching: AtomicU64::new(0),
             }),
             None,
@@ -2350,7 +2372,7 @@ export_plugin! {
     type: Agents,
     id: "protonncord.agents",
     name: "Agents",
-    version: "0.5.1",
+    version: "0.5.2",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "features", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 
