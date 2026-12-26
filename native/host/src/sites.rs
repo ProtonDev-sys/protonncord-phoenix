@@ -115,9 +115,9 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-// Rediscover previously missing message constructors on the first launch
-// after updating, even if the previous incomplete cache is still fresh.
-const FORMAT: &str = "protoncord-sites 38";
+// Rediscover previously missing or moved sites on the first launch after
+// updating, even if the previous cache is still fresh.
+const FORMAT: &str = "protoncord-sites 39";
 const NAMES: [&str; 80] = [
     "label",
     "visibility",
@@ -772,7 +772,7 @@ mod tests {
         assert!(parse(&text.replace(&label, "label 2")).is_none());
         assert!(parse(&text[..text.len() - 1]).is_none());
         let payload = crate::compatibility::verified(&text).unwrap();
-        let old = payload.replacen(super::FORMAT, "protoncord-sites 37", 1);
+        let old = payload.replacen(super::FORMAT, "protoncord-sites 38", 1);
         assert!(parse(&crate::compatibility::checked(&old)).is_none());
         for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
             assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());

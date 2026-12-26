@@ -387,6 +387,7 @@ pub(crate) fn plan(
     let arc_inner_size = arc_inner_size(image, drop_slot, tokens_size)?;
     let colors_size = arc_inner_size - ARC_HEADER_SIZE;
     let builtin_colors = builtin_colors(image, resolve_palettes)
+        .filter(|&offset| builtin_theme_freed(image, drop_slot, offset, colors_size))
         .ok_or("where a built-in theme has its colours was not found")?;
 
     // 5. Locate `gpui::App::refresh_windows(&mut App)` from the app-wide redraw
@@ -571,32 +572,81 @@ fn builtin_colours(themes: &[u8], tokens: usize) -> BTreeMap<String, BTreeMap<St
         .collect()
 }
 
-/// Where an `ArcInner<BuiltInTheme>` has its `Colors`, as `resolve_palettes`
-/// reads one: `cmp tag, 2; jne other; add pointer, 0x10; jmp read; other:
-/// add pointer, offset`. 0x40 until 2.0.100863, 0x70 since
-/// 2.0.101321.
-fn builtin_colors(image: &Image, resolve_palettes: usize) -> Option<usize> {
-    let body = code::function(image, resolve_palettes)?;
-    let added = |ins: &iced_x86::Instruction| {
-        (ins.code() == Code::Add_rm64_imm8 && ins.op0_kind() == OpKind::Register)
-            .then(|| (ins.op0_register(), ins.immediate(1) as usize))
+/// Where an `ArcInner<BuiltInTheme>` has its `Colors`, from a palette
+/// reference dereference in `body`: `cmp tag, 1|2; jne|je other` with
+/// `add pointer, 0x10` on the `OWN_COLORS` arm and `add pointer, offset` on
+/// the `BUILTIN_COLORS` arm, whether the other arm sits right after a `jmp`
+/// (until 2.0.102223) or further on in the function (from 2.0.102228).
+/// 0x40 until 2.0.100863, 0x70 since 2.0.101321.
+fn builtin_colors_in(body: &[iced_x86::Instruction]) -> Option<usize> {
+    let added = |ins: &iced_x86::Instruction| -> Option<(Register, usize)> {
+        (matches!(ins.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
+            && ins.op0_kind() == OpKind::Register)
+            .then(|| usize::try_from(ins.immediate(1) as i64).ok().map(|offset| (ins.op0_register(), offset)))?
     };
-    let mut found = body.windows(5).filter_map(|window| {
-        let [tag, skip, own, read, other] = window else { return None };
-        if tag.code() != Code::Cmp_rm32_imm8
+    let mut found = body.windows(3).filter_map(|window| {
+        let [tag, branch, fallthrough] = window else { return None };
+        if !matches!(tag.code(), Code::Cmp_rm32_imm8 | Code::Cmp_rm64_imm8)
             || tag.op0_kind() != OpKind::Register
-            || tag.immediate(1) != OWN_COLORS
-            || skip.mnemonic() != Mnemonic::Jne
-            || skip.near_branch_target() != other.ip()
-            || read.mnemonic() != Mnemonic::Jmp
         {
             return None;
         }
-        let ((pointer, ARC_HEADER_SIZE), (same, offset)) = (added(own)?, added(other)?) else { return None };
-        (pointer == same).then_some(offset)
+        let compared = tag.immediate(1);
+        if compared != OWN_COLORS && compared != BUILTIN_COLORS {
+            return None;
+        }
+        let equal_falls = match branch.mnemonic() {
+            Mnemonic::Jne => true,
+            Mnemonic::Je => false,
+            _ => return None,
+        };
+        let target_idx = body.binary_search_by_key(&branch.near_branch_target(), iced_x86::Instruction::ip).ok()?;
+        let target = &body[target_idx];
+        let (own, builtin) = if (compared == OWN_COLORS) == equal_falls {
+            (fallthrough, target)
+        } else {
+            (target, fallthrough)
+        };
+        let ((pointer, ARC_HEADER_SIZE), (same, offset)) = (added(own)?, added(builtin)?) else { return None };
+        (pointer == same && offset > ARC_HEADER_SIZE && offset % 8 == 0 && offset <= 0x200).then_some(offset)
     });
     let offset = found.next()?;
     found.all(|other| other == offset).then_some(offset)
+}
+
+/// Reads where an `ArcInner<BuiltInTheme>` has its `Colors` from
+/// `resolve_palettes`, or if it no longer dereferences a reference inline,
+/// from the direct callees that do (all of which must agree).
+fn builtin_colors(image: &Image, resolve_palettes: usize) -> Option<usize> {
+    let body = code::function(image, resolve_palettes)?;
+    if let Some(offset) = builtin_colors_in(&body) {
+        return Some(offset);
+    }
+    let mut targets: Vec<usize> = code::calls(&body).into_iter().map(|call| call.target).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let mut found = targets
+        .into_iter()
+        .filter_map(|target| code::function(image, target).and_then(|callee| builtin_colors_in(&callee)));
+    let offset = found.next()?;
+    found.all(|other| other == offset).then_some(offset)
+}
+
+/// Whether `drop_slot` frees an `ArcInner<BuiltInTheme>` at a size that
+/// holds its `Colors` at `builtin_colors` with little after them.
+fn builtin_theme_freed(image: &Image, drop_slot: usize, builtin_colors: usize, colors_size: usize) -> bool {
+    let Some(end) = builtin_colors.checked_add(colors_size) else { return false };
+    let Some(body) = code::function(image, drop_slot) else { return false };
+    body.iter()
+        .filter(|ins| matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) && ins.op0_kind() == OpKind::NearBranch64)
+        .filter_map(|ins| code::function(image, ins.near_branch64() as usize))
+        .any(|callee| {
+            callee.iter().any(|ins| {
+                ins.code() == Code::Mov_r32_imm32
+                    && ins.op0_register() == Register::EDX
+                    && (end..end + MOST_TRAILING).contains(&(ins.immediate(1) as usize))
+            })
+        })
 }
 
 /// The most bytes of `Colors`' own fields after its tokens.
@@ -1947,6 +1997,26 @@ mod tests {
         let mut full = [true; 256];
         full[10] = false;
         assert_eq!(lowered_alphas([1.0, 0.99], &full)[0], 10);
+    }
+
+    #[test]
+    fn reads_builtin_colors_offset_in_inline_and_out_of_line_shapes() {
+        // 2.0.102223 shape: cmp eax, 2; jne +6; add rbx, 0x10; jmp +4; add rbx, 0x70
+        let inline = [0x83, 0xf8, 0x02, 0x75, 0x06, 0x48, 0x83, 0xc3, 0x10, 0xeb, 0x04, 0x48, 0x83, 0xc3, 0x70, 0xc3];
+        assert_eq!(builtin_colors_in(&code::instructions(&inline, 0x1000).collect::<Vec<_>>()), Some(0x70));
+        // 2.0.102228 shape: cmp eax, 2; jne +9; add rdi, 0x10; nop; nop; nop; jmp +4; add rdi, 0x70
+        let out_of_line = [
+            0x83, 0xf8, 0x02, 0x75, 0x09, 0x48, 0x83, 0xc7, 0x10, 0x90, 0x90, 0x90, 0xeb, 0x04, 0x48, 0x83, 0xc7, 0x70, 0xc3,
+        ];
+        assert_eq!(builtin_colors_in(&code::instructions(&out_of_line, 0x1000).collect::<Vec<_>>()), Some(0x70));
+        // Built-in tag tested first: cmp eax, 1; jne +6; add r14, 0x70; jmp +4; add r14, 0x10
+        let builtin_first = [0x83, 0xf8, 0x01, 0x75, 0x06, 0x49, 0x83, 0xc6, 0x70, 0xeb, 0x04, 0x49, 0x83, 0xc6, 0x10, 0xc3];
+        assert_eq!(builtin_colors_in(&code::instructions(&builtin_first, 0x1000).collect::<Vec<_>>()), Some(0x70));
+        // Larger offset (imm32): cmp eax, 2; jne +6; add rdi, 0x10; jmp +7; add rdi, 0x90
+        let wide = [
+            0x83, 0xf8, 0x02, 0x75, 0x06, 0x48, 0x83, 0xc7, 0x10, 0xeb, 0x07, 0x48, 0x81, 0xc7, 0x90, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        assert_eq!(builtin_colors_in(&code::instructions(&wide, 0x1000).collect::<Vec<_>>()), Some(0x90));
     }
 
     #[test]

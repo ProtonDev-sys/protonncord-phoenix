@@ -27,13 +27,10 @@ pub(crate) const HOME_ANCHOR: &[u8] = b"QUESTS_ALL_QUESTS_HEADING";
 pub(crate) const HOME_TABS: &[u8] = b"quest-home-tabs";
 /// The bytes of a GPUI `AnyElement`.
 const ELEMENT: usize = 32;
-/// Eight pushes, then a frame large enough for `__chkstk`. Its size changes
-/// between builds (Quest Home 0x1618 bytes in 2208, 0x18A8 in 2498; the bar
-/// 0x2C68 and 0x2948).
+/// Eight pushes, then a frame large enough for `__chkstk`. Used by
+/// Quest Home's pre-2.0.102034 renderer (0x1618 bytes in 2208, 0x18A8 in
+/// 2498).
 const PROLOGUE: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
-/// Eight pushes and a smaller frame (0x7D8 bytes in 2208, 0x7E8 in 2498).
-const BOUNTY_PROLOGUE: Pattern =
-    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
 
 type Render = unsafe extern "C" fn(
     *mut settings::RawAnyElement,
@@ -47,12 +44,42 @@ static HOME: OnceLock<Render> = OnceLock::new();
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 static OWNERS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
+/// Finds the GPUI `Render::render(out, self, window, cx) -> out` method for
+/// a quest bar view, starting from the one function that loads `anchor` and
+/// walking up callers (at most two hops) when visibility or preparation is
+/// split into helpers (from 2.0.102228, where both bars render through
+/// Leyline and keep their visibility string in a prepare/animation helper).
 pub(crate) fn find(anchors: &settings::Anchors, anchor: &[u8]) -> Site {
     let candidates = anchors.functions_loading(anchor);
-    match candidates.as_slice() {
-        [site] => Ok(*site),
-        _ => Err("quest bar renderer was not found uniquely".into()),
+    let [loader] = candidates.as_slice() else {
+        return Err("quest bar renderer was not found uniquely".into());
+    };
+    let mut frontier = vec![*loader];
+    let mut seen = BTreeSet::from([*loader]);
+    for _ in 0..=2 {
+        let renderers: Vec<usize> = frontier
+            .iter()
+            .copied()
+            .filter(|&func| is_view_render(anchors.image, func))
+            .collect();
+        match renderers.as_slice() {
+            [site] => return Ok(*site),
+            [] => {}
+            _ => return Err("quest bar renderer was not found uniquely".into()),
+        }
+        let next: Vec<usize> = anchors
+            .image
+            .call_references(&frontier)
+            .into_iter()
+            .filter_map(|(_, site)| anchors.image.function(site).map(|(start, _)| start))
+            .filter(|start| seen.insert(*start))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
     }
+    Err("quest bar renderer was not found uniquely".into())
 }
 
 pub(crate) struct Plan {
@@ -107,19 +134,10 @@ pub(crate) fn plan(image: &Image, site: &Site, bounty: &Site, home: &Site) -> Re
     let site = site.clone()?;
     let bounty = bounty.clone()?;
     let home = home.clone()?;
-    if !image
-        .read(site, PROLOGUE.span())
-        .is_some_and(|bytes| PROLOGUE.matches(bytes))
-        || code::loads_text(image, site, ANCHOR).is_none()
-        || code::loads_text(image, site, b"quest-bar-visibility").is_none()
-    {
+    if !is_view_render(image, site) || !reaches_text(image, site, ANCHOR, 2) {
         return Err("quest bar renderer changed".into());
     }
-    if !image
-        .read(bounty, BOUNTY_PROLOGUE.span())
-        .is_some_and(|bytes| BOUNTY_PROLOGUE.matches(bytes))
-        || code::loads_text(image, bounty, BOUNTY_ANCHOR).is_none()
-    {
+    if site == bounty || !is_view_render(image, bounty) || !reaches_text(image, bounty, BOUNTY_ANCHOR, 2) {
         return Err("bounty quest bar renderer changed".into());
     }
     let home = if is_home(image, home) {
@@ -132,6 +150,216 @@ pub(crate) fn plan(image: &Image, site: &Site, bounty: &Site, home: &Site) -> Re
         bounty,
         home,
     })
+}
+
+/// Whether `function` loads `text` directly, or calls a function that does
+/// within `depth` hops.
+fn reaches_text(image: &Image, function: usize, text: &[u8], depth: usize) -> bool {
+    let mut frontier = vec![function];
+    let mut seen = BTreeSet::from([function]);
+    for hop in 0..=depth {
+        if frontier.iter().any(|&func| code::loads_text(image, func, text).is_some()) {
+            return true;
+        }
+        if hop == depth {
+            break;
+        }
+        let mut next = Vec::new();
+        for func in frontier {
+            let Some(targets) = code::call_targets(image, func) else { continue };
+            for target in targets {
+                if seen.insert(target) {
+                    next.push(target);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    false
+}
+
+/// Whether `function` is a GPUI `Render::render(out, self, window, cx) -> out`
+/// implementation that writes an `AnyElement` directly into `out`:
+/// it takes at most four arguments, has one or more callers, and every caller
+/// is a GPUI view render closure that passes frame slots for `out` and `cx`,
+/// moves the 32-byte `AnyElement` out of `out` (either via
+/// `<AnyElement as IntoElement>::into_any_element` or inline), drops the
+/// previous `Option<AnyElement>`, and stores the 32-byte element into the
+/// result slot.
+fn is_view_render(image: &Image, function: usize) -> bool {
+    if protoncord_hook::arguments::arguments(image, function).is_none_or(|takes| takes > 4) {
+        return false;
+    }
+    let callers: BTreeSet<usize> = image
+        .call_references(&[function])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    !callers.is_empty() && callers.iter().all(|&closure| is_render_closure(image, closure, function))
+}
+
+fn is_render_closure(image: &Image, closure: usize, function: usize) -> bool {
+    let Some(body) = code::function(image, closure) else {
+        return false;
+    };
+    let calls = code::calls(&body);
+    let render_calls: Vec<(usize, &code::Call)> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.target == function)
+        .collect();
+    let [(call_idx, render_call)] = render_calls[..] else {
+        return false;
+    };
+    let (Value::Frame(base, out_slot), Value::Frame(cx_base, _)) = (render_call.args[0], render_call.args[3]) else {
+        return false;
+    };
+    if base != cx_base {
+        return false;
+    }
+    let Some(call_pos) = body.iter().position(|ins| ins.ip() as usize == render_call.at) else {
+        return false;
+    };
+    // Either GPUI calls `<AnyElement as IntoElement>::into_any_element` on
+    // `out` right after `render`, or it inlines the 32-byte XMM copy.
+    let dst_slot = match calls.get(call_idx + 1) {
+        Some(next)
+            if matches!(next.args[0], Value::Frame(dst_base, _) if dst_base == base)
+                && next.args[1] == Value::Frame(base, out_slot) =>
+        {
+            if !copies_element(image, next.target) {
+                return false;
+            }
+            let Value::Frame(_, dst) = next.args[0] else { unreachable!() };
+            dst
+        }
+        _ => out_slot,
+    };
+    let loaded: BTreeSet<i64> = body[call_pos + 1..]
+        .iter()
+        .filter(|ins| {
+            ins.op0_kind() == OpKind::Register
+                && ins.op0_register().is_xmm()
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == base
+                && ins.memory_index() == Register::None
+                && ins.memory_size().size() == 16
+        })
+        .map(|ins| ins.memory_displacement64() as i64)
+        .collect();
+    if !loaded.contains(&dst_slot) || !loaded.contains(&(dst_slot + (ELEMENT / 2) as i64)) {
+        return false;
+    }
+    if element_drop_in(image, &body, call_pos).is_some() {
+        return true;
+    }
+    // Before 2.0.101652, `drop_in_place::<Option<AnyElement>>` is called out
+    // of line (`cmp qword ptr [rcx], 0; jne drop; ret`), followed by the
+    // two 16-byte XMM stores into the result slot.
+    let Some(drop_call) = calls[call_idx + 1..]
+        .iter()
+        .find(|call| drops_optional_element(image, call.target))
+    else {
+        return false;
+    };
+    let Some(drop_pos) = body.iter().position(|ins| ins.ip() as usize == drop_call.at) else {
+        return false;
+    };
+    let mut stored: BTreeSet<(Register, usize)> = BTreeSet::new();
+    for ins in body[drop_pos + 1..].iter().take(12) {
+        if ins.op0_kind() == OpKind::Memory
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register().is_xmm()
+            && ins.memory_size().size() == 16
+            && ins.memory_index() == Register::None
+            && !matches!(ins.memory_base(), Register::None | Register::RBP | Register::RSP | Register::RIP)
+        {
+            stored.insert((ins.memory_base(), ins.memory_displacement64() as usize));
+        }
+    }
+    stored
+        .iter()
+        .any(|&(reg, off)| off == 0 && stored.contains(&(reg, ELEMENT / 2)))
+}
+
+/// Whether `function` is an out-of-line `drop_in_place::<Option<AnyElement>>`
+/// check (before 2.0.101652): `cmp qword ptr [rcx], 0; jne drop; ret`.
+fn drops_optional_element(image: &Image, function: usize) -> bool {
+    let Some(bytes) = image.read(function, 24) else {
+        return false;
+    };
+    let insns: Vec<_> = code::instructions(bytes, function).take(4).collect();
+    let [test, branch, ret, ..] = insns.as_slice() else {
+        return false;
+    };
+    test.code() == Code::Cmp_rm64_imm8
+        && test.op0_kind() == OpKind::Memory
+        && test.memory_base() == Register::RCX
+        && test.memory_index() == Register::None
+        && test.memory_displacement64() == 0
+        && test.immediate(1) == 0
+        && branch.mnemonic() == Mnemonic::Jne
+        && branch.op0_kind() == OpKind::NearBranch64
+        && ret.flow_control() == iced_x86::FlowControl::Return
+}
+
+/// Whether `function` is `<AnyElement as IntoElement>::into_any_element`:
+/// copies 32 bytes from `[rdx]` to `[rcx]` in two 16-byte XMM moves and
+/// returns `rcx`, with no calls. It is a leaf function on Win64 (no unwind
+/// entry), so it is decoded directly up to `ret`. Proves `render` already
+/// wrote an `AnyElement` into `out` rather than an unwrapped `Div` or state
+/// enum.
+fn copies_element(image: &Image, function: usize) -> bool {
+    let Some(bytes) = image.read(function, 64) else {
+        return false;
+    };
+    let mut body = Vec::new();
+    for ins in code::instructions(bytes, function) {
+        let done = ins.flow_control() == iced_x86::FlowControl::Return;
+        body.push(ins);
+        if done {
+            break;
+        }
+        if body.len() >= 16 {
+            return false;
+        }
+    }
+    if !body
+        .last()
+        .is_some_and(|ins| ins.flow_control() == iced_x86::FlowControl::Return)
+        || body.iter().any(|ins| ins.mnemonic() == Mnemonic::Call)
+    {
+        return false;
+    }
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
+    let mut returns_rcx = false;
+    for ins in body.iter() {
+        if ins.op0_kind() == OpKind::Register
+            && ins.op0_register().is_xmm()
+            && ins.op1_kind() == OpKind::Memory
+            && ins.memory_size().size() == 16
+            && let Some(disp) = code::displacement(ins, Register::RDX)
+        {
+            reads.insert(disp);
+        }
+        if ins.op0_kind() == OpKind::Memory
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register().is_xmm()
+            && ins.memory_size().size() == 16
+            && let Some(disp) = code::displacement(ins, Register::RCX)
+        {
+            writes.insert(disp);
+        }
+        if copies(ins, Register::RCX) && ins.op0_register() == Register::RAX {
+            returns_rcx = true;
+        }
+    }
+    let both = BTreeSet::from([0, ELEMENT / 2]);
+    returns_rcx && reads == both && writes == both
 }
 
 fn is_home(image: &Image, site: usize) -> bool {
@@ -353,6 +581,10 @@ fn element_drop(image: &Image, wrapper: usize) -> Option<usize> {
     let call = body
         .iter()
         .position(|instruction| instruction.mnemonic() == Mnemonic::Call && instruction.near_branch_target() == wrapper as u64)?;
+    element_drop_in(image, &body, call)
+}
+
+fn element_drop_in(image: &Image, body: &[Instruction], call: usize) -> Option<usize> {
     let test = (call + 1..body.len().saturating_sub(1)).find(|&index| {
         let instruction = &body[index];
         instruction.code() == Code::Cmp_rm64_imm8
@@ -542,4 +774,36 @@ unsafe extern "C" fn render_home(
         return out;
     }
     unsafe { HOME.get().expect("Quest Home original")(out, state, window, context) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_the_quest_bars_on_every_windows_build() {
+        for exe in crate::windows_builds() {
+            let image = Image::open(&exe, None).unwrap();
+            let anchors = settings::Anchors::new(
+                &image,
+                crate::startup::UiFeatures {
+                    messaging: false,
+                    translation: false,
+                    theme: false,
+                },
+            );
+            let bar = find(&anchors, ANCHOR);
+            let bounty = find(&anchors, BOUNTY_ANCHOR);
+            let home = find_home(&anchors);
+            let plan = plan(&image, &bar, &bounty, &home)
+                .unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
+            eprintln!(
+                "{}: quest bar {:#x}, bounty {:#x}, {}",
+                exe.display(),
+                plan.bar - image.base(),
+                plan.bounty - image.base(),
+                plan.describe_home(image.base())
+            );
+        }
+    }
 }
