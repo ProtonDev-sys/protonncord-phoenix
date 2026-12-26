@@ -84,7 +84,6 @@ const MESSAGING: &[&[u8]] = &[
     crate::reveal::MD_REFUSED,
     crate::projection::MESSAGE_FIELDS_ANCHOR,
     crate::projection::ROW_ANCHOR,
-    crate::translation::CONTENT_ANCHOR,
     crate::projection::VIEWER_NOT_CACHED,
 ];
 const QUESTS: &[&[u8]] = &[
@@ -95,7 +94,6 @@ const QUESTS: &[&[u8]] = &[
 ];
 const TRANSLATION: &[&[u8]] = &[
     crate::translation::MENU_ANCHOR,
-    crate::translation::CONTENT_ANCHOR,
     crate::projection::ROW_ANCHOR,
     crate::translation::USER_MENU_ANCHOR,
     crate::translation::CHANNEL_MENU_ANCHORS[0],
@@ -138,6 +136,7 @@ const BLOCKED_MESSAGES: &[&[u8]] = &[
     crate::blocked_messages::SOUND_MESSAGE_ANCHOR,
     crate::blocked_messages::REPLY_BLOCKED_ANCHOR,
     crate::blocked_messages::REPLY_NOT_LOADED_ANCHOR,
+    crate::translation::CONTENT_ANCHOR,
 ];
 
 fn anchor_strings(ui: crate::startup::UiFeatures) -> impl Iterator<Item = &'static &'static [u8]> {

@@ -979,6 +979,9 @@ fn same_constructor(left: &[Instruction], right: &[Instruction]) -> bool {
 /// function returning it (2498). 2.0.101989 moved the deleted reply's text
 /// two short calls down (a function of 125 bytes calls one of 255 that
 /// loads it); that is looked for only where no candidate loads it itself.
+/// Either way it is `fn(out, &Message, ...)`: 2.0.102223 also has it inlined
+/// into the row that draws the example messages of the Accessibility
+/// settings (`text_row.rs`), which is given that row instead.
 pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
     let image = anchors.image;
     let anchor = crate::translation::CONTENT_ANCHOR;
@@ -997,7 +1000,7 @@ pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
     let loading: Vec<usize> =
         candidates.iter().copied().filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()).collect();
     if !loading.is_empty() {
-        return unique(loading, "message content builder");
+        return unique(loading.into_iter().filter(|&site| takes_message(image, site)), "message content builder");
     }
     // A short function starting where it is called.
     let short = |function: usize| image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x200);
@@ -1008,10 +1011,18 @@ pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
                 callees.into_iter().filter(|&callee| short(callee)).any(|callee| {
                     loads_in(callee) || code::call_targets(image, callee).is_some_and(|inner| inner.into_iter().any(loads_in))
                 })
-            })
+            }) && takes_message(image, site)
         }),
         "message content builder",
     )
+}
+
+/// Whether `function` reads the content of the message it is given second.
+fn takes_message(image: &Image, function: usize) -> bool {
+    code::function(image, function).is_some_and(|body| {
+        let fields = code::argument_fields(&body, Register::RDX);
+        [&LAYOUT_V1, &LAYOUT_V2].iter().any(|layout| fields.contains(&layout.content))
+    })
 }
 
 /// In the message content builder, the call that gives the
