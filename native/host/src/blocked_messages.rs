@@ -180,9 +180,13 @@ type TimelineTickFn = unsafe extern "C" fn(*mut c_void, *const c_void, u8);
 type RelationshipTypeFn = unsafe extern "C" fn(*const c_void, u64) -> u8;
 type IsUserIgnoredFn = unsafe extern "C" fn(*const c_void, u64) -> u8;
 type GetMessageFn = unsafe extern "C" fn(*const c_void, u64, u64) -> *const u8;
-type UpdateReadStateFn = unsafe extern "C" fn(*mut c_void, *const u8, u8);
+/// Returns whether it counted the message as unread, which its caller goes
+/// on to act on.
+type UpdateReadStateFn = unsafe extern "C" fn(*mut c_void, *const u8, u8) -> u8;
 type UpdateLastMsgFn = unsafe extern "C" fn(*mut c_void, *const u8);
-type UpdateDmUnreadFn = unsafe extern "C" fn(*mut c_void, *const u8);
+/// Returns whether it changed what is unread, which its caller goes on to
+/// say.
+type UpdateDmUnreadFn = unsafe extern "C" fn(*mut c_void, *const u8) -> u8;
 type ShouldNotifyFn = unsafe extern "C" fn(*const c_void, *const u8) -> u8;
 type ShouldSoundFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u64) -> u8;
 /// `fn(&mut GroupState, &Message, day, status: u8, _: u8, _: u8) -> bool`:
@@ -1282,6 +1286,28 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                                 mention_fns.insert(t);
                             }
                         }
+                        // In 2.0.102223 a function the handler calls does both:
+                        // `mention_kind` is then a caller of `is_mention` that
+                        // one of the handler's callees calls.
+                        if read_cands.is_empty() {
+                            let kinds: HashSet<usize> = mention_fns
+                                .iter()
+                                .flat_map(|&is_mention| caller_functions(image, is_mention))
+                                .filter(|&f| f != rm_fn && checks_users(f))
+                                .collect();
+                            let counts: HashSet<usize> = kinds
+                                .iter()
+                                .flat_map(|&kind| caller_functions(image, kind))
+                                .filter(|f| targets.contains(f))
+                                .collect();
+                            for count in counts {
+                                let calls = code::call_targets(image, count).unwrap_or_default();
+                                read_cands.extend(
+                                    calls.windows(2).filter(|pair| kinds.contains(&pair[0])).map(|pair| pair[1]),
+                                );
+                            }
+                            mention_fns.extend(kinds);
+                        }
                         // 2208 and 2.0 call `should_desktop_notify` directly; 2498 calls
                         // it from a helper that passes the message on.
                         let is_notify = |t: usize| {
@@ -1381,13 +1407,25 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         .functions_loading(REPLY_NOT_LOADED_ANCHOR)
         .into_iter()
         .collect();
-    let reply_quote = unique(
-        anchors
-            .functions_loading(REPLY_BLOCKED_ANCHOR)
-            .into_iter()
-            .filter(|f| not_loaded_quotes.contains(f)),
-        "reply header builder",
-    );
+    let mut quotes: Vec<usize> = anchors
+        .functions_loading(REPLY_BLOCKED_ANCHOR)
+        .into_iter()
+        .filter(|f| not_loaded_quotes.contains(f))
+        .collect();
+    // 2.0.102223 has a second copy, for the example messages of the
+    // Accessibility settings. A chat's rows use the one its content builder
+    // or a helper of it calls.
+    if quotes.len() > 1
+        && let Ok(content) = crate::projection::find_content(anchors)
+        && let Some(helpers) = code::call_targets(image, content)
+    {
+        quotes.retain(|&quote| {
+            caller_functions(image, quote)
+                .iter()
+                .any(|&caller| caller == content || helpers.contains(&caller))
+        });
+    }
+    let reply_quote = unique(quotes, "reply header builder");
     let reply_call = reply_quote.clone().and_then(|quote| {
         unique(
             image
@@ -2313,9 +2351,9 @@ unsafe extern "C" fn update_read_state_detour(
     store: *mut c_void,
     msg: *const u8,
     mention_kind: u8,
-) {
+) -> u8 {
     if unsafe { no_badge(store, msg) } {
-        return;
+        return 0;
     }
     let original = HOOKS
         .get()
@@ -2335,9 +2373,9 @@ unsafe extern "C" fn update_last_msg_detour(store: *mut c_void, msg: *const u8) 
     unsafe { original(store, msg) }
 }
 
-unsafe extern "C" fn update_dm_unread_detour(store: *mut c_void, msg: *const u8) {
+unsafe extern "C" fn update_dm_unread_detour(store: *mut c_void, msg: *const u8) -> u8 {
     if unsafe { no_badge(store, msg) } {
-        return;
+        return 0;
     }
     let original = HOOKS
         .get()

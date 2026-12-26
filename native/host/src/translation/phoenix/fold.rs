@@ -174,28 +174,34 @@ pub(super) unsafe fn identified(item: &mut Item, id: &'static str) -> Item {
 }
 
 /// A submenu of the items in `list`, which it takes.
-unsafe fn submenu(make: SubmenuFn, label: &'static str, mut list: [usize; 3]) -> Item {
+unsafe fn submenu(make: SubmenuFn, label: &'static str, mut list: [usize; 3], id: &'static str) -> Item {
     let mut item = Item([0; MAX_ITEM]);
     let mut label = SharedString::from_static(label);
     // SAFETY: the checked constructor, which moves both into `item`.
     unsafe {
         make(item.0.as_mut_ptr().cast(), &raw mut label, &raw mut list);
         item.0.as_mut_ptr().cast::<usize>().write(LISTED_BY_ITSELF);
-        identified(&mut item, order::MORE)
+        identified(&mut item, id)
     }
 }
 
 /// Learns [`Fields`] from an item and a submenu made for it: the ID's place
 /// is the one that reads as the ID they were given.
 unsafe fn learn(make: SubmenuFn) -> Option<Fields> {
+    // Each gets an ID of its own: `make` builds the submenu's base on the
+    // stack without zeroing `None` fields' payloads, so reusing the action
+    // item's ID can leave a stale copy inside an empty field (at +0xd8 in
+    // 2.0.102223).
+    const ACTION_ID: &str = "protoncord-action-id";
+    const SUBMENU_ID: &str = "protoncord-submenu-id";
     let layout = layout();
     let mut action = Item([0; MAX_ITEM]);
     let mut label = SharedString::from_static("");
-    let place = |item: &Item| {
+    let place = |item: &Item, want: &str| {
         let size = layout.size.saturating_sub(24);
         // SAFETY: inside the item; its other texts are inline or static.
         let mut places = (0x20..=size).step_by(8).filter(|&at| {
-            item.0[at] == order::MORE.len() as u8 && unsafe { small_text(item.0.as_ptr().add(at)) } == Some(order::MORE)
+            item.0[at] == want.len() as u8 && unsafe { small_text(item.0.as_ptr().add(at)) } == Some(want)
         });
         places.next().filter(|_| places.next().is_none())
     };
@@ -206,10 +212,10 @@ unsafe fn learn(make: SubmenuFn) -> Option<Fields> {
         pointer.cast::<[usize; 4]>().write([2, 0, 0, 0]);
         BASE.get()?(pointer.add(0x20).cast(), &raw mut label, 0, 0);
         let no_icon = pointer.add(layout.icon).cast::<u16>().read_unaligned();
-        let id = place(&identified(&mut action, order::MORE))?;
-        let submenu = submenu(make, "", [0, 8, 0]);
+        let id = place(&identified(&mut action, ACTION_ID), ACTION_ID)?;
+        let submenu = submenu(make, "", [0, 8, 0], SUBMENU_ID);
         let shifted = submenu.0.as_ptr().add(layout.icon + SUBMENU_SHIFT).cast::<u16>().read_unaligned();
-        (place(&submenu)? == id + SUBMENU_SHIFT && shifted == no_icon).then_some(Fields { id, no_icon })
+        (place(&submenu, SUBMENU_ID)? == id + SUBMENU_SHIFT && shifted == no_icon).then_some(Fields { id, no_icon })
     }
 }
 
@@ -412,7 +418,7 @@ unsafe fn arrange_now(list: Ptr, menu: Menu) -> Option<()> {
                 };
                 std::ptr::copy_nonoverlapping(from.0.as_ptr(), buffer.add(at * layout.size), layout.size);
             }
-            let mut more = submenu(make, order.label, [count, buffer as usize, count]);
+            let mut more = submenu(make, order.label, [count, buffer as usize, count], order::MORE);
             let lists_itself = |index: &usize| lifted[*index].0.as_ptr().cast::<usize>().read() == LISTED_BY_ITSELF;
             if let Some(index) = unknown.filter(lists_itself)
                 && let Some(vtable) = LISTS_WITH_APPS.get()
@@ -685,7 +691,7 @@ pub(crate) mod tests {
                 for id in ["reply", "copy-text", "apps", "pin", "tts", "copy-id"] {
                     let mut item = action(id, Box::leak(Box::new([1, 1, 0])));
                     if id == "apps" {
-                        item = submenu(*SUBMENU.get().unwrap(), "Apps", [0, 8, 0]);
+                        item = submenu(*SUBMENU.get().unwrap(), "Apps", [0, 8, 0], order::MORE);
                         let words = item.0.as_mut_ptr().cast::<usize>();
                         words.add(1).write(closure.as_ptr() as usize);
                         words.add(2).write(vtable.as_ptr() as usize);

@@ -177,6 +177,15 @@ const GROW_ONE: Pattern =
 /// action item) and writes `mov word [rdx + rax + disp], r8w`.
 const INLINE_ICON_STORE: Pattern = Pattern::new("66 44 89 84 02 ?? ?? 00 00");
 const ACTION_BASE: Pattern = Pattern::new("B8 20 00 00 00");
+/// Phoenix's `enabled` setter, `fn(out, &item, enabled) -> out`, keeps in
+/// the base whether the item is off. It finds the base as the icon setter
+/// does and moves the item out: `xor r8b, 1; mov [rdx + rax + disp], r8b;
+/// mov r8d, size; ...; memcpy`.
+const INLINE_DISABLED_STORE: Pattern = Pattern::new("41 80 F0 01 44 88 84 02 ?? ?? 00 00 41 B8 ?? ?? 00 00");
+/// Until 2.0.101321 the one function it calls does that, given where
+/// `enabled` is: `mov cl, [rdi]; xor cl, 1; mov [rax + disp], cl; mov ecx,
+/// size; ...; rep movsb`.
+const INNER_DISABLED_STORE: Pattern = Pattern::new("8A 0F 80 F1 01 88 88 ?? ?? 00 00 B9 ?? ?? 00 00");
 
 /// Whether `instruction` compares its memory operand with `value`.
 fn compares_with(instruction: &iced_x86::Instruction, value: i64) -> bool {
@@ -203,7 +212,7 @@ const MEDIA_URL_READ: [Pattern; 2] = [
     ),
 ];
 const ITEM_BASE: Pattern =
-    Pattern::new("48 89 C8 B1 FF 88 88 A8 00 00 00 0F 10 02 0F 11 80 90 00 00 00");
+    Pattern::new("48 89 C8 B1 FF 88 88 ?? ?? 00 00 0F 10 02 0F 11 80 ?? ?? 00 00");
 
 fn unique(candidates: impl IntoIterator<Item = usize>, name: &str) -> Site {
     let mut candidates: Vec<_> = candidates.into_iter().collect();
@@ -689,20 +698,90 @@ fn known_items(image: &Image, menu: usize, links: Option<usize>) -> [Option<Item
     ]
 }
 
-/// Whether the function writes a byte at `[rax + displacement]` before it
-/// first returns. The item base constructor is a leaf with no unwind
-/// entry, so it is read up to its `ret`.
-fn writes_byte(image: &Image, function: usize, displacement: usize) -> bool {
-    image.read(function, 0x200).is_some_and(|bytes| {
-        code::instructions(bytes, function)
-            .take_while(|instruction| instruction.flow_control() != iced_x86::FlowControl::Return)
-            .any(|instruction| {
-                instruction.mnemonic() == iced_x86::Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_size() == iced_x86::MemorySize::UInt8
-                    && code::displacement(&instruction, Register::RAX) == Some(displacement)
-            })
-    })
+/// Where in an item's base `function` writes that the item is off, if it is
+/// Phoenix's setter of that for items of `size` bytes (see
+/// `INLINE_DISABLED_STORE`).
+fn disabled_in_base(image: &Image, function: usize, size: usize) -> Option<usize> {
+    let short = |function: usize| image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x80);
+    let read_u32 = |address: usize| image.read_u32(address).map(|value| value as usize);
+    if !short(function) {
+        return None;
+    }
+    let (offset, moved) = match first_match(image, function, INLINE_DISABLED_STORE) {
+        Some(at) => (at + 8, at + 14),
+        None => {
+            let &[inner] = code::call_targets(image, function)?.as_slice() else { return None };
+            let at = short(inner).then(|| first_match(image, inner, INNER_DISABLED_STORE)).flatten()?;
+            (at + 7, at + 12)
+        }
+    };
+    (read_u32(moved)? == size).then(|| read_u32(offset)).flatten()
+}
+
+/// Where in an item's base Phoenix keeps that the item is off, as its setter
+/// writes it. The setter is among what the `menus` call, some of whose items
+/// can be off, and since 2.0.101652 is one of the few functions after the
+/// icon's, of the same source file. Every one found must agree.
+fn disabled_offset(image: &Image, menus: &[usize], icon_setter: usize, size: usize) -> Option<usize> {
+    let next_function = |function: usize| {
+        let (_, end) = image.function(function)?;
+        image
+            .function(end)
+            .or_else(|| image.function((end + 15) & !15))
+            .map(|(start, _)| start)
+            .filter(|&start| start >= end)
+    };
+    let after_icon = std::iter::successors(Some(icon_setter), |&function| next_function(function)).skip(1).take(8);
+    let called = menus.iter().filter_map(|&menu| code::call_targets(image, menu)).flatten();
+    let setters: std::collections::BTreeSet<usize> = after_icon.chain(called).collect();
+    let mut offsets = setters.into_iter().filter_map(|function| disabled_in_base(image, function, size));
+    let offset = offsets.next()?;
+    offsets.all(|other| other == offset).then_some(offset)
+}
+
+/// Whether `function` is the constructor of an item's base, `fn(base,
+/// &label, ...) -> base`: it moves the label in, after which it marks the
+/// text beside the label as none.
+fn is_item_base(image: &Image, function: usize) -> bool {
+    at(image, function, ITEM_BASE)
+        && image.read_u32(function + 17).is_some_and(|label| image.read_u32(function + 7) == label.checked_add(size_of::<SharedString>() as u32))
+}
+
+/// Whether the item base constructor leaves zero in the byte at
+/// `displacement`, by itself or in a wider store. It is a leaf with no
+/// unwind entry, so it is read up to its `ret`.
+fn clears_byte(image: &Image, function: usize, displacement: usize) -> bool {
+    use iced_x86::Mnemonic;
+    let Some(bytes) = image.read(function, 0x200) else { return false };
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut zeroed = std::collections::HashSet::new();
+    let mut cleared = false;
+    for instruction in
+        code::instructions(bytes, function).take_while(|instruction| instruction.flow_control() != iced_x86::FlowControl::Return)
+    {
+        let register = |operand: u32| (instruction.op_kind(operand) == OpKind::Register).then(|| instruction.op_register(operand).full_register());
+        if instruction.op0_kind() == OpKind::Memory
+            && code::displacement(&instruction, Register::RAX)
+                .is_some_and(|start| (start..start + instruction.memory_size().size()).contains(&displacement))
+        {
+            cleared = match instruction.mnemonic() {
+                Mnemonic::And | Mnemonic::Mov if register(1).is_none() => instruction.immediate(1) == 0,
+                Mnemonic::Mov | Mnemonic::Movups | Mnemonic::Movdqu | Mnemonic::Movaps | Mnemonic::Movdqa => {
+                    register(1).is_some_and(|source| zeroed.contains(&source))
+                }
+                _ => false,
+            };
+        }
+        code::each_written(&mut info, &instruction, |written| {
+            zeroed.remove(&written);
+        });
+        if matches!(instruction.mnemonic(), Mnemonic::Xor | Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor)
+            && register(0) == register(1)
+        {
+            zeroed.extend(register(0));
+        }
+    }
+    cleared
 }
 
 /// The first function `function` calls, or else one those call, that loads
@@ -949,19 +1028,17 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     };
     // The inlined setter's first call is a `memcpy`, so it is not read as an
     // inner function.
-    let (icon_offset, disabled_after) = match inline_icon() {
-        // 2.0.101652 grew the base by eight bytes, and the bytes after the
-        // icon by one more: its base constructor and setters write that
-        // byte 0x16 after the icon (checked against the base below).
-        Some(offset) => (0x20 + offset, 0x16),
-        // The disabled flag follows the icon by 0x15 bytes in 2208, 2498
-        // and 2.0.100863 to 2.0.101321.
-        None => (0x20 + inner_icon().ok_or("menu item icon ABI changed")?, 0x15),
-    };
-    if icon_offset + disabled_after >= size {
+    let icon = 0x20 + inline_icon().or_else(inner_icon).ok_or("menu item icon ABI changed")?;
+    if icon + 2 > size {
         return Err("menu item icon ABI changed".into());
     }
-    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + disabled_after, copy_text_pushed: items[0].is_some() };
+    let others = [0, 1, 2, 3, 4].map(|index| plan_other(image, index, others[index]));
+    let menus: Vec<usize> = others[..ROLE].iter().flatten().copied().collect();
+    let disabled = 0x20 + disabled_offset(image, &menus, icon_setter, size).ok_or("menu item disabled ABI changed")?;
+    if disabled >= size {
+        return Err("menu item disabled ABI changed".into());
+    }
+    let layout = Layout { size, icon, disabled, copy_text_pushed: items[0].is_some() };
     let copy_builder = code::loads_text(image, menu, b"COPY_TEXT")
         .or_else(|| code::loads_text(image, menu, b"COPY_IMAGE_MENU_ITEM"))
         .ok_or("Copy Text label is missing")?;
@@ -973,12 +1050,12 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     // more wrapper until 2.0.101321 than in 2.0.101652.
     let item_base = chain(copy_builder, 1)
         .and_then(|target| chain(target, 0))
-        .and_then(|target| if at(image, target, ITEM_BASE) { Some(target) } else { chain(target, 0) })
-        .filter(|&target| at(image, target, ITEM_BASE))
+        .and_then(|target| if is_item_base(image, target) { Some(target) } else { chain(target, 0) })
+        .filter(|&target| is_item_base(image, target))
         .ok_or("menu item builder ABI changed")?;
-    // The base constructor clears the flag where the host sets it (checked
-    // where it is newly placed).
-    if disabled_after == 0x16 && !writes_byte(image, item_base, layout.disabled - 0x20) {
+    // A new item is on: the base constructor clears the flag the setter
+    // writes.
+    if !clears_byte(image, item_base, layout.disabled - 0x20) {
         return Err("menu item disabled ABI changed".into());
     }
     // Copy Text and the other items of a message's own are built by a
@@ -998,7 +1075,6 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
             .or_else(|| (id == b"copy-text").then(|| icon_in(Some(menu), b"copy")).flatten())
             .or_else(|| (id == b"copy-link").then(|| icon_in(links, b"copy-native-link")).flatten())
     });
-    let others = [0, 1, 2, 3, 4].map(|index| plan_other(image, index, others[index]));
     let inlined_profile_role_open = others[PROFILE_ROLE]
         .as_ref()
         .ok()
@@ -1267,7 +1343,7 @@ struct Layout {
     size: usize,
     /// The icon's `u16`.
     icon: usize,
-    /// The disabled flag's byte.
+    /// The byte that is 1 in an item that is off.
     disabled: usize,
     /// Whether the menu's builder pushes Copy Text with the hooked push,
     /// where Translate is added as it goes by. In 2.0.100863 a helper
