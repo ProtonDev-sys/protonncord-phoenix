@@ -28,6 +28,7 @@ mod knowledge;
 mod local_messages;
 mod quick_reactions;
 mod media;
+mod media_guard;
 mod member_lists;
 mod member_rows;
 mod members;
@@ -362,6 +363,7 @@ fn run() -> io::Result<()> {
         }
         return Ok(());
     }
+    media_guard::start();
     startup::flush_cache();
     // A search of all of Phoenix's data (instant when cached by build key):
     // nothing waits for it.
