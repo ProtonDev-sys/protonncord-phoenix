@@ -7,9 +7,13 @@
 //! --paths mf-decode` out of process. Healthy systems return immediately with
 //! no hooks installed. If the probe crashes with a fatal exception code, this
 //! hooks `msmpeg2vdec.dll!DllGetClassObject` (immediately if already loaded,
-//! and via `LdrRegisterDllNotification` when loaded later) and returns
-//! `CLASS_E_CLASSNOTAVAILABLE` for the crashing decoder CLSIDs so Media
-//! Foundation fails gracefully instead of terminating Discord.
+//! and via `LdrRegisterDllNotification` when loaded later). For
+//! `CLSID_CMSH264DecoderMFT`, it hands back a synchronous software OpenH264
+//! `IMFTransform` so H.264 videos and MP4 GIFs keep playing; for MPEG-2
+//! decoder CLSIDs it returns `CLASS_E_CLASSNOTAVAILABLE` so Media Foundation
+//! fails gracefully instead of terminating Discord.
+
+mod h264_mft;
 
 use protoncord_hook::Image;
 use std::{
@@ -262,7 +266,7 @@ fn hook_msmpeg2vdec(module: HMODULE) {
         Ok(()) => crate::log(
             "media-guard",
             "INFO",
-            "blocked msmpeg2vdec.dll decoder activation for this session",
+            "installed OpenH264 failover for msmpeg2vdec.dll H.264 decoding",
         ),
         Err(error) => crate::log(
             "media-guard",
@@ -278,12 +282,18 @@ unsafe extern "system" fn dll_get_class_object_detour(
     ppv: *mut *mut c_void,
 ) -> i32 {
     // SAFETY: `rclsid` is a valid COM CLSID pointer when non-null.
-    if !rclsid.is_null() && is_blocked_clsid(unsafe { &*rclsid }) {
-        if !ppv.is_null() {
-            // SAFETY: caller provides a writable output slot when non-null.
-            unsafe { *ppv = null_mut() };
+    if !rclsid.is_null() {
+        let clsid = unsafe { &*rclsid };
+        if same_guid(clsid, &CLSID_MS_H264_DECODER_MFT) {
+            return h264_mft::create_class_factory(riid, ppv);
         }
-        return CLASS_E_CLASSNOTAVAILABLE;
+        if is_blocked_clsid(clsid) {
+            if !ppv.is_null() {
+                // SAFETY: caller provides a writable output slot when non-null.
+                unsafe { *ppv = null_mut() };
+            }
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
     }
     let trampoline = ORIGINAL_GET_CLASS_OBJECT.load(Ordering::Acquire);
     if trampoline == 0 {
@@ -355,10 +365,23 @@ mod tests {
             let get_class_object: DllGetClassObjectFn = std::mem::transmute(export);
 
             let mut factory = null_mut();
-            let blocked_hr =
+            let h264_hr =
                 get_class_object(&CLSID_MS_H264_DECODER_MFT, &IID_CLASS_FACTORY, &mut factory);
+            assert_eq!(h264_hr, 0);
+            assert!(!factory.is_null());
+            let vtbl = *(factory as *const *const *const c_void);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            release(factory);
+
+            let mut mpeg2_factory = null_mut();
+            let blocked_hr = get_class_object(
+                &CLSID_MS_MPEG2_VIDEO_DECODER_MFT,
+                &IID_CLASS_FACTORY,
+                &mut mpeg2_factory,
+            );
             assert_eq!(blocked_hr, CLASS_E_CLASSNOTAVAILABLE);
-            assert!(factory.is_null());
+            assert!(mpeg2_factory.is_null());
 
             let mut remux_factory = null_mut();
             let remux_hr = get_class_object(&CLSID_REMUX, &IID_CLASS_FACTORY, &mut remux_factory);
