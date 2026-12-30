@@ -1,7 +1,7 @@
 {
   "id": "protonncord.agents",
   "name": "Agents",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "library": "protonncord_agents_plugin.dll",
   "programs": ["protonncord-discord-mcp.exe"],
   "abi_major": 1,
@@ -16,7 +16,7 @@
     "desktop": ["dialogs"],
     "net": ["api.anthropic.com", "api.openai.com", "api.x.ai", "openrouter.ai", "generativelanguage.googleapis.com"],
     "environment": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"],
-    "run": ["claude", "codex", "grok", "agy"]
+    "run": ["claude", "codex", "grok", "agy", "opencode"]
   },
   "description": "Start a message with @claude, @grok, @gemini or @codex to have it answered.",
   "authors": ["ProtonnCord"],
@@ -29,7 +29,7 @@
       {"kind": "choice", "id": "pick", "title": "Keyword", "options": ["@claude", "@grok", "@gemini", "@codex"], "chosen": 0},
       {"kind": "button", "id": "add", "title": "Add a keyword", "label": "Add"},
       {"kind": "input", "id": "a0.keyword", "title": "Typed as", "subtitle": "Or /claude, to ask privately", "value": "@claude"},
-      {"kind": "choice", "id": "a0.backend", "title": "Answer with", "subtitle": "Runs claude on this PC with your subscription. Run it once to sign in", "options": ["Claude Code", "Codex", "Grok CLI", "Antigravity CLI", "Anthropic API", "OpenAI API", "xAI API", "OpenRouter API", "Gemini API"], "chosen": 0},
+      {"kind": "choice", "id": "a0.backend", "title": "Answer with", "subtitle": "Runs claude on this PC with your subscription. Run it once to sign in", "options": ["Claude Code", "Codex", "Grok CLI", "Antigravity CLI", "OpenCode", "Anthropic API", "OpenAI API", "xAI API", "OpenRouter API", "Gemini API"], "chosen": 0},
       {"kind": "choice", "id": "a0.model", "title": "Model", "subtitle": "", "options": ["Its usual one", "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"], "chosen": 0},
       {"kind": "choice", "id": "a0.effort", "title": "Thinking", "options": ["Low", "Medium", "High", "Extra high", "Max"], "chosen": 1},
       {"kind": "switch", "id": "a0.act", "title": "Let it act", "subtitle": "Runs commands on this PC unattended. People in the chat can try to steer it", "checked": false},

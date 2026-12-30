@@ -40,6 +40,10 @@ const CLAUDE_INPUT: &[u8] = b"{\"type\":\"control_request\",\"request_id\":\"mod
 /// Claude Code lists its usual one by it.
 const USUAL: &str = "default";
 
+/// What OpenCode is run with to say its settings, each source's: its list of
+/// models names them only, and what is set up for each is here.
+pub const OPENCODE_SETTINGS: &[&str] = &["debug", "config", "--standalone"];
+
 /// How a backend's models are found.
 pub enum Listing {
     /// Printed by its tool, run with these arguments and given this input.
@@ -56,6 +60,9 @@ pub fn listing(backend: Backend, key: Option<&str>) -> Listing {
         (Backend::ClaudeCode, _) => Listing::Printed { arguments: CLAUDE_ARGUMENTS, input: CLAUDE_INPUT },
         (Backend::Codex, _) => Listing::Printed { arguments: &["debug", "models"], input: &[] },
         (Backend::GrokCli | Backend::AntigravityCli, _) => Listing::Printed { arguments: &["models"], input: &[] },
+        // With a server of its own: the one it would start otherwise is the
+        // user's to keep, and ends with the run.
+        (Backend::OpenCode, _) => Listing::Printed { arguments: &["models", "--standalone"], input: &[] },
         // OpenRouter lists its models to anyone.
         (Backend::OpenRouter, key) => Listing::Asked {
             url: "https://openrouter.ai/api/v1/models",
@@ -132,6 +139,14 @@ pub fn with_newest(mut listed: Vec<String>) -> Vec<String> {
     listed
 }
 
+/// The settings in what OpenCode printed for [`OPENCODE_SETTINGS`], the ones
+/// that count most last. They can hold a key the user wrote there: only
+/// names are read from them, and nothing of them is kept or logged.
+pub fn opencode_documents(output: &[u8]) -> Vec<Value> {
+    let sources = serde_json::from_slice::<Vec<Value>>(output).unwrap_or_default();
+    sources.into_iter().filter(|source| source["type"] == "document").map(|mut source| source["info"].take()).collect()
+}
+
 /// The models in what a tool printed.
 pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
     let mut models: Vec<String> = match backend {
@@ -170,6 +185,10 @@ pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
                 Some(base.unwrap_or(model).to_owned())
             })
             .collect(),
+        // `provider/model`, a line each.
+        Backend::OpenCode => {
+            String::from_utf8_lossy(output).lines().map(|line| line.trim().to_owned()).filter(|line| line.contains('/')).collect()
+        }
         _ => Vec::new(),
     };
     tidy(&mut models);
@@ -184,7 +203,7 @@ pub type Levels = BTreeMap<String, Vec<&'static str>>;
 
 /// The levels of thinking each model in what a tool printed takes, for the
 /// tools that say: Claude Code and Codex list them with each model, and the
-/// Antigravity CLI lists a model for each.
+/// Antigravity CLI lists a model for each. OpenCode's are in its settings.
 pub fn read_levels(backend: Backend, output: &[u8]) -> Levels {
     let mut levels: Levels = BTreeMap::new();
     match backend {
@@ -217,6 +236,19 @@ pub fn read_levels(backend: Backend, output: &[u8]) -> Levels {
                     Some((base, level)) => levels.entry(base.to_owned()).or_default().push(level),
                     None => {
                         levels.entry(model.to_owned()).or_default();
+                    }
+                }
+            }
+        }
+        // The variants set up for each model, by the names that are levels.
+        Backend::OpenCode => {
+            for document in opencode_documents(output) {
+                for (provider, set) in document["providers"].as_object().into_iter().flatten() {
+                    for (model, set) in set["models"].as_object().into_iter().flatten() {
+                        let Some(variants) = set["variants"].as_array() else { continue };
+                        let taken = variants.iter().filter(|variant| variant["disabled"] != true);
+                        let taken = taken.filter_map(|variant| backends::level(variant["id"].as_str()?)).collect();
+                        levels.insert(format!("{provider}/{model}"), taken);
                     }
                 }
             }
@@ -334,6 +366,24 @@ mod tests {
 gemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
         assert_eq!(read_printed(Backend::AntigravityCli, agy), ["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
         assert!(read_printed(Backend::Codex, b"not json").is_empty());
+    }
+
+    #[test]
+    fn opencodes_models_and_what_is_set_up_for_them_are_read() {
+        let printed = b"coral/deepseek-v4.1-flash-abliterated-value\r\nopencode/big-pickle\r\nloading models\r\n";
+        assert_eq!(read_printed(Backend::OpenCode, printed), ["coral/deepseek-v4.1-flash-abliterated-value", "opencode/big-pickle"]);
+        let settings = br#"[
+            {"type":"document","path":"a","info":{"mcp":{"servers":{"probe":{"type":"local","command":["x"]}}}}},
+            {"type":"document","path":"b","info":{"mcp":{"servers":{"probe":{},"notes":{}}},"providers":{
+                "coral":{"settings":{"apiKey":"k"},"models":{
+                    "deep":{"variants":[{"id":"max"},{"id":"none"},{"id":"own"},{"id":"high","disabled":true}]},
+                    "plain":{}}}}}},
+            {"type":"directory","path":"c"}]"#;
+        let levels = read_levels(Backend::OpenCode, settings);
+        assert_eq!(levels.get("coral/deep").unwrap(), &["none", "max"]);
+        assert_eq!(levels.len(), 1, "one with no variants takes no level");
+        assert_eq!(crate::servers::read_listed(Backend::OpenCode, settings), ["probe", "notes"]);
+        assert!(read_levels(Backend::OpenCode, b"not json").is_empty());
     }
 
     /// What Claude Code 2.1.351 prints, cut to what is read, with another

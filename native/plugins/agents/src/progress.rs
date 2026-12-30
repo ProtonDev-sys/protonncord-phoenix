@@ -149,6 +149,21 @@ pub fn steps(backend: Backend, line: &str, seen: &mut HashSet<u64>) -> Vec<Strin
                 _ => Vec::new(),
             }
         }
+        // OpenCode says each tool call once it is done, and its text a part
+        // at a time.
+        Backend::OpenCode => {
+            let part = &event["part"];
+            let step = match event["type"].as_str() {
+                Some("tool_use") => part["tool"].as_str().and_then(|name| {
+                    // `<server>_<tool>`, for the one server it has.
+                    let name = name.strip_prefix("protonncord-agents_").map_or_else(|| name.to_owned(), |call| format!("mcp__protonncord__{call}"));
+                    tool(&name, &part["state"]["input"])
+                }),
+                Some("text") => part["text"].as_str().and_then(said),
+                _ => None,
+            };
+            step.into_iter().collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -291,6 +306,10 @@ mod tests {
         let step = json!({"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "RUNNING"}}).to_string();
         assert_eq!(steps(Backend::AntigravityCli, &step, &mut seen), ["Used a tool"]);
         assert!(steps(Backend::AntigravityCli, &step, &mut seen).is_empty(), "a step is said once");
+        let call = |tool: &str, input: Value| json!({"type": "tool_use", "part": {"type": "tool", "tool": tool, "state": {"status": "completed", "input": input}}});
+        assert_eq!(of(Backend::OpenCode, call("websearch", json!({"query": "who"}))), ["Searched the web for who"]);
+        assert_eq!(of(Backend::OpenCode, call("protonncord-agents_discord_read_messages", json!({}))), ["Used protonncord: discord\\_read\\_messages"]);
+        assert!(of(Backend::OpenCode, json!({"type": "text", "part": {"text": "<message>banana</message>"}})).is_empty());
         assert!(of(Backend::Codex, json!({"type": "assistant"})).is_empty());
         let mut seen = HashSet::new();
         let command = json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution",
