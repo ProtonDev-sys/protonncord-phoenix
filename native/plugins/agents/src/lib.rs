@@ -61,7 +61,7 @@ const OPTIONS: &[Opt] = &[
 
 /// This plugin's ID, which names its folders.
 const ID: &str = "protonncord.agents";
-const VERSION: &str = "0.5.2";
+const VERSION: &str = "0.5.3";
 /// Where the page is, for a refusal to name the setting.
 const PLACE: &str = "ProtonnCord > Plugins > Agents";
 /// The folder in the plugin's own the Discord tools ask through.
@@ -550,7 +550,7 @@ impl State {
 
     fn load_levels(host: Host) -> HashMap<Backend, models::Levels> {
         let read = host.storage().and_then(|storage| storage.begin_read(MODELS)).ok();
-        [Backend::ClaudeCode, Backend::Codex, Backend::AntigravityCli]
+        [Backend::ClaudeCode, Backend::Codex, Backend::AntigravityCli, Backend::OpenCode]
             .into_iter()
             .filter_map(|backend| {
                 let kept = read.as_ref()?.get(levels_key(backend)).ok()??;
@@ -572,6 +572,9 @@ impl State {
             Backend::ClaudeCode | Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
                 if model.is_empty() { models::usual_levels(levels) } else { levels.get(model).cloned() }
             }),
+            // Its usual model is not said by name, and a level only goes
+            // with a name.
+            Backend::OpenCode => all.get(&backend).and_then(|levels| levels.get(model).cloned()),
             // Codex knows the levels of OpenAI's models it has.
             Backend::OpenAi => {
                 let named = if model.is_empty() { backend.default_model() } else { model };
@@ -684,6 +687,15 @@ impl State {
         let backend = asker.backend;
         if servers::listing(backend).is_none() {
             return Ok(Kept::default());
+        }
+        if backend == Backend::OpenCode {
+            // None of their tools is allowed whatever is listed: a list that
+            // failed only leaves them to start for nothing.
+            let off = self.listed(backend, backends::OPENCODE_ALONE).unwrap_or_else(|why| {
+                self.host.log(LogLevel::INFO, &format!("OpenCode's MCP servers could not be listed, so they start with it: {why}"));
+                Vec::new()
+            });
+            return Ok(Kept { off, ..Kept::default() });
         }
         let act = asker.acts();
         let chosen = if act { self.chosen(asker) } else { Vec::new() };
@@ -819,6 +831,7 @@ impl State {
         let unlisted = self.unlisted.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned();
         match (backend.program(), unlisted) {
             (Some(_), Some(why)) => why,
+            (Some(program), None) if backend == Backend::OpenCode => format!("Runs {program} on this PC with the providers you set up in it"),
             (Some(program), None) => format!("Runs {program} on this PC with your subscription. Run it once to sign in"),
             (None, Some(why)) => format!("Uses your key, below. {why}"),
             (None, None) => "Uses your key, below".to_owned(),
@@ -1015,13 +1028,15 @@ impl State {
             if asker.backend.key_variable().is_some() {
                 self.key_rows(asker.backend, &mut lead);
             }
-            if asker.backend.program().is_some() {
+            if asker.backend.may_act() {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
                     subtitle: "Runs commands on this PC unattended. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
+            }
+            if asker.backend.program().is_some() {
                 self.discord_rows(at, asker, &mut lead);
             }
             if asker.acts() {
@@ -1330,7 +1345,15 @@ impl State {
                 if ran.exit_code != 0 {
                     return Err(backends::failed(backend, ran.exit_code, &ran.errors));
                 }
-                levels = models::read_levels(backend, &ran.output);
+                levels = if backend == Backend::OpenCode {
+                    // Without them its models are still listed, and think as
+                    // they do.
+                    let arguments = models::OPENCODE_SETTINGS;
+                    let said = desktop.run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) });
+                    said.map(|said| models::read_levels(backend, &said.output)).unwrap_or_default()
+                } else {
+                    models::read_levels(backend, &ran.output)
+                };
                 models::read_printed(backend, &ran.output)
             }
             Listing::Asked { url, headers } => {
@@ -2160,6 +2183,8 @@ impl State {
             automations: &automations,
         });
         let act = how.act;
+        let levels = self.levels_of(backend, &job.asker.model);
+        let number = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
         let mut system = context::instructions(how, &self.options.text("about"));
         if act && job.asker.t3.unwrap_or(self.old_t3) {
             system.push_str(context::T3_CODE);
@@ -2171,9 +2196,11 @@ impl State {
             web: self.options.on("web"),
             model: job.asker.model.clone(),
             act,
-            effort: backends::fit(job.asker.effort, &self.levels_of(backend, &job.asker.model)),
+            // OpenCode refuses a level its model does not have.
+            effort: if backend == Backend::OpenCode && levels.is_empty() { "" } else { backends::fit(job.asker.effort, &levels) },
             servers: self.servers_kept(&job.asker, how.discord != Discord::Nothing)?,
-            number: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
+            number,
+            session: format!("ses_protonncord{}x{number}", now_ms()),
             discord: None,
         };
         Ok((prompt, my_name))
@@ -2228,12 +2255,14 @@ impl State {
         }
         let desktop = self.host.desktop().map_err(|_| "Allow Programs first".to_owned())?;
         let arguments: Vec<&str> = run.arguments.iter().map(String::as_str).collect();
+        let mut environment = run.environment.clone();
+        environment.extend(run.settings.as_ref().map(|(name, file)| (*name, file.as_str())));
         let run_for = |timeout| {
             desktop.run(&Run {
                 input: &run.input,
                 timeout,
                 max_output: 8 << 20,
-                environment: &run.environment,
+                environment: &environment,
                 output_file: output_file.unwrap_or_default(),
                 ..Run::new(program, &arguments)
             })
@@ -2255,14 +2284,18 @@ impl State {
                 }
             }
         }
-        let ran = ran.map_err(|status| run_failed(backend, program, status))?;
-        // Nor in the tool's own history, for one that keeps each.
-        if let Some(conversation) = backends::kept_conversation(backend, &ran.output) {
-            let forgot = desktop.run(&Run { timeout: LIST_TIME, ..Run::new(program, &["conversations", "clean", "--yes", &conversation]) });
+        // Nor in the tool's own history, for one that keeps each, also when
+        // it ran out of time.
+        let printed = ran.as_ref().map(|ran| ran.output.as_slice()).unwrap_or_default();
+        let forgetting = if matches!(ran, Err(NOT_FOUND | DENIED)) { None } else { backends::forgetting(backend, &prompt.session, printed) };
+        if let Some(arguments) = forgetting {
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            let forgot = desktop.run(&Run { timeout: LIST_TIME, ..Run::new(program, &arguments) });
             if !forgot.is_ok_and(|forgot| forgot.exit_code == 0) {
                 self.host.log(LogLevel::WARN, &format!("{} kept the question, and it could not be deleted", backend.name()));
             }
         }
+        let ran = ran.map_err(|status| run_failed(backend, program, status))?;
         backends::read_tool(backend, ran.exit_code, &ran.output, &ran.errors)
     }
 }
@@ -2372,7 +2405,7 @@ export_plugin! {
     type: Agents,
     id: "protonncord.agents",
     name: "Agents",
-    version: "0.5.2",
+    version: "0.5.3",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "features", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 
@@ -2430,8 +2463,8 @@ mod tests {
         assert!(!is_recent(Some(11), 10, LISTED_FOR), "the clock was put back");
         assert!(!is_recent(None, 10, LISTED_FOR), "never");
         assert_eq!(asker_row("about"), None);
-        assert_eq!(backend_row("key.4", "key."), Some(Backend::Anthropic));
-        assert_eq!(backend_row("forget.8", "forget."), Some(Backend::Gemini));
+        assert_eq!(backend_row("key.5", "key."), Some(Backend::Anthropic));
+        assert_eq!(backend_row("forget.9", "forget."), Some(Backend::Gemini));
         assert_eq!(backend_row("key.99", "key."), None);
         assert_eq!(backend_row("keywords", "key."), None);
         assert_eq!(asker_row("a0.discord"), Some((0, "discord")));

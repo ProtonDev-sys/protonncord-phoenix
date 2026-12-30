@@ -56,6 +56,9 @@ pub fn levels(backend: Backend, model: &str, listed: Option<&[&'static str]>) ->
         // each of its levels.
         Backend::Codex | Backend::AntigravityCli => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
         Backend::GrokCli | Backend::Xai => Vec::new(),
+        // The variants set up for a model in OpenCode: a run that names one
+        // it does not have fails, so none is made up.
+        Backend::OpenCode => listed.unwrap_or_default(),
         Backend::Anthropic => {
             let fifth = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"];
             if fifth.iter().any(|family| model.starts_with(family)) || ["claude-opus-4-7", "claude-opus-4-8"].iter().any(|family| model.starts_with(family)) {
@@ -111,6 +114,7 @@ pub const NAMES: &[&str] = &[
     "Codex",
     "Grok CLI",
     "Antigravity CLI",
+    "OpenCode",
     "Anthropic API",
     "OpenAI API",
     "xAI API",
@@ -124,6 +128,7 @@ pub enum Backend {
     Codex,
     GrokCli,
     AntigravityCli,
+    OpenCode,
     Anthropic,
     OpenAi,
     Xai,
@@ -137,11 +142,12 @@ impl Backend {
             Some(1) => Self::Codex,
             Some(2) => Self::GrokCli,
             Some(3) => Self::AntigravityCli,
-            Some(4) => Self::Anthropic,
-            Some(5) => Self::OpenAi,
-            Some(6) => Self::Xai,
-            Some(7) => Self::OpenRouter,
-            Some(8) => Self::Gemini,
+            Some(4) => Self::OpenCode,
+            Some(5) => Self::Anthropic,
+            Some(6) => Self::OpenAi,
+            Some(7) => Self::Xai,
+            Some(8) => Self::OpenRouter,
+            Some(9) => Self::Gemini,
             _ => Self::ClaudeCode,
         }
     }
@@ -157,8 +163,16 @@ impl Backend {
             Self::Codex => Some("codex"),
             Self::GrokCli => Some("grok"),
             Self::AntigravityCli => Some("agy"),
+            Self::OpenCode => Some("opencode"),
             _ => None,
         }
+    }
+
+    /// Whether it can be let act: a tool on this PC that reviews each of its
+    /// own steps. OpenCode has no such review, only a switch that approves
+    /// everything, so whoever steered it from the chat would have a shell.
+    pub fn may_act(self) -> bool {
+        self.program().is_some() && self != Self::OpenCode
     }
 
     /// Whether it is shown the pictures in the message asked about. The
@@ -205,6 +219,9 @@ pub struct Kept {
     /// Whether it has the user's MCP servers at all: the Antigravity CLI's
     /// are left out of its agent unless one is chosen.
     pub servers: bool,
+    /// The user's servers to switch off by name, for OpenCode, which starts
+    /// every one it is set up with even where none of its tools is allowed.
+    pub off: Vec<String>,
 }
 
 /// A picture in the message replied to.
@@ -257,6 +274,9 @@ pub struct Prompt {
     /// A number of this question's own, in the names of the files written
     /// for it: two asked at once keep theirs apart.
     pub number: u32,
+    /// The name of the session a tool keeps of this question, for one that
+    /// takes a name: it is deleted by it, however the run ends.
+    pub session: String,
     /// The Discord tools it is given, for a tool on this PC.
     pub discord: Option<DiscordTools>,
 }
@@ -333,6 +353,21 @@ fn toml_text(text: &str) -> String {
 fn yaml_text(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''").replace(['\n', '\r'], " "))
 }
+
+/// The Discord tools' server's name to OpenCode, which names a tool
+/// `<server>_<tool>` and allows them by a pattern: `protonncord_*` would also
+/// let in the user's own `protonncord_discord` server.
+const OPENCODE_SERVER: &str = "protonncord-agents";
+/// The agent OpenCode is run as, made in the run's own settings.
+const OPENCODE_AGENT: &str = "protonncord-answer";
+/// The variables that keep OpenCode from settings and instructions in the
+/// folders above the one it runs in and from Claude Code's, and from
+/// updating itself in the middle of an answer.
+pub const OPENCODE_ALONE: &[(&str, &str)] = &[
+    ("OPENCODE_CONFIG_PROJECT_DISABLE", "true"),
+    ("OPENCODE_DISABLE_CLAUDE_CODE", "true"),
+    ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
+];
 
 /// An empty git repository, as the files and folders (named with a `/` at
 /// the end) in its `.git`.
@@ -560,6 +595,9 @@ pub fn read_answer(backend: Backend, status: u32, body: &[u8]) -> Answer {
 pub struct ToolRun {
     pub arguments: Vec<String>,
     pub environment: Vec<(&'static str, &'static str)>,
+    /// A variable that names one of the files, for a tool told of its
+    /// settings that way.
+    pub settings: Option<(&'static str, String)>,
     pub input: Vec<u8>,
     /// Written in the plugin's data folder for the run, by name; a name
     /// with a `/` at the end is an empty folder.
@@ -627,6 +665,45 @@ inheritMcp: {}\n{servers}---\n# Answer\n{}{}\n",
         prompt.system,
         agy_note(prompt)
     )
+}
+
+/// The settings OpenCode is run with, over the user's own, which hold the
+/// providers and models: an agent with the instructions, every tool refused
+/// but a web search and the Discord tools, and the user's MCP servers off.
+/// Its rules come after the user's, and the last that fits decides.
+fn opencode_settings(prompt: &Prompt) -> String {
+    let rule = |action: &str, effect: &str| json!({"action": action, "resource": "*", "effect": effect});
+    let mut rules = vec![rule("*", "deny")];
+    if prompt.web {
+        rules.push(rule("websearch", "allow"));
+    }
+    // One switched off is still a whole entry: it takes the place of the
+    // user's, and nothing of theirs is left in it.
+    let mut servers: serde_json::Map<String, Value> =
+        prompt.servers.off.iter().map(|name| (name.clone(), json!({"type": "local", "command": ["none"], "disabled": true}))).collect();
+    if let Some(discord) = &prompt.discord {
+        rules.push(rule(&format!("{OPENCODE_SERVER}_*"), "allow"));
+        let environment: serde_json::Map<String, Value> =
+            discord.environment().into_iter().map(|(name, value)| (name.to_owned(), json!(value))).collect();
+        // Its tools as they are, not reached through code the model writes,
+        // which is a tool of its own.
+        servers.insert(
+            OPENCODE_SERVER.to_owned(),
+            json!({"type": "local", "command": [discord.program], "environment": environment, "codemode": false}),
+        );
+    }
+    json!({
+        "snapshots": false,
+        "permissions": rules,
+        "agents": {OPENCODE_AGENT: {
+            "description": "Writes one Discord message for the user.",
+            "mode": "primary",
+            "system": format!("{}\n\nThis is not a coding task. {}", prompt.system, what_works(prompt)),
+            "permissions": rules,
+        }},
+        "mcp": {"servers": servers},
+    })
+    .to_string()
 }
 
 /// The variables that keep the Grok CLI from what the user set up for
@@ -712,6 +789,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             ToolRun {
                 arguments,
                 environment: Vec::new(),
+                settings: None,
                 input: claude_input(prompt),
                 files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
             }
@@ -747,6 +825,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             ToolRun {
                 arguments,
                 environment: Vec::new(),
+                settings: None,
                 input: claude_input(prompt),
                 files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
             }
@@ -790,7 +869,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 files.push((name, image.bytes.clone()));
             }
             arguments.push("-".to_owned());
-            ToolRun { arguments, environment: Vec::new(), input: defused(&prompt.whole()).into_bytes(), files }
+            ToolRun { arguments, environment: Vec::new(), settings: None, input: defused(&prompt.whole()).into_bytes(), files }
         }
         Backend::GrokCli => {
             let mut environment = GROK_ALONE.to_vec();
@@ -831,7 +910,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             arguments.extend(["--prompt-file".to_owned(), name.clone()]);
             let mut blocks = vec![json!({"type": "text", "text": defused(&format!("{}{}", prompt.whole(), grok_note(prompt)))})];
             blocks.extend(prompt.images.iter().map(|image| json!({"type": "image", "mimeType": image.media_type, "data": image.base64()})));
-            ToolRun { arguments, environment, input: Vec::new(), files: vec![(name, Value::Array(blocks).to_string().into_bytes())] }
+            ToolRun { arguments, environment, settings: None, input: Vec::new(), files: vec![(name, Value::Array(blocks).to_string().into_bytes())] }
         }
         Backend::AntigravityCli => {
             let (agent, file) = agy_agent(prompt.number);
@@ -865,8 +944,36 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             ToolRun {
                 arguments,
                 environment: Vec::new(),
+                settings: None,
                 input: format!("{line}\n").into_bytes(),
                 files: vec![(file, agy_agent_file(prompt, &agent).into_bytes())],
+            }
+        }
+        // With a server of its own, since the one it keeps running has the
+        // user's settings and not these. Its command line may go through a
+        // batch file, which takes no quotes: its settings are a file.
+        Backend::OpenCode => {
+            let settings = format!("opencode-{}.json", prompt.number);
+            let mut arguments = owned(&["run", "--standalone", "--format", "json", "--title", "Discord answer", "--agent", OPENCODE_AGENT]);
+            if !prompt.session.is_empty() {
+                arguments.extend(["--session".to_owned(), prompt.session.clone()]);
+            }
+            if !prompt.model.is_empty() {
+                let level = if prompt.effort.is_empty() { String::new() } else { format!("#{}", prompt.effort) };
+                arguments.extend(["--model".to_owned(), format!("{}{level}", prompt.model)]);
+            }
+            let mut files = vec![(settings.clone(), opencode_settings(prompt).into_bytes())];
+            for (index, image) in prompt.images.iter().enumerate() {
+                let name = image.file_name(prompt.number, index + 1);
+                arguments.extend(["--file".to_owned(), name.clone()]);
+                files.push((name, image.bytes.clone()));
+            }
+            ToolRun {
+                arguments,
+                environment: OPENCODE_ALONE.to_vec(),
+                settings: Some(("OPENCODE_CONFIG", settings)),
+                input: defused(&prompt.text).into_bytes(),
+                files,
             }
         }
         _ => return None,
@@ -1060,9 +1167,42 @@ fn codex_answer(output: &str) -> Result<String, String> {
     }
 }
 
-/// The conversation the Antigravity CLI kept of a run, to delete: it keeps
-/// every one, and has no switch not to.
-pub fn kept_conversation(backend: Backend, output: &[u8]) -> Option<String> {
+/// OpenCode's answer, from the events it printed, one a line: what it wrote
+/// after its last tool call. A failure is an event too.
+fn opencode_answer(output: &str) -> Result<String, String> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    if let Some(failed) = events.iter().rfind(|event| event["type"] == "error") {
+        let why = failed["error"]["message"].as_str().unwrap_or("it ended with an error");
+        return Err(why.chars().take(200).collect());
+    }
+    let last_tool = events.iter().rposition(|event| event["type"] == "tool_use");
+    let said: Vec<&str> = events[last_tool.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|event| event["type"] == "text")
+        .filter_map(|event| event["part"]["text"].as_str())
+        .collect();
+    let said = said.join("\n");
+    Ok(said.trim().to_owned())
+}
+
+/// The arguments that delete what a tool kept of a question, for the ones
+/// that keep every one and have no switch not to: OpenCode's session, by the
+/// name it was given, and the Antigravity CLI's conversation, by the one in
+/// what it printed.
+pub fn forgetting(backend: Backend, session: &str, output: &[u8]) -> Option<Vec<String>> {
+    let arguments: Vec<&str> = match backend {
+        Backend::OpenCode if !session.is_empty() => vec!["session", "delete", session, "--standalone"],
+        Backend::AntigravityCli => {
+            let conversation = kept_conversation(backend, output)?;
+            return Some(["conversations", "clean", "--yes", &conversation].map(str::to_owned).to_vec());
+        }
+        _ => return None,
+    };
+    Some(arguments.into_iter().map(str::to_owned).collect())
+}
+
+/// The conversation the Antigravity CLI kept of a run.
+fn kept_conversation(backend: Backend, output: &[u8]) -> Option<String> {
     if backend != Backend::AntigravityCli {
         return None;
     }
@@ -1128,6 +1268,7 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
         },
         Backend::AntigravityCli => agy_answer(&output).map_err(|why| format!("Antigravity CLI: {why}"))?,
         Backend::Codex => codex_answer(&output).map_err(|why| format!("Codex: {why}"))?,
+        Backend::OpenCode => opencode_answer(&output).map_err(|why| format!("OpenCode: {why}"))?,
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -1155,6 +1296,7 @@ mod tests {
             effort: "low",
             servers: Kept::default(),
             number: 7,
+            session: "ses_protonncord7".into(),
             discord: None,
         }
     }
@@ -1338,7 +1480,7 @@ mod tests {
 
     #[test]
     fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
-        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new(), servers: false };
+        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new(), ..Kept::default() };
         let acting = |backend, web| tool_run(backend, &Prompt { act: true, servers: servers.clone(), ..prompt(web) }).unwrap();
         let claude = acting(Backend::ClaudeCode, false);
         let joined = claude.arguments.join(" ");
@@ -1354,14 +1496,14 @@ mod tests {
         let codex = acting(Backend::Codex, true).arguments.join(" ");
         assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable shell_tool"));
         // The Grok CLI keeps its tools, and its MCP servers as it was told.
-        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new(), servers: false };
+        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new(), ..Kept::default() };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: kept, ..prompt(false) }).unwrap();
         let joined = grok.arguments.join(" ");
         assert!(joined.contains("--permission-mode auto --output-format stream-json --deny mcp__other --disable-web-search"));
         assert!(!grok.arguments.contains(&"--tools".to_owned()) && !grok.arguments.contains(&"--no-subagents".to_owned()));
         assert_eq!(grok.environment.len(), 8, "the user's instructions, skills and hooks for other tools stay out");
         assert!(!grok.environment.iter().any(|(name, _)| name.contains("MCPS")));
-        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
+        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec(), ..Kept::default() };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: none, ..prompt(true) }).unwrap();
         assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")) && grok.environment.len() == 10);
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
@@ -1423,7 +1565,7 @@ mod tests {
         // The Grok CLI: run in a folder of its own, whose config names the
         // server; its tools that reach servers are back, the user's own
         // servers kept out by name.
-        let kept = Kept { arguments: vec!["--deny".into(), "mcp__mine".into()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
+        let kept = Kept { arguments: vec!["--deny".into(), "mcp__mine".into()], environment: GROK_NO_SERVERS.to_vec(), ..Kept::default() };
         let grok = tool_run(Backend::GrokCli, &Prompt { discord: Some(discord()), servers: kept, ..prompt(true) }).unwrap();
         let (_, config) = grok.files.iter().find(|(name, _)| name == "grok-2/.grok/config.toml").unwrap();
         let config = String::from_utf8(config.clone()).unwrap();
@@ -1457,7 +1599,7 @@ mod tests {
         )), "{agent}");
         assert!(agent.contains("The only tools that work here are the Discord tools"));
         // Beside the rules that keep it from the user's other servers.
-        let denied = Kept { arguments: vec!["--settings".into(), r#"{"permissions":{"deny":["mcp(x/*)"]}}"#.into()], environment: Vec::new(), servers: true };
+        let denied = Kept { arguments: vec!["--settings".into(), r#"{"permissions":{"deny":["mcp(x/*)"]}}"#.into()], environment: Vec::new(), servers: true, ..Kept::default() };
         let agy = tool_run(Backend::AntigravityCli, &Prompt { act: true, servers: denied, discord: Some(discord()), ..prompt(false) }).unwrap();
         let at = agy.arguments.iter().position(|argument| argument == "--settings").unwrap();
         let settings: Value = serde_json::from_str(&agy.arguments[at + 1]).unwrap();
@@ -1570,7 +1712,7 @@ mod tests {
         // One that acts has a shell and a reader, in auto mode, and the
         // servers only when one is chosen.
         asked.act = true;
-        asked.servers = Kept { arguments: vec!["--settings".into(), "{}".into()], environment: Vec::new(), servers: true };
+        asked.servers = Kept { arguments: vec!["--settings".into(), "{}".into()], environment: Vec::new(), servers: true, ..Kept::default() };
         let acting = tool_run(Backend::AntigravityCli, &asked).unwrap();
         assert!(acting.arguments.windows(2).any(|pair| pair == ["--print-timeout", "1780s"]));
         assert!(acting.arguments.windows(2).any(|pair| pair == ["--mode", "auto"]));
@@ -1578,6 +1720,131 @@ mod tests {
         let agent = String::from_utf8_lossy(&acting.files[0].1).into_owned();
         assert!(agent.contains("tools: [run_command, command_status, view_file, search_web, read_url_content]"), "{agent}");
         assert!(agent.contains("inheritMcp: true"));
+    }
+
+    #[test]
+    fn opencode_is_left_a_search_and_the_discord_tools_and_none_of_the_users_servers() {
+        let servers = Kept { off: vec!["probe".into(), "protonncord_discord".into()], ..Kept::default() };
+        let asked = Prompt {
+            text: "who is @me".into(),
+            model: "coral/deepseek-v4.1-flash-abliterated-value".into(),
+            servers,
+            discord: Some(discord()),
+            ..prompt(true)
+        };
+        let run = tool_run(Backend::OpenCode, &asked).unwrap();
+        let joined = run.arguments.join(" ");
+        assert!(joined.starts_with("run --standalone --format json"), "{joined}");
+        assert!(joined.contains("--session ses_protonncord7 --model coral/deepseek-v4.1-flash-abliterated-value#low --file image-7-1.png"), "{joined}");
+        assert!(!joined.contains("--auto") && !joined.contains("who is") && !joined.contains(&discord().secret));
+        // It is started through a batch file, which takes none of these.
+        let settings = run.settings.clone().unwrap();
+        assert!(!run.arguments.iter().any(|argument| argument.contains(['"', '%', '!', '^', '&', '|', '<', '>', '(', ')'])));
+        assert_eq!(settings, ("OPENCODE_CONFIG", "opencode-7.json".to_owned()));
+        // The host sets only a program's own variables.
+        assert!(run.environment.iter().all(|(name, _)| name.starts_with("OPENCODE_")));
+        assert_eq!(run.input, "who is \u{ff20}me".as_bytes());
+        assert!(!stays("opencode-7.json"), "the secret goes with the run");
+
+        let (_, written) = run.files.iter().find(|(name, _)| *name == settings.1).unwrap();
+        let written: Value = serde_json::from_slice(written).unwrap();
+        let agent = &written["agents"][OPENCODE_AGENT];
+        assert!(agent["system"].as_str().unwrap().starts_with("Be short.\n\nThis is not a coding task. The tools that work here are web search and"));
+        // Everything is refused first, and what is let in is named after.
+        let rule = |action: &str, effect: &str| json!({"action": action, "resource": "*", "effect": effect});
+        assert_eq!(agent["permissions"], json!([rule("*", "deny"), rule("websearch", "allow"), rule("protonncord-agents_*", "allow")]));
+        assert_eq!(written["permissions"], agent["permissions"]);
+        let servers = &written["mcp"]["servers"];
+        assert!(servers["probe"]["disabled"] == true && servers["protonncord_discord"]["disabled"] == true);
+        assert_eq!(servers[OPENCODE_SERVER]["command"], json!([discord().program]));
+        assert_eq!(servers[OPENCODE_SERVER]["environment"]["PROTONNCORD_DISCORD_MCP_SECRET"], discord().secret);
+
+        // Its usual model, one with no levels, and nothing allowed at all.
+        let bare = tool_run(Backend::OpenCode, &prompt(false)).unwrap();
+        assert!(!bare.arguments.contains(&"--model".to_owned()));
+        let written: Value = serde_json::from_slice(&bare.files[0].1).unwrap();
+        assert_eq!(written["permissions"], json!([rule("*", "deny")]));
+        let plain = tool_run(Backend::OpenCode, &Prompt { effort: "", model: "opencode/big-pickle".into(), ..prompt(false) }).unwrap();
+        assert!(plain.arguments.windows(2).any(|pair| pair == ["--model", "opencode/big-pickle"]));
+        assert!(tool_run(Backend::OpenCode, &Prompt { model: "a/b --auto".into(), ..prompt(false) }).is_none());
+
+        assert!(!Backend::OpenCode.may_act() && Backend::ClaudeCode.may_act() && !Backend::OpenAi.may_act());
+        assert!(levels(Backend::OpenCode, "a/b", None).is_empty());
+        assert_eq!(levels(Backend::OpenCode, "a/b", Some(&["max", "none"])), ["none", "max"]);
+    }
+
+    #[test]
+    fn opencodes_answer_is_what_it_wrote_after_its_last_tool() {
+        let text = |text: &str| format!("{}\n", json!({"type": "text", "sessionID": "ses_1", "part": {"type": "text", "text": text}}));
+        let tool = format!("{}\n", json!({"type": "tool_use", "part": {"tool": "websearch", "state": {"status": "completed"}}}));
+        let read = |code, printed: String| read_tool(Backend::OpenCode, code, printed.as_bytes(), b"");
+        assert_eq!(read(0, format!("{}{tool}{}", text("let me look"), text("mail a\u{ff20}b.c"))), Ok("mail a@b.c".into()));
+        assert_eq!(read(0, format!("{}{tool}", text("let me look"))), Err("OpenCode: it ended with code 0".into()));
+        let failed = json!({"type": "error", "error": {"type": "provider.no-route", "message": "Model unavailable: coral/nope"}});
+        assert_eq!(read(1, format!("{failed}\n")), Err("OpenCode: Model unavailable: coral/nope".into()));
+
+        // The session goes by its name, whatever was printed.
+        assert_eq!(forgetting(Backend::OpenCode, "ses_x", b"").unwrap(), ["session", "delete", "ses_x", "--standalone"]);
+        assert_eq!(forgetting(Backend::ClaudeCode, "ses_x", b""), None);
+        let agy = forgetting(Backend::AntigravityCli, "ses_x", b"{\"event\":\"init\",\"conversation_id\":\"929bb617-5d28\"}\n").unwrap();
+        assert_eq!(agy, ["conversations", "clean", "--yes", "929bb617-5d28"]);
+    }
+
+    /// Asks the OpenCode on this PC, run as the plugin runs it, with the
+    /// model `AGENTS_OPENCODE_MODEL` names (`provider/model`, a level after
+    /// a `#`), and deletes the session.
+    #[test]
+    #[ignore = "asks a model, with the OpenCode signed in on this PC"]
+    fn the_opencode_on_this_pc_answers() {
+        let named = std::env::var("AGENTS_OPENCODE_MODEL").unwrap();
+        let (model, effort) = named.split_once('#').unwrap_or((&named, ""));
+        let folder = std::env::temp_dir().join(format!("agents-opencode-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .flat_map(|path| ["exe", "cmd"].map(|kind| path.join(format!("opencode.{kind}"))))
+            .find(|file| file.is_file())
+            .unwrap();
+        let start = |arguments: &[String], more: Option<&(&str, String)>, input: &[u8]| {
+            use std::io::Write as _;
+            let mut command = std::process::Command::new(&program);
+            command.args(arguments).envs(OPENCODE_ALONE.iter().copied()).current_dir(&folder);
+            command.envs(more.map(|(name, value)| (*name, value.as_str())));
+            let piped = std::process::Stdio::piped;
+            let mut child = command.stdin(piped()).stdout(piped()).stderr(piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let owned = |list: &[&str]| list.iter().map(|&argument| argument.to_owned()).collect::<Vec<_>>();
+        let said = start(&owned(crate::models::OPENCODE_SETTINGS), None, b"").stdout;
+        let off = crate::servers::read_listed(Backend::OpenCode, &said);
+        println!("servers off: {off:?}");
+        println!("levels: {:?}", crate::models::read_levels(Backend::OpenCode, &said).get(model));
+        let listed = start(&owned(&["models", "--standalone"]), None, b"").stdout;
+        let models = crate::models::read_printed(Backend::OpenCode, &listed);
+        assert!(models.iter().any(|listed| listed == model), "{model} is not among {models:?}");
+        let how = crate::context::How { limit: 280, act: false, private: false, automated: false, discord: crate::askers::Discord::Nothing };
+        let asked = Prompt {
+            system: crate::context::instructions(how, ""),
+            text: "The user's request: which yellow fruit do monkeys love, one word".into(),
+            images: Vec::new(),
+            model: model.to_owned(),
+            effort: level(effort).unwrap_or(""),
+            servers: Kept { off, ..Kept::default() },
+            session: format!("ses_protonncordtest{}", std::process::id()),
+            ..prompt(true)
+        };
+        let run = tool_run(Backend::OpenCode, &asked).unwrap();
+        for (name, bytes) in &run.files {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+        let ran = start(&run.arguments, run.settings.as_ref(), &run.input);
+        let forgot = start(&forgetting(Backend::OpenCode, &asked.session, &ran.stdout).unwrap(), None, b"");
+        let _ = std::fs::remove_dir_all(&folder);
+        let answer = read_tool(Backend::OpenCode, ran.status.code().unwrap_or(-1), &ran.stdout, &ran.stderr).unwrap();
+        println!("answer: {answer}");
+        let message = crate::context::delivery(&answer, how).message.unwrap();
+        assert!(message.to_lowercase().contains("banana"), "{message}");
+        assert!(forgot.status.success(), "its session is deleted");
     }
 
     /// One step of the Antigravity CLI's, as a line.

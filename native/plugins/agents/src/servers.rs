@@ -49,6 +49,9 @@ pub fn listing(backend: Backend) -> Option<&'static [&'static str]> {
         Backend::Codex => Some(&["--disable", "plugins", "--disable", "apps", "mcp", "list", "--json"]),
         Backend::GrokCli => Some(&["inspect", "--json"]),
         Backend::AntigravityCli => Some(&["mcp", "list"]),
+        // Its own list of servers comes back empty from a server just
+        // started; its settings have them.
+        Backend::OpenCode => Some(crate::models::OPENCODE_SETTINGS),
         _ => None,
     }
 }
@@ -75,6 +78,11 @@ pub fn read_listed(backend: Backend, output: &[u8]) -> Vec<String> {
                 let (name, _, status) = (columns.next()?, columns.next()?, columns.next()?);
                 (name != "NAME" && status == "enabled").then(|| name.to_owned())
             })
+            .collect(),
+        Backend::OpenCode => crate::models::opencode_documents(output)
+            .iter()
+            .filter_map(|document| document["mcp"]["servers"].as_object())
+            .flat_map(|servers| servers.keys().cloned())
             .collect(),
         _ => text
             .lines()
@@ -134,7 +142,7 @@ pub fn kept(backend: Backend, listed: &[String], chosen: &[String]) -> Result<Ke
         }
         Backend::GrokCli if chosen.is_empty() => {
             let arguments = vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()];
-            return Ok(Kept { arguments, environment: GROK_NO_SERVERS.to_vec(), servers: false });
+            return Ok(Kept { arguments, environment: GROK_NO_SERVERS.to_vec(), ..Kept::default() });
         }
         Backend::GrokCli => {
             // A rule that refuses every tool of a server, by its name as
@@ -164,11 +172,11 @@ pub fn kept(backend: Backend, listed: &[String], chosen: &[String]) -> Result<Ke
             if !denied.is_empty() {
                 arguments.extend(["--settings".to_owned(), json!({"permissions": {"deny": denied}}).to_string()]);
             }
-            return Ok(Kept { arguments, environment: Vec::new(), servers: true });
+            return Ok(Kept { arguments, servers: true, ..Kept::default() });
         }
         _ => Vec::new(),
     };
-    Ok(Kept { arguments, environment: Vec::new(), servers: false })
+    Ok(Kept { arguments, ..Kept::default() })
 }
 
 #[cfg(test)]

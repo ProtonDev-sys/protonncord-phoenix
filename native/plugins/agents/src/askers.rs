@@ -160,9 +160,10 @@ impl Asker {
         })
     }
 
-    /// Whether it may act: only a tool on this PC can.
+    /// Whether it may act: only a tool on this PC that reviews its steps can.
+    /// The switch is kept for when the keyword is given one again.
     pub fn acts(&self) -> bool {
-        self.act && self.backend.program().is_some()
+        self.act && self.backend.may_act()
     }
 }
 
@@ -406,6 +407,7 @@ mod tests {
         assert_eq!(keyword("  @my,\n  bot  "), "@my bot");
         assert!(Asker { act: true, ..Asker::new("@x", Backend::ClaudeCode) }.acts());
         assert!(!Asker { act: true, ..Asker::new("@x", Backend::Anthropic) }.acts(), "an API has no tools here");
+        assert!(!Asker { act: true, ..Asker::new("@x", Backend::OpenCode) }.acts(), "nothing reviews OpenCode's steps");
     }
 
     #[test]
