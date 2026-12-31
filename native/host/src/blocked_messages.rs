@@ -378,6 +378,34 @@ fn fn_size(image: &Image, function: usize) -> Option<usize> {
         .map(|(start, end)| end - start)
 }
 
+/// Whether `function` is as long as `TimelineSelector::tick` and tests the
+/// force flag it is given in `r8b` (either directly or after copying
+/// `r8d`/`r8b` into a callee-saved register like `ebx`).
+fn is_tick(image: &Image, function: usize) -> bool {
+    if fn_size(image, function).is_none_or(|sz| !(120..450).contains(&sz)) {
+        return false;
+    }
+    let Some(body) = code::function(image, function) else { return false };
+    let mut force_regs = vec![Register::R8];
+    for ins in body.iter().take(24) {
+        if ins.op_count() != 2 || ins.op0_kind() != OpKind::Register || ins.op1_kind() != OpKind::Register {
+            continue;
+        }
+        if ins.mnemonic() == Mnemonic::Mov
+            && matches!(ins.op1_register(), Register::R8L | Register::R8D | Register::R8)
+        {
+            force_regs.push(ins.op0_register().full_register());
+        } else if ins.mnemonic() == Mnemonic::Test
+            && ins.op0_register() == ins.op1_register()
+            && ins.op0_register().size() == 1
+            && force_regs.contains(&ins.op0_register().full_register())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether `function` contains a memory operand with displacement `disp`.
 fn uses_disp(body: &[Instruction], disp: u64) -> bool {
     body.iter().any(|ins| {
@@ -1124,22 +1152,20 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     let timeline_tick = build_timeline.clone().and_then(|build_fn| {
         let diff_fn = unique(caller_functions(image, build_fn), "TimelineSelector::diff")?;
         let mut ticks = Vec::new();
-        let mut ticks_of = |poll: usize, sizes: std::ops::Range<usize>| {
-            if fn_size(image, poll).is_some_and(|sz| sizes.contains(&sz)) {
-                for tick in caller_functions(image, poll) {
-                    if fn_size(image, tick).is_some_and(|sz| (120..450).contains(&sz)) {
-                        ticks.push(tick);
-                    }
-                }
+        let mut ticks_of = |poll: usize| {
+            if fn_size(image, poll).is_some_and(|sz| (150..1000).contains(&sz)) {
+                ticks.extend(caller_functions(image, poll).into_iter().filter(|&tick| is_tick(image, tick)));
             }
         };
         // `tick` -> `poll` -> a small wrapper -> `diff`; from 2.0.101652
-        // the wrapper is inlined into `poll`, which grows with it.
+        // the wrapper is inlined into `poll`. How long `poll` is does not
+        // tell the two apart (it is 501 bytes with it in 2.0.102170 and 484
+        // in 2.0.102306); that a tick tests its force flag does.
         for wrapper in caller_functions(image, diff_fn) {
             for poll in caller_functions(image, wrapper) {
-                ticks_of(poll, 150..500);
+                ticks_of(poll);
             }
-            ticks_of(wrapper, 500..1000);
+            ticks_of(wrapper);
         }
         unique(ticks, "TimelineSelector::tick")
     });
@@ -1493,10 +1519,11 @@ impl Plan {
 
 /// The step `build_timeline_items` takes for each message to decide whether
 /// it starts a new group: `fn(&mut state, &Message, day, status: u8, u8, u8)
-/// -> bool`. The timeline calls it with the message (`lea rdx, [arc + 0x10]`)
-/// and its blocked or ignored status (`movzx r9d, byte`); up to 0.1.0.2498
-/// through a wrapper that only adds the sixth argument. The step tests the
-/// status against 1 and 2, and the message's type against 0.
+/// -> bool`. The timeline calls it with the message (`lea rdx, [arc + 0x10]`,
+/// since 2.0.102306 copied from a register that holds it) and its blocked or
+/// ignored status (`movzx r9d, byte`); up to 0.1.0.2498 through a wrapper
+/// that only adds the sixth argument. The step tests the status against 1
+/// and 2, and the message's type against 0.
 fn group_step(image: &Image, build_timeline: usize, layout: MessageLayout) -> Result<usize, String> {
     let is_step = |function: usize| {
         code::function(image, function).is_some_and(|body| {
@@ -1527,14 +1554,7 @@ fn group_step(image: &Image, build_timeline: usize, layout: MessageLayout) -> Re
                 && arg.op1_kind() == OpKind::Memory
                 && arg.memory_size().size() == 1
         });
-        let message = before.iter().any(|arg| {
-            arg.mnemonic() == Mnemonic::Lea
-                && arg.op0_register() == Register::RDX
-                && arg.memory_index() == Register::None
-                && arg.memory_base() != Register::RBP
-                && arg.memory_displacement64() == ARC_INNER_HEADER as u64
-        });
-        if !status || !message {
+        if !status || !given_arc_payload(&body, index) {
             return None;
         }
         let target = ins.near_branch64() as usize;
@@ -1547,6 +1567,25 @@ fn group_step(image: &Image, build_timeline: usize, layout: MessageLayout) -> Re
         }
     });
     unique(steps, "message grouping step")
+}
+
+/// Whether the call at `body[index]` is given, second, the address past the
+/// counts of an arc: `lea rdx, [arc + 0x10]`, or a copy of a register that
+/// was given it so.
+fn given_arc_payload(body: &[Instruction], index: usize) -> bool {
+    let payload = |at: usize| {
+        let lea = &body[at];
+        lea.mnemonic() == Mnemonic::Lea
+            && lea.memory_index() == Register::None
+            && !matches!(lea.memory_base(), Register::RBP | Register::RSP)
+            && lea.memory_displacement64() == ARC_INNER_HEADER as u64
+    };
+    code::last_write(body, index, Register::RDX).is_some_and(|given| {
+        payload(given)
+            || (body[given].mnemonic() == Mnemonic::Mov
+                && body[given].op1_kind() == OpKind::Register
+                && code::last_write(body, given, body[given].op1_register()).is_some_and(payload))
+    })
 }
 
 fn plan_reply(
@@ -1620,35 +1659,8 @@ pub(crate) fn plan(
         return Err("VecDeque::as_slices changed".into());
     }
 
-    // 2. Validate timeline_tick tests `force` passed in r8b (either directly
-    // or after copying `r8d`/`r8b` into a callee-saved register like `ebx`).
-    let tick_body = code::function(image, timeline_tick).ok_or("TimelineSelector::tick missing")?;
-    let mut force_regs = vec![Register::R8];
-    let mut tests_force = false;
-    for ins in tick_body.iter().take(24) {
-        if ins.mnemonic() == Mnemonic::Mov
-            && ins.op_count() == 2
-            && ins.op0_kind() == OpKind::Register
-            && ins.op1_kind() == OpKind::Register
-            && matches!(ins.op1_register(), Register::R8L | Register::R8D | Register::R8)
-        {
-            let dst = ins.op0_register().full_register();
-            if !force_regs.contains(&dst) {
-                force_regs.push(dst);
-            }
-        } else if ins.mnemonic() == Mnemonic::Test
-            && ins.op_count() == 2
-            && ins.op0_kind() == OpKind::Register
-            && ins.op1_kind() == OpKind::Register
-            && ins.op0_register() == ins.op1_register()
-            && ins.op0_register().size() == 1
-            && force_regs.contains(&ins.op0_register().full_register())
-        {
-            tests_force = true;
-            break;
-        }
-    }
-    if !tests_force {
+    // 2. Validate timeline_tick is given its force flag as the detour gives it.
+    if !is_tick(image, timeline_tick) {
         return Err("TimelineSelector::tick ABI changed".into());
     }
 
