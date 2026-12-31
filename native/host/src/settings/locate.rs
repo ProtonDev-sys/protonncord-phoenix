@@ -1632,10 +1632,10 @@ pub(crate) fn gpui_at(
         .map(|instruction| instruction.ip() as usize);
     if let Some(devmode) = devmode
         && section
-        .calls
-        .iter()
-        .find(|call| call.at > devmode)
-        .map(|call| call.target)
+            .calls
+            .iter()
+            .find(|call| call.at > devmode)
+            .map(|call| call.target)
         != Some(switch.new)
     {
         return Err("settings switches use different constructors".into());

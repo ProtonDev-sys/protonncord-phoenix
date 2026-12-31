@@ -3015,7 +3015,9 @@ mod tests {
             }
             assert!(selects.iter().all(|parts| *parts == selects[0]), "{target}: dropdowns {selects:x?}");
             assert!(texts.iter().all(|parts| *parts == texts[0]), "{target}: text fields {texts:x?}");
-            let size = texts[0].1;
+            // The host's own text fields are drawn where Phoenix's are not
+            // found, as on the oldest builds.
+            let Some(&(_, size)) = texts.first() else { continue };
             let mut hints = Vec::new();
             for (anchor, hinted) in HINT_ANCHORS {
                 for row in anchors.functions_loading(anchor) {
