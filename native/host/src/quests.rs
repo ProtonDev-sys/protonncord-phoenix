@@ -95,8 +95,9 @@ enum Home {
     Renderer(usize),
     /// From 2.0.102034 the page is drawn around the quest list by that
     /// wrapper itself (until 2.0.102036), or by a function that returns the
-    /// page's unwrapped `Div` to it (from 2.0.102041), so no function
-    /// returns the page as an element.
+    /// page's unwrapped `Div` to it (from 2.0.102041; in `rax` since a `Div`
+    /// is one pointer, in 2.0.102306), so no function returns the page as an
+    /// element.
     Wrapped(Wrapped),
 }
 
@@ -104,7 +105,8 @@ enum Home {
 /// `wrap(out, &scope, page)`. `wrap` turns the page into an `AnyElement`
 /// in `out` (with the scope that was current while it was drawn). The host
 /// lets it, then swaps that element for the plugin's, still within the
-/// scope, as the renderer's hook did.
+/// scope, as the renderer's hook did. The page is the `Div`'s address, or
+/// in 2.0.102306 the `Div` itself, one pointer: the host only hands it on.
 struct Wrapped {
     /// The `call` of `wrap`.
     call: usize,
@@ -385,14 +387,14 @@ pub(crate) fn find_home(anchors: &settings::Anchors) -> Site {
 }
 
 /// From 2.0.102034: the one function that loads the tabs, does not load the
-/// heading, and calls a function that does. That is Quest Home's page,
-/// calling the quest list.
+/// heading, and calls the quest list, which loads the heading itself or
+/// calls what does (see [`calls_list`]). That is Quest Home's page.
 fn find_page(anchors: &settings::Anchors, headed: &[usize]) -> Site {
     let found: Vec<usize> = anchors
         .functions_loading(HOME_TABS)
         .into_iter()
         .filter(|site| !headed.contains(site))
-        .filter(|&site| calls_list(anchors.image, site, headed))
+        .filter(|&site| calls_list(anchors.image, site, |target| headed.contains(&target)))
         .collect();
     match found[..] {
         [site] => Ok(site),
@@ -400,9 +402,17 @@ fn find_page(anchors: &settings::Anchors, headed: &[usize]) -> Site {
     }
 }
 
-/// Whether `page` calls one of `headed` directly.
-fn calls_list(image: &Image, page: usize, headed: &[usize]) -> bool {
-    code::call_targets(image, page).is_some_and(|targets| targets.iter().any(|target| headed.contains(target)))
+/// Whether `page` calls the quest list: a function that is `headed` (it
+/// loads the heading), or, since 2.0.102306 draws the list's parts in
+/// functions of their own, one that calls such a function.
+fn calls_list(image: &Image, page: usize, headed: impl Fn(usize) -> bool) -> bool {
+    let Some(targets) = code::call_targets(image, page) else { return false };
+    let targets: BTreeSet<usize> = targets.into_iter().collect();
+    targets.iter().any(|&target| headed(target))
+        || targets
+            .iter()
+            .filter_map(|&target| code::call_targets(image, target))
+            .any(|inner| inner.into_iter().any(&headed))
 }
 
 /// The function that wraps Quest Home's page at `page`: the page itself
@@ -427,15 +437,12 @@ fn view_wrapper(image: &Image, page: usize) -> usize {
 }
 
 /// Whether `function` is Quest Home's page: it loads the tabs, does not
-/// load the heading, and calls a function that does (the quest list).
+/// load the heading, and calls the quest list, which does (see
+/// [`calls_list`]).
 fn is_page(image: &Image, function: usize) -> bool {
     code::loads_text(image, function, HOME_TABS).is_some()
         && code::loads_text(image, function, HOME_ANCHOR).is_none()
-        && code::call_targets(image, function).is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|&target| code::loads_text(image, target, HOME_ANCHOR).is_some())
-        })
+        && calls_list(image, function, |target| code::loads_text(image, target, HOME_ANCHOR).is_some())
 }
 
 /// Checks Quest Home's view wrapper at `wrapper` and finds where it wraps
@@ -455,20 +462,23 @@ fn wraps(image: &Image, wrapper: usize) -> Result<(usize, usize), String> {
     let calls = code::calls(&body);
     // The page is built in a slot of the wrapper's frame and handed over by
     // address, with the scope beside it. When the page is a function of its
-    // own, the wrapper calls it once, with that slot for its result.
+    // own, the wrapper calls it once, with that slot for its result, or
+    // (2.0.102306) hands over the `Div` it returns.
     let page = if is_page(image, wrapper) {
         None
     } else {
         let pages: Vec<&code::Call> = calls.iter().filter(|call| is_page(image, call.target)).collect();
-        match pages[..] {
-            [page] if matches!(page.args[0], Value::Frame(..)) => Some(page),
-            _ => return Err(changed()),
-        }
+        let [page] = pages[..] else { return Err(changed()) };
+        Some(page)
     };
+    let given_page = |call: &code::Call| page.is_some_and(|page| hands_over(&body, page, call));
     let mut wraps: Vec<(usize, usize)> = Vec::new();
     let mut checked = BTreeSet::new();
     for call in &calls {
-        if !matches!((call.args[1], call.args[2]), (Value::Frame(..), Value::Frame(..))) || !checked.insert(call.target) {
+        if !matches!(call.args[1], Value::Frame(..))
+            || !(matches!(call.args[2], Value::Frame(..)) || given_page(call))
+            || !checked.insert(call.target)
+        {
             continue;
         }
         if let Some(element) = wrap_element(image, call.target) {
@@ -478,13 +488,27 @@ fn wraps(image: &Image, wrapper: usize) -> Result<(usize, usize), String> {
     let [(call, element)] = wraps[..] else {
         return Err(format!("Quest Home page is wrapped {} times", wraps.len()));
     };
-    if let Some(page) = page {
-        let given = calls.iter().find(|other| other.at == call).map(|other| other.args[2]);
-        if call < page.at || given != Some(page.args[0]) {
-            return Err("Quest Home's wrap is not given the page".into());
-        }
+    if page.is_some() && !calls.iter().any(|other| other.at == call && given_page(other)) {
+        return Err("Quest Home's wrap is not given the page".into());
     }
     Ok((call, element))
+}
+
+/// Whether `call` is given what `page` drew as its third argument: the frame
+/// slot `page` was given for its result, or, where a `Div` is one pointer,
+/// what `page` returned (`mov r8, rax`, with `rax` still `page`'s).
+fn hands_over(body: &[Instruction], page: &code::Call, call: &code::Call) -> bool {
+    if call.at <= page.at {
+        return false;
+    }
+    if matches!(page.args[0], Value::Frame(..)) && call.args[2] == page.args[0] {
+        return true;
+    }
+    let index = |at: usize| body.iter().position(|instruction| instruction.ip() as usize == at);
+    let (Some(drawn), Some(handed)) = (index(page.at), index(call.at)) else { return false };
+    code::last_write(body, handed, Register::R8).is_some_and(|given| {
+        copies(&body[given], Register::RAX) && code::last_write(body, given, Register::RAX) == Some(drawn)
+    })
 }
 
 /// Where `wrap(out, &scope, page)` at `function` puts the page as an
