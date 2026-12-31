@@ -929,6 +929,15 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
+            // To compare what is found with another build's functions.
+            if std::env::var_os("PROTONCORD_LIST_SITES").is_some() {
+                for (name, site) in NAMES.iter().copied().chain(crate::tweaks::names()).zip(&found) {
+                    match site {
+                        Ok(site) => eprintln!("site {target} {name} {:x}", site.wrapping_sub(image.base())),
+                        Err(why) => eprintln!("site {target} {name} - {why}"),
+                    }
+                }
+            }
             // Only the count of characters and the menus are left as they are
             // on an old build.
             let old_count = crate::message_limit::tests::counts_otherwise(path);

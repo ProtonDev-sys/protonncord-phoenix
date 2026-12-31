@@ -565,16 +565,21 @@ fn find_all(image: &Image) -> Result<Vec<usize>, String> {
     let records: Vec<usize> = (0..name_count).map(|index| names + index * RECORD).collect();
     let walkers: BTreeSet<usize> =
         lists.iter().filter_map(|&at| image.function(at).map(|(start, _)| start)).chain([parse_function]).collect();
-    let mut option_required = BTreeSet::new();
-    for (_, at) in image.lea_references(&records) {
+    // It picks the record by name, so it loads most of them. 2.0.102306 also
+    // walks the names' table from its start alone, to tell by a command's
+    // number whether running it only sends text.
+    let mut loaded: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (record, at) in image.lea_references(&records) {
         if let Some((start, _)) = image.function(at)
             && start != builtin_name
             && !walkers.contains(&start)
         {
-            option_required.insert(start);
+            loaded.entry(start).or_default().insert(record);
         }
     }
-    let option_required = match option_required.into_iter().collect::<Vec<_>>()[..] {
+    let option_required: Vec<usize> =
+        loaded.into_iter().filter(|(_, seen)| seen.len() * 2 > name_count).map(|(start, _)| start).collect();
+    let option_required = match option_required[..] {
         [one] => one,
         ref other => return Err(format!("found {} option lookups of built-in commands, not 1", other.len())),
     };
