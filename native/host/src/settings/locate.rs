@@ -50,8 +50,6 @@ const COMMON: &[&[u8]] = &[
     BUTTON_ROWS[0],
     BUTTON_ROWS[1],
     BUTTON_ROWS[2],
-    BUTTON_ROWS[3],
-    BUTTON_ROWS[4],
     BUTTON_RENDER,
     super::native::FIELD_ANCHOR,
     super::native::SELECT_ANCHORS[0].0,
@@ -1264,16 +1262,11 @@ pub(crate) fn find_upload_row(anchors: &Anchors) -> Result<(usize, usize), Strin
 }
 
 /// Secondary buttons of Phoenix's own that a page still lays out in GPUI's
-/// `Div`s: one of the bug report dialog, and the others of the developer tools.
+/// `Div`s: one of the bug report dialog, and two of the developer tools.
 /// Since 2.0.102306 Phoenix's settings pages are made of its own elements
 /// (see [`super::leyline`]), and the debug-log upload row with them.
-const BUTTON_ROWS: [&[u8]; 5] = [
-    b"bug-report-view-diagnostics",
-    b"devtools-generated-test-user-clear",
-    b"devtools-spatial-save",
-    b"devtools-perf-mode-snapshot-clear",
-    b"premium-gift-date-clear",
-];
+const BUTTON_ROWS: [&[u8]; 3] =
+    [b"bug-report-view-diagnostics", b"devtools-generated-test-user-clear", b"premium-gift-date-clear"];
 
 /// A function that builds a secondary button among `Div`s, and where it
 /// loads the button's ID: the debug-log upload row at `upload`, or where
@@ -1767,6 +1760,21 @@ mod tests {
             let section = section_at(&image, sites.section.clone().unwrap()).unwrap();
             let parts = upload_parts(&image, &section, sites.upload_row.clone().unwrap(), sites.upload_id.clone().unwrap());
             eprintln!("{target}: upload {parts:x?}");
+            // Each crate has its own copies of what adds to a `Div`, so
+            // only what is made and what a button is like are compared.
+            let made = |parts: &DivParts| {
+                (
+                    [parts.div_new, parts.flex, parts.flex_col, parts.child, parts.button_new, parts.alloc],
+                    (parts.button_variant, parts.secondary_variant, parts.button_size, parts.on_click),
+                )
+            };
+            let mut found: Vec<_> = rows.iter().map(made).collect();
+            // Its page is one of `El`s since 2.0.102306.
+            match &parts {
+                Ok((parts, _)) => found.push(made(parts)),
+                Err(error) => assert!(rows.len() >= 2, "{target}: {} rows with a button, and {error}", rows.len()),
+            }
+            assert!(found.iter().all(|parts| *parts == found[0]), "{target}: the buttons {found:x?}");
         }
     }
 
@@ -2033,6 +2041,7 @@ mod tests {
             &sites.composer_references,
             &sites.composer_sticker_closure,
             &sites.composer_send_closure,
+            &sites.composer_thread_send,
             &sites.composer_reply_mention,
             &sites.style_debug,
             div,

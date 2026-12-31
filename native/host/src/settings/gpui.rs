@@ -1729,6 +1729,93 @@ fn restart_notice(catalog: &super::Catalog, palette_deferred: bool) -> Option<St
 mod tests {
     use super::*;
 
+    /// The vtables of `div`'s children: a `SmallVec` of two elements, whose
+    /// length, or room once they are elsewhere, is past them.
+    fn children(ui: &Builders, div: &Div) -> Vec<usize> {
+        const ROOM: usize = 2;
+        let word = |at: usize| usize::from_ne_bytes(div.0[at..at + 8].try_into().unwrap());
+        let at = ui.found.div_size - 8 - ROOM * 32;
+        let (first, count) = match word(ui.found.div_size - 8) {
+            count if count <= ROOM => (div.0[at..].as_ptr() as usize, count),
+            _ => (word(at), word(at + 8)),
+        };
+        // SAFETY: that many elements of 32 bytes, each with its vtable third.
+        (0..count).map(|index| unsafe { ((first + index * 32 + 16) as *const usize).read_unaligned() }).collect()
+    }
+
+    /// Phoenix's own builders, run from its image: what a settings page is
+    /// made of, as the pages here put it together.
+    #[test]
+    #[ignore = "changes the mapped Phoenix other tests read; run it alone with --ignored"]
+    fn phoenix_builds_what_a_page_is_made_of() {
+        let newest = crate::windows_builds().into_iter().max_by_key(|path| crate::message_limit::tests::version(path));
+        let Some(path) = newest else { return eprintln!("no Phoenix to run here") };
+        let image = crate::mapped::map(&path);
+        let ui = crate::startup::UiFeatures { messaging: true, translation: false, theme: false };
+        let sites = crate::sites::Sites::find(&image, ui);
+        let plan = crate::settings::plan(&image, &sites).unwrap();
+        let composer = crate::composer::plan(
+            &image,
+            &sites.composer_render,
+            &sites.composer_when_apps,
+            &sites.composer_apps_closure,
+            &sites.composer_references,
+            &sites.composer_sticker_closure,
+            &sites.composer_send_closure,
+            &sites.composer_thread_send,
+            &sites.composer_reply_mention,
+            &sites.style_debug,
+            plan.div_info(),
+        )
+        .unwrap();
+        // SAFETY: nothing runs in the mapped image but the builders called
+        // here, as the pages call them.
+        unsafe {
+            crate::settings::install(&image, plan).unwrap();
+            crate::composer::install(&image, composer).unwrap();
+            crate::mapped::run(&image, || builds(&image));
+        }
+    }
+
+    fn builds(image: &protoncord_hook::Image) {
+        let ui = BUILDERS.get().unwrap();
+        let elements = |what: &str, div: &Div, count: usize| {
+            let children = children(ui, div);
+            assert_eq!(children.len(), count, "{what}");
+            // An element's vtable starts with what drops it, its size and
+            // its alignment, then its methods.
+            for &vtable in &children {
+                let word = |index: usize| image.read_usize(vtable + index * 8).unwrap_or_else(|| panic!("{what}: {vtable:#x}"));
+                assert!(word(0) == 0 || image.is_code(word(0)), "{what}");
+                assert!(word(1) % word(2) == 0 && word(2).is_power_of_two(), "{what}");
+                assert!((3..8).all(|index| image.is_code(word(index))), "{what}");
+            }
+            eprintln!("{what}: {:x?}", children.iter().map(|vtable| vtable - image.base()).collect::<Vec<_>>());
+            children
+        };
+        let action = || Action::TogglePlugin { id: "a-plugin".to_owned() };
+        elements("a column", &ui.column(12.0), 0);
+        let long = "a line of text that is far too long to be kept inside a string, and has to be on the heap";
+        elements("a text in a column", &ui.child(ui.column(0.0), ui.text("A title", long)), 1);
+        let heading = elements("a heading", &ui.heading(ui.column(0.0), "A section"), 1);
+        assert_eq!(elements("two headings", &ui.heading(ui.heading(ui.column(0.0), "A section"), long), 2), [heading[0]; 2]);
+        elements("a switch", &ui.toggle("a-switch", true, action()), 1);
+        elements("a switch's row", &ui.switch("a-switch", "A title", long, false, action()), 2);
+        elements("a button", &ui.child_button(ui.row(8.0), ui.button("a-button", "A label", action())), 1);
+        elements("an icon", &ui.icon("an-icon", "Lock", "A name", action()), 1);
+        let (card, pressable) = ui.pressable(ui.card(), 300.0, "a-card", "A card", action());
+        assert!(pressable);
+        elements("a pressable card", &card, 1);
+        // Past the two a `Div` has room for.
+        let page = (0..5).fold(ui.column(12.0), |page, _| ui.child(ui.heading(page, "A section"), ui.words("A title", "")));
+        elements("a page", &page, 10);
+        let mut page = page;
+        let mut element = AnySlot([0; 32]);
+        // SAFETY: the page is moved into the element.
+        unsafe { (ui.into_any)(element.0.as_mut_ptr().cast(), &raw mut page) };
+        assert!(element.0.iter().any(|&byte| byte != 0));
+    }
+
     #[test]
     fn a_name_is_cut_only_where_it_is_wider_than_its_room() {
         // Ten pixels a letter, and a mark that takes fourteen.

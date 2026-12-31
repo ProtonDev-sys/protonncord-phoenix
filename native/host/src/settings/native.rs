@@ -3022,13 +3022,16 @@ mod tests {
                     match placeholder_at(&image, row, anchor, hinted, size) {
                         Ok(setter) => {
                             eprintln!("{target}: {} placeholder {setter:#x}", String::from_utf8_lossy(anchor));
-                            hints.push(string_field(&image, setter, size));
+                            hints.push((setter, string_field(&image, setter, size)));
                         }
                         Err(error) => eprintln!("{target}: {} {error}", String::from_utf8_lossy(anchor)),
                     }
                 }
             }
-            assert!(!hints.is_empty() && hints.iter().all(|field| field.is_some() && *field == hints[0]), "{target}: placeholders {hints:x?}");
+            // One found alone may be compiled in a way whose field is not
+            // read, as in 2.0.101321; two have to keep it in one place.
+            let agree = hints.len() < 2 || hints.iter().all(|&(_, field)| field.is_some() && field == hints[0].1);
+            assert!(!hints.is_empty() && agree, "{target}: placeholders {hints:x?}");
         }
     }
 
