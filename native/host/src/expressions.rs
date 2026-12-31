@@ -7,7 +7,10 @@
 //! `markup/src\emoji\search.rs`'s caller chain: of the functions that load
 //! a panic location in that file, one is called by a single function, and
 //! of that one's callers the search is the one that calls it twice (once
-//! for unicode emojis, once for server emojis). It fills a `Vec` of results
+//! for unicode emojis, once for server emojis). Nothing in 2.0.102306 names
+//! that file; there the search is the function that names its own file,
+//! `expressions/src\autocomplete.rs`, and sorts and cuts its matches as
+//! below. It fills a `Vec` of results
 //! (`fn(out, ...) -> out`), each a fixed-size record whose size the search
 //! passes to its final collect (`push 8; pop rdx; mov r8d, size`, or since
 //! 2.0.101652 `mov qword [rsp + 0x20], size; mov r9d, 8`).
@@ -47,7 +50,9 @@ use std::{
 };
 
 /// Where Phoenix's emoji search lives.
-const SOURCE: &[u8] = b"markup/src\\emoji\\search.rs";
+pub(crate) const SOURCE: &[u8] = b"markup/src\\emoji\\search.rs";
+/// Where the autocomplete that searches through it lives.
+pub(crate) const AUTOCOMPLETE_SOURCE: &[u8] = b"expressions/src\\autocomplete.rs";
 /// How much longer than the list the search's cut may run while results
 /// are removed.
 const LIMIT_FACTOR: usize = 8;
@@ -247,10 +252,6 @@ fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
     crate::picks::set_sticker_insert(all.values().any(|rules| rules.sticker_insert));
 }
 
-fn source_functions(image: &Image) -> BTreeSet<usize> {
-    code::source_functions(image, SOURCE)
-}
-
 fn starts_of(image: &Image, sites: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
     sites.into_iter().filter_map(|site| image.function(site)).map(|(start, _)| start).collect()
 }
@@ -260,12 +261,26 @@ fn callers(image: &Image, targets: &BTreeSet<usize>) -> BTreeSet<usize> {
     starts_of(image, image.call_references(&targets).into_iter().map(|(_, site)| site))
 }
 
-/// The search: the caller of the search helper that calls it twice.
+/// The search, by what it calls, or by its own file where that one's is gone.
 fn find_search(image: &Image) -> Result<usize, String> {
-    let helpers = callers(image, &source_functions(image));
-    if helpers.is_empty() {
-        return Err("found no caller of Phoenix's emoji search".into());
+    let helpers = callers(image, &code::source_functions(image, SOURCE));
+    if helpers.is_empty() { search_by_file(image) } else { search_by_helper(image, &helpers) }
+}
+
+/// The search as the one function that names the autocomplete's file and
+/// calls the sort-then-cut and a collect of the results.
+fn search_by_file(image: &Image) -> Result<usize, String> {
+    let named = code::source_functions(image, AUTOCOMPLETE_SOURCE);
+    let found: Vec<usize> =
+        named.into_iter().filter(|&start| find_cut(image, start).is_ok() && find_stride(image, start).is_ok()).collect();
+    match found[..] {
+        [search] => Ok(search),
+        _ => Err(format!("found {} emoji searches in the autocomplete, not 1", found.len())),
     }
+}
+
+/// The search as the caller of the search helper that calls it twice.
+fn search_by_helper(image: &Image, helpers: &BTreeSet<usize>) -> Result<usize, String> {
     let targets: Vec<usize> = helpers.iter().copied().collect();
     let mut counts = BTreeMap::<usize, usize>::new();
     for (_, site) in image.call_references(&targets) {
@@ -487,18 +502,18 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     unsafe {
         let original = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(cut_detour, 2))?;
         LIMIT.store(original, Ordering::Release);
-        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(search_detour, 12))?;
+        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(search_detour, 13))?;
         SEARCH.store(original, Ordering::Release);
     }
     Ok(())
 }
 
-/// The search takes the result `Vec` and up to eight more arguments on
+/// The search takes the result `Vec` and up to nine more arguments on
 /// the stack after the four in registers, all integers or pointers; the
 /// detour passes on as many as the newest build takes, and the extra ones
 /// are slots of the caller's frame the search does not read.
 type Search = unsafe extern "C" fn(
-    usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
+    usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
 ) -> usize;
 type Cut = unsafe extern "C" fn(usize, usize);
 
@@ -516,16 +531,17 @@ unsafe extern "C" fn search_detour(
     a10: usize,
     a11: usize,
     a12: usize,
+    a13: usize,
 ) -> usize {
     // SAFETY: installed only once SEARCH holds the original.
     let original: Search = unsafe { std::mem::transmute(SEARCH.load(Ordering::Acquire)) };
     if NO_SERVERS.load(Ordering::Relaxed) == 0 && FAVORITES_FIRST.load(Ordering::Relaxed) == 0 {
         // SAFETY: Phoenix's own call.
-        return unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) };
+        return unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
     }
     CUT.with(|cut| cut.set(Some(None)));
     // SAFETY: Phoenix's own call.
-    let returned = unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) };
+    let returned = unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
     let cut = CUT.with(|cut| cut.take()).flatten();
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the search filled `out` with its results.
@@ -772,11 +788,17 @@ mod tests {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
         paths.extend(protoncord_hook::location::installed());
+        paths.extend(std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from));
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             check(&image, &sites).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             let stride = find_stride(&image, sites[0]).unwrap();
+            // Both ways to the search lead to the same one, where the
+            // autocomplete's file is named.
+            if !code::source_functions(&image, AUTOCOMPLETE_SOURCE).is_empty() {
+                assert_eq!(search_by_file(&image), Ok(sites[0]), "{}", path.display());
+            }
             eprintln!(
                 "{}: search {:#x} cut {:#x} drop {:#x} size {stride:#x}",
                 path.display(),
