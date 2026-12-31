@@ -154,7 +154,7 @@ fn closure_users(image: &Image, closures: &BTreeSet<usize>) -> BTreeSet<usize> {
 
 /// Where the function keeps its first stack argument, as an offset from
 /// `rbp`: from its pushes, its frame and where it points `rbp`.
-fn first_stack_argument(body: &[Instruction]) -> Option<u64> {
+pub(crate) fn first_stack_argument(body: &[Instruction]) -> Option<u64> {
     let mut pushes = 0u64;
     let mut probe = None;
     let mut frame = None;

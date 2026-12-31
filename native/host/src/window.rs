@@ -144,7 +144,8 @@ pub(crate) const CHECK: Pattern =
 /// Phoenix's own messages, then switches on the message through a table:
 /// `cmp r9, [rcx + offset]; jne; mov [rbp + x], rcx; lea eax, [r8 - 0x401];
 /// cmp eax, 0x13; ja`. Its forced redraw is `WM_USER + 4`, found by what
-/// that case does (see [`redraw_case`]).
+/// that case does (see [`redraw_case`]). The state it is given is past the
+/// counts of the `Rc` the window keeps (see [`handed_past`]).
 pub(crate) const CHECK_FIRST: Pattern = Pattern::new(
     "4C 3B 89 ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? 48 89 8D ?? ?? ?? ?? 41 8D 80 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ??",
 );
@@ -152,7 +153,8 @@ pub(crate) const CHECK_FIRST: Pattern = Pattern::new(
 /// Where Phoenix checks a forced redraw, as the hook needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refresh {
-    /// The validation number's offset in the window's state.
+    /// The validation number's offset from what the window's user data points
+    /// at.
     pub(crate) offset: usize,
     /// The message that asks for the redraw.
     pub(crate) message: u32,
@@ -207,6 +209,7 @@ fn refresh_first(image: &Image, site: usize) -> Result<Refresh, String> {
     if !(0x400..=0x4000).contains(&offset) {
         return Err(format!("GPUI window validation offset out of range ({offset:#x})"));
     }
+    let offset = offset + handed_past(image, site)?;
     // `mov rsi, rdx` keeps the handle, then the table's address is loaded
     // and indexed: `lea rdx, [table]; movsxd rax, [rdx + rax*4]; add rax,
     // rdx; jmp rax`.
@@ -249,6 +252,40 @@ fn refresh_first(image: &Image, site: usize) -> Result<Refresh, String> {
         _ => Err(format!("GPUI forced redraw case: expected one match, found {}", redraws.len())),
     }
 }
+
+/// How far past the `Rc` its user data points at the window procedure hands
+/// the state to the function checking the message at `site`: a reference to
+/// what an `Rc` holds is past its two counts, `add rcx, 0x10; call`. Phoenix
+/// drops a message that carries any other field than the number.
+fn handed_past(image: &Image, site: usize) -> Result<usize, String> {
+    let (function, _) = image.function(site).ok_or("GPUI window validation check is outside a function")?;
+    let mut past = Vec::new();
+    for (_, call) in image.call_references(&[function]) {
+        let (procedure, _) = image.function(call).ok_or("a call of GPUI's window message switch is outside a function")?;
+        let body = crate::code::function(image, procedure).ok_or("GPUI's window procedure is unreadable")?;
+        let handed = body
+            .iter()
+            .position(|instruction| instruction.ip() as usize == call)
+            .and_then(|index| crate::code::last_write(&body, index, Register::RCX))
+            .map(|index| &body[index])
+            .and_then(|instruction| match instruction.code() {
+                Code::Add_rm64_imm8 => Some(instruction.immediate(1) as usize),
+                Code::Lea_r64_m => crate::code::displacement(instruction, instruction.memory_base()),
+                _ => None,
+            })
+            .ok_or("GPUI's window procedure does not hand over the state of its Rc")?;
+        past.push(handed);
+    }
+    past.sort_unstable();
+    past.dedup();
+    match past[..] {
+        [RC_COUNTS] => Ok(RC_COUNTS),
+        _ => Err(format!("GPUI's window procedure hands over its state at {past:x?}, not past the counts")),
+    }
+}
+
+/// An `Rc`'s two counts, before what it holds.
+const RC_COUNTS: usize = 2 * size_of::<usize>();
 
 /// Whether the case at `target` starts by calling a function with the
 /// window's state, its handle in `handle` and `true`.
@@ -648,6 +685,68 @@ mod tests {
         assert!(delay(1) <= delay(5));
         assert!(delay(45) >= Duration::from_secs(1));
         assert_eq!(delay(45), delay(3600));
+    }
+
+    /// Where Phoenix's window procedure reads the validation number from when
+    /// it sends the window one of its messages itself: `mov rcx, [window +
+    /// offset]; mov rdx, [window + offset + 8]; call`, of a function sending
+    /// a message of the range with it.
+    fn sent_from(image: &Image, site: usize) -> Vec<usize> {
+        let (function, _) = image.function(site).unwrap();
+        let mut procedures: Vec<usize> = image
+            .call_references(&[function])
+            .into_iter()
+            .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
+            .chain([function])
+            .collect();
+        procedures.sort_unstable();
+        procedures.dedup();
+        let sends = |target: usize| {
+            crate::code::function(image, target).is_some_and(|body| {
+                body.len() < 80
+                    && body.iter().any(|instruction| {
+                        instruction.code() == Code::Mov_r32_imm32
+                            && instruction.op0_register() == Register::EDX
+                            && (WM_USER + 1..=WM_USER + 0x14).contains(&instruction.immediate32())
+                    })
+            })
+        };
+        let mut found = Vec::new();
+        for procedure in procedures {
+            let body = crate::code::function(image, procedure).unwrap();
+            for window in body.windows(3) {
+                let [number, handle, call] = window else { continue };
+                let base = number.memory_base();
+                let loads = |instruction: &iced_x86::Instruction, register| {
+                    (instruction.code() == Code::Mov_r64_rm64 && instruction.op0_register() == register)
+                        .then(|| crate::code::displacement(instruction, base))
+                        .flatten()
+                };
+                if let (Some(number), Some(handle)) = (loads(number, Register::RCX), loads(handle, Register::RDX))
+                    && handle == number + 8
+                    && call.code() == Code::Call_rel32_64
+                    && sends(call.near_branch64() as usize)
+                {
+                    found.push(number);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn the_validation_number_is_the_one_phoenix_sends_itself() {
+        let history = protoncord_hook::builds::windows_history().into_iter().map(|(_, path)| path);
+        for exe in crate::windows_builds().into_iter().chain(history) {
+            let image = Image::open(&exe, None).unwrap();
+            let site = find_refresh_check(&image).unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
+            let refresh = refresh_plan(&image, site).unwrap();
+            let sent = sent_from(&image, site);
+            eprintln!("{}: redraw {refresh:x?}, Phoenix sends the number from {sent:x?}", exe.display());
+            assert_eq!(sent, [refresh.offset], "{}", exe.display());
+        }
     }
 
     #[test]

@@ -32,7 +32,8 @@ pub(crate) const CONTENT_ANCHOR: &[u8] = b"useMessageRenderedContent";
 pub(crate) const USER_MENU_ANCHOR: &[u8] = b"guild channel user menu";
 /// The channel menu's builder, and a helper of it, load both.
 pub(crate) const CHANNEL_MENU_ANCHORS: [&[u8]; 2] = [b"Copy Category ID", b"Copy Channel ID"];
-/// Only the server menu's builder loads both.
+/// Only the server menu's builder loads both, or (since 2.0.102306) loads one
+/// and calls what makes the item of the other.
 pub(crate) const GUILD_MENU_ANCHORS: [&[u8]; 2] = [b"Hide Muted Channels", b"Move to..."];
 /// Only the role menu's builder loads its Open in Server Settings item's ID.
 pub(crate) const ROLE_MENU_ANCHOR: &[u8] = b"ROLE_MENTION_OPEN_IN_SERVER_SETTINGS";
@@ -280,8 +281,13 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
     };
     // As the user menu: its builder, or (since 2.0.101321) what plans it for
     // its one caller, the builder (see `builds_server_menu_with`).
+    let mut guild_loaders: Vec<usize> =
+        GUILD_MENU_ANCHORS.iter().flat_map(|text| anchors.functions_loading(text)).collect();
+    guild_loaders.sort_unstable();
+    guild_loaders.dedup();
+    guild_loaders.retain(|&function| names_server_menu(image, function));
     let guild = unique(
-        loading_all(GUILD_MENU_ANCHORS).into_iter().flat_map(|loader| {
+        guild_loaders.into_iter().flat_map(|loader| {
             if is_server_menu(image, loader) {
                 vec![loader]
             } else {
@@ -437,9 +443,18 @@ fn builds_user_menu_with(image: &Image, function: usize) -> Option<usize> {
         .then_some(plan.target)
 }
 
-/// Whether `function` loads both of the server menu's labels.
+/// Whether `function` loads both of the server menu's labels, or one of them
+/// and calls the function that loads the other: 2.0.102306 makes Hide Muted
+/// Channels in a function of its own, which the channel list's menu shares.
 fn names_server_menu(image: &Image, function: usize) -> bool {
-    GUILD_MENU_ANCHORS.iter().all(|text| code::loads_text(image, function, text).is_some())
+    let missing: Vec<&[u8]> =
+        GUILD_MENU_ANCHORS.into_iter().filter(|text| code::loads_text(image, function, text).is_none()).collect();
+    match missing[..] {
+        [] => true,
+        [text] => code::call_targets(image, function)
+            .is_some_and(|targets| targets.into_iter().any(|target| code::loads_text(image, target, text).is_some())),
+        _ => false,
+    }
 }
 
 /// Whether `function` is the server menu's builder that names the menu

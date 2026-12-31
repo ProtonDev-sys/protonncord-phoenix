@@ -15,7 +15,7 @@ use crate::{
     code::{self, Value},
     compatibility::task,
     settings::{
-        self, Anchors, DivChildAny, RawAnyElement, SharedString, StyleFields, intern,
+        self, Anchors, DivChildAny, DivInfo, RawAnyElement, SharedString, StyleFields, intern,
         phoenix_alloc, rc_setter, style_fields,
     },
     sites::Site,
@@ -42,9 +42,14 @@ pub(crate) const APPS_BUTTON: &[u8] = b"apps-button";
 pub(crate) const OPEN_STICKER: &[u8] = b"Open sticker picker";
 pub(crate) const SEND_MESSAGE_LABEL: &[u8] = b"Send Message";
 pub(crate) const SEND_MESSAGE_ID: &[u8] = b"SEND_MESSAGE";
+/// The ID of the icon on the button that sends a new thread's first
+/// message.
+pub(crate) const THREAD_SEND: &[u8] = b"create-thread-send-fg";
 pub(crate) const REPLY_MENTION_ON: &[u8] = b"REPLY_MENTION_ON_TOOLTIP";
 pub(crate) const REPLY_MENTION_OFF: &[u8] = b"REPLY_MENTION_OFF_TOOLTIP";
 pub(crate) const ATTACH_A11Y: &[u8] = b"CHAT_ATTACH_PLUS_BUTTON_A11Y_LABEL";
+/// The name a `Clickable`'s element gives itself.
+const CLICKABLE: &[u8] = b"leyline::hosted::clickable::Clickable";
 
 const ICON_LOCK: &str = "icons/Lock.svg";
 const ICON_UNLOCKED: &str = "icons/LockUnlocked.svg";
@@ -92,6 +97,10 @@ type WhenAppsFn = unsafe extern "C" fn(*mut Div, *mut Div, bool, *mut c_void) ->
 /// what the toolbar gives it (five in 2.0.101321; six are passed on).
 type AppsButtonFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8;
 type DivChildClickableFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Clickable) -> *mut Div;
+/// `Clickable::into_any(out, clickable, location)`.
+type ClickableIntoAnyFn = unsafe extern "C" fn(*mut u8, *mut Clickable, *const c_void) -> *mut u8;
+/// Adds an `Option<AnyElement>` to a `Div`'s children.
+type ExtendFn = unsafe extern "C" fn(*mut u8, *mut u8);
 type ClickableNewFn =
     unsafe extern "C" fn(*mut Clickable, *const u8, usize, *mut SharedString) -> *mut Clickable;
 type ClickableMapFn = unsafe extern "C" fn(*mut Clickable, *mut Clickable) -> *mut Clickable;
@@ -108,13 +117,23 @@ type SvgColorFn = unsafe extern "C" fn(*mut Svg, *mut Svg, *const [f32; 4]) -> *
 /// loads the key itself ignores the argument.
 type UiScaleFn = unsafe extern "C" fn(usize) -> f32;
 
+/// How a `Clickable` gets into a `Div`.
+enum AddClickable {
+    Child(DivChildClickableFn),
+    /// As an element made of it.
+    Element(ClickableIntoAnyFn),
+}
+
 struct State {
     render_orig: ComposerRenderFn,
     /// The trampoline to `when_apps` or the Apps button's function, as
     /// the plan's `apps` says.
     apps_orig: usize,
-    div_child_clickable: DivChildClickableFn,
+    add_clickable: AddClickable,
     div_child_any: DivChildAny,
+    /// Where a `Div`'s children are and what adds an element to them, where
+    /// [`extend_div`] stands in for `Div::child::<AnyElement>`.
+    div_extend: Option<(usize, ExtendFn)>,
     clickable_new: ClickableNewFn,
     clickable_relative: ClickableMapFn,
     clickable_size: ClickableF32Fn,
@@ -146,6 +165,22 @@ static RENDERS: AtomicU64 = AtomicU64::new(0);
 /// `Div::child::<AnyElement>`, where the composer was found.
 pub(crate) fn div_child_any() -> Option<DivChildAny> {
     STATE.get().map(|state| state.div_child_any)
+}
+
+/// `Div::child::<Option<AnyElement>>(out, div, element)`, of what the
+/// settings found that adds an element to a `Div`'s children.
+unsafe extern "C" fn extend_div(out: *mut u8, div: *mut u8, element: *mut u8) -> *mut u8 {
+    if let Some(state) = STATE.get()
+        && let Some((children, extend)) = state.div_extend
+    {
+        // SAFETY: the children lie in the `Div` the caller moves in, and
+        // the element is moved into them; then the `Div` is moved out.
+        unsafe {
+            extend(div.add(children), element);
+            std::ptr::copy_nonoverlapping(div, out, state.div_size);
+        }
+    }
+    out
 }
 
 /// The most recent non-zero channel rendered by Phoenix's chat composer.
@@ -296,6 +331,7 @@ pub(crate) struct FoundSites {
     pub(crate) apps_references: Vec<usize>,
     pub(crate) sticker_closure: Site,
     pub(crate) send_closure: Site,
+    pub(crate) thread_send: Site,
     pub(crate) reply_mention: Site,
 }
 
@@ -465,6 +501,7 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
         apps_references,
         sticker_closure,
         send_closure,
+        thread_send: unique(anchors.functions_loading(THREAD_SEND), "send button of a new thread"),
         reply_mention,
     }
 }
@@ -480,12 +517,31 @@ pub(crate) enum Apps {
     Registered,
 }
 
+/// What adds the Attach button to its row in Phoenix's composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddsClickable {
+    /// `Div::child::<Clickable>(out, div, clickable)`.
+    Child(usize),
+    /// `Clickable::into_any(out, clickable, location)`: since 2.0.102306
+    /// the row is an `El` of `leyline`'s, which is given an element.
+    Element(usize),
+}
+
+/// What adds an `AnyElement` to a `Div` for ProtonnCord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddsAny {
+    /// `Div::child::<Option<AnyElement>>(out, div, element)`.
+    Child(usize),
+    /// Where a `Div`'s children are, and `extend(children, element)`.
+    Extend(usize, usize),
+}
+
 pub(crate) struct Plan {
     render: usize,
     when_apps: usize,
     apps: Apps,
-    div_child_clickable: usize,
-    div_child_any: usize,
+    adds_clickable: AddsClickable,
+    adds_any: AddsAny,
     clickable_new: usize,
     clickable_relative: usize,
     clickable_size_fn: usize,
@@ -527,22 +583,22 @@ pub(crate) fn plan(
     apps_references: &[usize],
     sticker_closure: &Site,
     send_closure: &Site,
+    thread_send: &Site,
     reply_mention: &Site,
     style_debug: &Site,
-    div_new: usize,
-    div_size: usize,
+    div: DivInfo,
 ) -> Result<Plan, String> {
     let render = render.clone()?;
     let when_apps = when_apps.clone()?;
     let apps_closure = apps_closure.clone()?;
     // Only a cross-check now: 2.0.101321 has two.
     let sticker_closure = sticker_closure.clone().ok();
-    let send_closure = send_closure.clone()?;
+    let senders = (send_closure.clone()?, thread_send.clone().ok());
     let reply_mention = reply_mention.clone()?;
     // The longest of these checks, and it needs none of the others.
     std::thread::scope(|scope| {
         let tooltip = task(scope, || find_clickable_tooltip(image, reply_mention).ok());
-        plan_at(image, render, when_apps, apps_closure, apps_references, sticker_closure, send_closure, style_debug, div_new, div_size, tooltip)
+        plan_at(image, render, when_apps, apps_closure, apps_references, sticker_closure, senders, style_debug, div, tooltip)
     })
 }
 
@@ -554,12 +610,12 @@ fn plan_at(
     apps_closure: usize,
     apps_references: &[usize],
     sticker_closure: Option<usize>,
-    send_closure: usize,
+    (send_closure, thread_send): (usize, Option<usize>),
     style_debug: &Site,
-    div_new: usize,
-    div_size: usize,
+    div: DivInfo,
     tooltip: impl FnOnce() -> Option<usize>,
 ) -> Result<Plan, String> {
+    let DivInfo { new: div_new, size: div_size, extend: div_extend } = div;
     let style = style_fields(image, style_debug.clone()?)?;
 
     if code::loads_text(image, render, COMPOSER_FIELD).is_none() {
@@ -589,6 +645,7 @@ fn plan_at(
     //    2.0.101321 registers those buttons, and builds them otherwise: it
     //    is the first call after the label that moves a `Div`. Either way
     //    it is checked below to move a `Clickable` as well.
+    //    2.0.102306 makes the button an element in place of that call.
     let after_attach = || render_calls.iter().filter(|call| call.at > attach_site).map(|call| call.target);
     let shared: Vec<usize> = match (
         code::call_targets(image, apps_closure),
@@ -601,20 +658,28 @@ fn plan_at(
             .collect(),
         _ => Vec::new(),
     };
-    let div_child_clickable = match shared[..] {
-        [one] => one,
-        [] => after_attach()
-            .find(|&target| copies_size(image, target, div_size))
-            .ok_or("the composer's Attach button is not added to a row")?,
+    let first = after_attach().find_map(|target| {
+        if copies_size(image, target, div_size) {
+            Some(AddsClickable::Child(target))
+        } else {
+            code::loads_text(image, target, CLICKABLE).map(|_| AddsClickable::Element(target))
+        }
+    });
+    let adds_clickable = match (first, &shared[..]) {
+        (Some(element @ AddsClickable::Element(_)), _) => element,
+        (_, &[one]) => AddsClickable::Child(one),
+        (Some(child), []) => child,
+        (None, []) => return Err("the composer's Attach button is not added to a row".into()),
         _ => return Err("the composer's buttons are added to rows in different ways".into()),
     };
+    let (AddsClickable::Child(attached) | AddsClickable::Element(attached)) = adds_clickable;
 
-    // 2. Collect Attach button build calls from `ATTACH_A11Y` to the next `div_child_clickable`.
+    // 2. Collect Attach button build calls from `ATTACH_A11Y` to the one that adds it.
     let attach_calls: Vec<code::Call> = render_calls
         .iter()
         .copied()
         .filter(|call| call.at > attach_site)
-        .take_while(|call| call.target != div_child_clickable)
+        .take_while(|call| call.target != attached)
         .collect();
     if attach_calls.len() < 10 {
         return Err("composer attach button chain is incomplete".into());
@@ -652,10 +717,11 @@ fn plan_at(
     let clickable_size = on_click_info.size;
     let clickable_on_click = on_click_info.field;
     // `Div::child<Clickable>` first makes the `Clickable` an element, moving it.
-    let moves_clickable = code::function(image, div_child_clickable)
-        .and_then(|body| code::calls(&body).first().map(|call| call.target))
-        .is_some_and(|into_any| copies_size(image, into_any, clickable_size));
-    if !moves_clickable {
+    let into_any = match adds_clickable {
+        AddsClickable::Child(child) => code::function(image, child).and_then(|body| code::calls(&body).first().map(|call| call.target)),
+        AddsClickable::Element(into_any) => Some(into_any),
+    };
+    if !into_any.is_some_and(|into_any| copies_size(image, into_any, clickable_size)) {
         return Err("Div::child<Clickable> changed".into());
     }
 
@@ -763,18 +829,18 @@ fn plan_at(
         })
         .and_then(|call| scale_getter(image, &call));
 
-    // 3. `Svg::text_color(Hsla)` inside `send_closure`.
-    let send_callees =
-        code::call_targets(image, send_closure).ok_or("send_closure is unmapped")?;
-    let svg_color = unique(
-        send_callees
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|&target| is_svg_hsla_color(image, target, svg_size, &style))
-            .collect(),
-        "Svg::text_color(Hsla)",
-    )?;
+    // 3. `Svg::text_color(Hsla)`, on the icon of the Send button. In
+    //    2.0.102306 that is an `El` of Discord's own; the button that sends
+    //    a new thread's first message still has GPUI's.
+    let colours = |sender: usize| {
+        let callees = code::call_targets(image, sender).unwrap_or_default().into_iter().collect::<BTreeSet<_>>();
+        callees.into_iter().filter(|&target| is_svg_hsla_color(image, target, svg_size, &style)).collect::<Vec<_>>()
+    };
+    let mut svg_color = colours(send_closure);
+    if svg_color.is_empty() {
+        svg_color = thread_send.map(colours).unwrap_or_default();
+    }
+    let svg_color = unique(svg_color, "Svg::text_color(Hsla)")?;
 
     // 4. Optional `Clickable::tooltip` inside `reply_mention` (2.0.100863 moved
     //    tooltips to a separate `Tooltip` wrapper, leaving `aria_label` on `Clickable`).
@@ -787,6 +853,8 @@ fn plan_at(
     //    other. Up to 2.0.102041 the renderer has one that loads the element
     //    itself, and 2.0.101989 also reaches one that hands it on; that one
     //    is taken only where there is none of the first, as in 2.0.102045.
+    //    In 2.0.102306 it has neither: its rows are `El`s. What the settings
+    //    found then does the same.
     let forms: Vec<(usize, ChildForm)> = render_calls
         .iter()
         .map(|call| call.target)
@@ -798,17 +866,20 @@ fn plan_at(
         forms.iter().filter(|&&(_, found)| found == form).map(|&(target, _)| target).collect()
     };
     let loading = of_form(ChildForm::Loads);
-    let div_child_any = unique(
-        if loading.is_empty() { of_form(ChildForm::HandsOn) } else { loading },
-        "Div::child<Option<AnyElement>>",
-    )?;
+    let adds_any = match div_extend {
+        Some((children, extend)) if forms.is_empty() => AddsAny::Extend(children, extend),
+        _ => AddsAny::Child(unique(
+            if loading.is_empty() { of_form(ChildForm::HandsOn) } else { loading },
+            "Div::child<Option<AnyElement>>",
+        )?),
+    };
 
     Ok(Plan {
         render,
         when_apps,
         apps,
-        div_child_clickable,
-        div_child_any,
+        adds_clickable,
+        adds_any,
         clickable_new,
         clickable_relative,
         clickable_size_fn,
@@ -1199,7 +1270,7 @@ fn loads_element(body: &[iced_x86::Instruction], base: Register) -> bool {
 /// children's extend a `Div::child` hands its element to. It reads the two
 /// halves into xmm registers and nothing else there, as an extend with a
 /// larger item does.
-fn starts_loading_element(body: &[iced_x86::Instruction]) -> bool {
+pub(crate) fn starts_loading_element(body: &[iced_x86::Instruction]) -> bool {
     let before_calls = body.iter().position(|ins| ins.mnemonic() == Mnemonic::Call).unwrap_or(body.len());
     let mut reads: Vec<(u64, bool)> = body[..before_calls]
         .iter()
@@ -1254,8 +1325,18 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         State {
             render_orig: f::<usize, ComposerRenderFn>(render_tramp),
             apps_orig: when_apps_tramp,
-            div_child_clickable: f::<usize, DivChildClickableFn>(plan.div_child_clickable),
-            div_child_any: f::<usize, DivChildAny>(plan.div_child_any),
+            add_clickable: match plan.adds_clickable {
+                AddsClickable::Child(child) => AddClickable::Child(f::<usize, DivChildClickableFn>(child)),
+                AddsClickable::Element(into_any) => AddClickable::Element(f::<usize, ClickableIntoAnyFn>(into_any)),
+            },
+            div_child_any: match plan.adds_any {
+                AddsAny::Child(child) => f::<usize, DivChildAny>(child),
+                AddsAny::Extend(..) => extend_div,
+            },
+            div_extend: match plan.adds_any {
+                AddsAny::Child(_) => None,
+                AddsAny::Extend(children, extend) => Some((children, f::<usize, ExtendFn>(extend))),
+            },
             clickable_new: f::<usize, ClickableNewFn>(plan.clickable_new),
             clickable_relative: f::<usize, ClickableMapFn>(plan.clickable_relative),
             clickable_size: f::<usize, ClickableF32Fn>(plan.clickable_size_fn),
@@ -1518,11 +1599,30 @@ unsafe fn add_clickable(state: &State, row: *mut u8, mut button: Clickable, on_c
     let (handler, vtable) = on_click();
     button.write(state.clickable_on_click, handler);
     button.write(state.clickable_on_click + 8, vtable);
+    // SAFETY: as the caller promises.
+    unsafe { move_into(state, row, button) };
+}
+
+/// Moves `button` into the `Div` at `row`.
+///
+/// # Safety
+/// `row` holds a `Div` of `state.div_size` bytes, in a buffer at least that
+/// big, and this is called where Phoenix draws.
+unsafe fn move_into(state: &State, row: *mut u8, mut button: Clickable) {
     let mut next = Div::new();
-    // SAFETY: the row and the button are moved into `next`, which then
-    // goes back where the row was.
+    // SAFETY: the row and the button, or the element made of it, are moved
+    // into `next`, which then goes back where the row was.
     unsafe {
-        (state.div_child_clickable)(&raw mut next, row.cast::<Div>(), &raw mut button);
+        match state.add_clickable {
+            AddClickable::Child(child) => {
+                child(&raw mut next, row.cast::<Div>(), &raw mut button);
+            }
+            AddClickable::Element(into_any) => {
+                let mut element = Buffer::<32>::new();
+                into_any(element.0.as_mut_ptr(), &raw mut button, state.svg_location as *const c_void);
+                (state.div_child_any)(next.0.as_mut_ptr(), row, element.0.as_mut_ptr());
+            }
+        }
         std::ptr::copy_nonoverlapping(next.0.as_ptr(), row, state.div_size);
     }
 }
@@ -1663,14 +1763,9 @@ unsafe fn add_buttons(state: &State, row: *mut u8, channel: u64, buttons: Vec<(S
         let built = std::panic::catch_unwind(|| build_button(state, &plugin, channel, button.state, &button.tooltip))
             .ok()
             .flatten();
-        if let Some(mut clickable) = built {
-            let mut next = Div::new();
-            // SAFETY: moves the row and the button into `next`, which then
-            // goes back where the row was.
-            unsafe {
-                (state.div_child_clickable)(&raw mut next, row.cast::<Div>(), &raw mut clickable);
-                std::ptr::copy_nonoverlapping(next.0.as_ptr(), row, state.div_size);
-            }
+        if let Some(clickable) = built {
+            // SAFETY: as the caller promises.
+            unsafe { move_into(state, row, clickable) };
         }
     }
 }
@@ -1858,7 +1953,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {feature} check"));
             result.as_ref().unwrap_or_else(|why| panic!("{feature} failed: {why}"));
         }
-        let (div_new, div_size) = settings::plan(&image, &sites).unwrap().div_info();
+        let div = settings::plan(&image, &sites).unwrap().div_info();
         let plan = plan(
             &image,
             &sites.composer_render,
@@ -1867,10 +1962,10 @@ mod tests {
             &sites.composer_references,
             &sites.composer_sticker_closure,
             &sites.composer_send_closure,
+            &sites.composer_thread_send,
             &sites.composer_reply_mention,
             &sites.style_debug,
-            div_new,
-            div_size,
+            div,
         )
         .unwrap();
         for name in ["Lock", "LockUnlocked", "Warning"] {

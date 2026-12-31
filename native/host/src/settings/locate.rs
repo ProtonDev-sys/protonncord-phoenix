@@ -5,6 +5,7 @@
 //! derived `Debug` impls. Results found by more than one route are checked
 //! against each other, and any mismatch disables the integration.
 
+use super::leyline::{self, Leyline};
 use crate::code::{self, Call, Value};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
@@ -24,6 +25,8 @@ const COMMON: &[&[u8]] = &[
     ROW_SWITCHES[1],
     ROW_SWITCHES[2],
     ROW_SWITCHES[3],
+    leyline::SWITCHES[0],
+    leyline::SWITCHES[1],
     SECTION_HEADINGS[0],
     SECTION_HEADINGS[1],
     SECTION_HEADINGS[2],
@@ -44,6 +47,9 @@ const COMMON: &[&[u8]] = &[
     SECTION_IDS[13],
     SECTION_IDS[14],
     b"phoenix-upload-logs",
+    BUTTON_ROWS[0],
+    BUTTON_ROWS[1],
+    BUTTON_ROWS[2],
     BUTTON_RENDER,
     super::native::FIELD_ANCHOR,
     super::native::SELECT_ANCHORS[0].0,
@@ -54,7 +60,9 @@ const COMMON: &[&[u8]] = &[
     super::native::TEXT_ANCHORS[1].0,
     super::native::TEXT_ANCHORS[2].0,
     super::native::TEXT_ANCHORS[3].0,
-    super::native::HINT_ANCHOR,
+    super::native::TEXT_ANCHORS[4].0,
+    super::native::TEXT_ANCHORS[5].0,
+    super::native::HINT_ANCHORS[0].0,
     super::native::PICKER_ANCHORS[0],
     super::native::PICKER_ANCHORS[1],
     super::native::SLIDER_ANCHOR,
@@ -78,6 +86,7 @@ const MESSAGING: &[&[u8]] = &[
     crate::composer::OPEN_STICKER,
     crate::composer::SEND_MESSAGE_LABEL,
     crate::composer::SEND_MESSAGE_ID,
+    crate::composer::THREAD_SEND,
     crate::composer::REPLY_MENTION_ON,
     crate::composer::REPLY_MENTION_OFF,
     crate::composer::ATTACH_A11Y,
@@ -257,6 +266,16 @@ pub(crate) struct Section {
     calls: Vec<Call>,
 }
 
+impl Section {
+    pub(super) fn body(&self) -> &[Instruction] {
+        &self.body
+    }
+
+    pub(super) fn calls(&self) -> &[Call] {
+        &self.calls
+    }
+}
+
 /// How the settings page renderer takes its arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SectionArguments {
@@ -418,7 +437,9 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
         })
         .filter(|&(_, offset)| (0x100..0x2000).contains(&offset))
         .ok_or("settings page renderer does not read the active page")?;
-    if code::last_write(&body, read, state) != Some(copy) {
+    // Since 2.0.102306 a branch between the two shows a notice in place of
+    // the page, and has another use for the register.
+    if code::reaching_writes(&body, read, state).as_deref() != Some(&[copy]) {
         return Err("settings page renderer reads the page from something else".into());
     }
     if read - copy > PAGE_READ_EARLY && !dispatches_on(&body, read) {
@@ -610,6 +631,15 @@ pub(crate) fn visibility_at(image: &Image, site: usize, page: u8) -> Result<Visi
     Ok(Visibility { entry, value: switch.default_value()? })
 }
 
+/// What a builder of Phoenix's pages makes: a `Div`, moved to where its
+/// first argument points, or one of `leyline`'s elements (see
+/// [`super::leyline`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Form {
+    Div(usize),
+    Leyline(usize),
+}
+
 /// Discord's GPUI and Mana builders, and the layouts the page writes by hand.
 pub(crate) struct Gpui {
     /// A static `core::panic::Location` that `Div::new` records.
@@ -619,7 +649,9 @@ pub(crate) struct Gpui {
     pub(crate) flex_col: usize,
     pub(crate) child: usize,
     pub(crate) into_any: usize,
-    pub(crate) text_block: usize,
+    /// A title over a line of text: `fn(out, title, subtitle)`, or
+    /// `fn(title, subtitle) -> El`.
+    pub(crate) text_block: Form,
     pub(crate) button_new: usize,
     pub(crate) child_button: usize,
     /// `__rust_alloc(size, align)`, Phoenix's global allocator; it returns
@@ -664,15 +696,19 @@ pub(crate) struct Gpui {
     pub(crate) on_click: usize,
     /// `Switch::new(out, id, id_len, checked)`.
     pub(crate) switch_new: usize,
-    /// Lays a switch out as a settings row: a padded `Div` holding it.
-    pub(crate) switch_row: usize,
+    /// `fn(out, switch)`: lays a switch out as a settings row, a padded
+    /// `Div` holding it, or makes an `AnyElement` of the switch alone.
+    pub(crate) switch_row: Form,
     pub(crate) switch_size: usize,
     /// `Rc<dyn Fn(bool, &mut Window, &mut App)>`.
     pub(crate) on_change: usize,
     /// A settings section title, as Phoenix's own pages start sections.
     pub(crate) heading: usize,
-    /// `Div::child` for headings.
-    pub(crate) child_heading: usize,
+    /// `Div::child` for headings, or `El::child`: `fn(el, heading) -> El`.
+    pub(crate) child_heading: Form,
+    /// What puts an element in a `Div`, where any of the above is one of
+    /// `leyline`'s.
+    pub(crate) leyline: Option<Leyline>,
 }
 
 /// A `Div::new` → `flex` → `flex_col` chain, each consuming the last's
@@ -1022,7 +1058,21 @@ pub(crate) fn find_switch_row(anchors: &Anchors) -> Result<(usize, usize), Strin
             Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(id))),
         }
     }
+    for id in leyline::SWITCHES {
+        match leyline_switch(anchors, id) {
+            Ok((found, _)) => return Ok(found),
+            Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(id))),
+        }
+    }
     Err(errors.join("; "))
+}
+
+/// The function that builds `leyline`'s switch `id`, where it loads the ID,
+/// and what it shows of the switch.
+fn leyline_switch(anchors: &Anchors, id: &[u8]) -> Result<((usize, usize), SwitchParts), String> {
+    let section = unique(anchors.functions_loading(id), "settings switch")?;
+    let site = anchors.load_site(section, id).ok_or("settings switch ID is not loaded")?;
+    Ok(((section, site), leyline::switch_parts(anchors.image, section, site, id)?))
 }
 
 /// The function that builds the switch `id`, and where it loads the ID.
@@ -1041,7 +1091,7 @@ fn switch_section(anchors: &Anchors, id: &[u8]) -> Result<(usize, usize), String
 /// Of a section's `calls`, the one that makes the switch whose ID `id` is
 /// loaded at `site`, `Switch::new(out, id, len, checked)`, and those after
 /// it, up to the next switch made: its label, description, handler and row.
-fn switch_calls<'a>(image: &Image, calls: &'a [Call], site: usize, id: &[u8]) -> Result<(&'a Call, Vec<&'a Call>), String> {
+pub(super) fn switch_calls<'a>(image: &Image, calls: &'a [Call], site: usize, id: &[u8]) -> Result<(&'a Call, Vec<&'a Call>), String> {
     let mut after = calls.iter().skip_while(|call| call.at <= site);
     let switch = after.next().ok_or("settings switch row is incomplete")?;
     let [Value::Frame(..), Value::Static(text), Value::Immediate(len), _] = switch.args else {
@@ -1086,23 +1136,24 @@ fn switch_builder_pair(
 
 /// What a settings switch row shows of `Switch`.
 #[derive(Debug, PartialEq)]
-struct SwitchParts {
+pub(super) struct SwitchParts {
     /// `Switch::new(out, id, len, checked)`.
-    new: usize,
-    /// `fn(out, switch)`: the switch laid out in a `Div`.
-    row: usize,
-    size: usize,
+    pub(super) new: usize,
+    /// `fn(out, switch)`: the switch laid out in a `Div`, or as an element.
+    pub(super) row: Form,
+    pub(super) size: usize,
     /// The switch's boxed handler.
-    on_change: usize,
+    pub(super) on_change: usize,
 }
 
 /// Reads the switch whose ID the function at `section` loads at `site`.
 /// `div_new` and `alloc` are as other rows gave them.
 fn switch_parts(image: &Image, (section, site): (usize, usize), div_new: usize, alloc: usize) -> Result<SwitchParts, String> {
-    let id = ROW_SWITCHES
-        .into_iter()
-        .find(|id| code::loads_text(image, section, id) == Some(site))
-        .ok_or("settings switch row changed")?;
+    let loaded = |id: &&[u8]| code::loads_text(image, section, id) == Some(site);
+    if let Some(id) = leyline::SWITCHES.into_iter().find(loaded) {
+        return leyline::switch_parts(image, section, site, id);
+    }
+    let id = ROW_SWITCHES.into_iter().find(loaded).ok_or("settings switch row changed")?;
     let body = code::function(image, section).ok_or("settings switch section is unmapped")?;
     let calls = code::calls_with_frame_aliases(&body);
     // Some builds inline the label or description into copies of the switch.
@@ -1111,7 +1162,7 @@ fn switch_parts(image: &Image, (section, site): (usize, usize), div_new: usize, 
         .ok_or("switch builders disagree on the switch layout")?;
     Ok(SwitchParts {
         new: switch.target,
-        row,
+        row: Form::Div(row),
         size: change.size,
         on_change: change.field,
     })
@@ -1119,11 +1170,11 @@ fn switch_parts(image: &Image, (section, site): (usize, usize), div_new: usize, 
 
 /// What a settings section heading shows of heading elements.
 #[derive(Debug, PartialEq)]
-struct HeadingParts {
+pub(super) struct HeadingParts {
     /// `fn(out, text)`: a section's heading.
-    heading: usize,
-    /// `fn(out, div, heading)`: `Div::child` of a heading.
-    child_heading: usize,
+    pub(super) heading: usize,
+    /// `fn(out, div, heading)`: `Div::child` of a heading, or `El::child`.
+    pub(super) child_heading: Form,
 }
 
 /// A settings page function that builds one of [`SECTION_HEADINGS`] and adds
@@ -1150,9 +1201,16 @@ fn heading_section(anchors: &Anchors, title: &[u8]) -> Result<(usize, usize), St
     unique(found, "settings section heading")
 }
 
+/// The heading of the section titled `title`, which the function at
+/// `section` loads at `site`: added to a `Div`, or to an `El`.
+fn heading_calls(image: &Image, section: usize, site: usize, title: &[u8]) -> Result<HeadingParts, String> {
+    div_heading_calls(image, section, site, title)
+        .or_else(|error| leyline::heading_calls(image, section, site, title).map_err(|other| format!("{error}; {other}")))
+}
+
 /// The three calls after `site` (where `title` is loaded): localize `title`,
 /// build the heading from the localized text, and add it to the column.
-fn heading_calls(image: &Image, section: usize, site: usize, title: &[u8]) -> Result<HeadingParts, String> {
+fn div_heading_calls(image: &Image, section: usize, site: usize, title: &[u8]) -> Result<HeadingParts, String> {
     let body = code::function(image, section).ok_or("settings heading section is unmapped")?;
     let calls = code::calls_with_frame_aliases(&body);
     let title_calls: Vec<&Call> = calls.iter().filter(|call| call.at > site).take(3).collect();
@@ -1175,7 +1233,7 @@ fn heading_calls(image: &Image, section: usize, site: usize, title: &[u8]) -> Re
     }
     Ok(HeadingParts {
         heading: heading.target,
-        child_heading: child_heading.target,
+        child_heading: Form::Div(child_heading.target),
     })
 }
 
@@ -1185,8 +1243,9 @@ fn heading_parts(image: &Image, (section, site): (usize, usize), div_size: usize
         .find(|title| code::loads_text(image, section, title) == Some(site))
         .ok_or("settings section heading changed")?;
     let parts = heading_calls(image, section, site, title)?;
-    if !copies(image, parts.child_heading, div_size)
-        && !super::native::moves(image, parts.child_heading, div_size)
+    if let Form::Div(child) = parts.child_heading
+        && !copies(image, child, div_size)
+        && !super::native::moves(image, child, div_size)
     {
         return Err("settings section heading child builder disagrees on Div size".into());
     }
@@ -1202,6 +1261,192 @@ pub(crate) fn find_upload_row(anchors: &Anchors) -> Result<(usize, usize), Strin
     Ok((page, site))
 }
 
+/// Secondary buttons of Phoenix's own that a page still lays out in GPUI's
+/// `Div`s: one of the bug report dialog, and two of the developer tools.
+/// Since 2.0.102306 Phoenix's settings pages are made of its own elements
+/// (see [`super::leyline`]), and the debug-log upload row with them.
+const BUTTON_ROWS: [&[u8]; 3] =
+    [b"bug-report-view-diagnostics", b"devtools-generated-test-user-clear", b"premium-gift-date-clear"];
+
+/// A function that builds a secondary button among `Div`s, and where it
+/// loads the button's ID: the debug-log upload row at `upload`, or where
+/// that has no columns of `Div`s one of [`BUTTON_ROWS`].
+pub(crate) fn find_button_row(
+    anchors: &Anchors,
+    upload: &Result<(usize, usize), String>,
+    style_debug: &crate::sites::Site,
+) -> Result<(usize, usize), String> {
+    let mut errors = Vec::new();
+    if let Ok((page, site)) = *upload {
+        let body = code::function(anchors.image, page).ok_or("debug log upload row is unmapped")?;
+        if columns(&code::calls_with_frame_aliases(&body)).len() >= 2 {
+            return Ok((page, site));
+        }
+        errors.push("the debug log upload row has no columns".to_owned());
+    }
+    let style = style_fields(anchors.image, style_debug.clone()?)?;
+    for id in BUTTON_ROWS {
+        match button_row(anchors, id, &style) {
+            Ok((found, _)) => return Ok(found),
+            Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(id))),
+        }
+    }
+    Err(errors.join("; "))
+}
+
+fn button_row(anchors: &Anchors, id: &[u8], style: &StyleFields) -> Result<((usize, usize), DivParts), String> {
+    let row = unique(anchors.functions_loading(id), "button row")?;
+    let site = anchors.load_site(row, id).ok_or("button row ID is not loaded")?;
+    Ok(((row, site), div_parts(anchors.image, row, site, id, style)?))
+}
+
+/// What a page that lays a secondary button out in `Div`s shows of both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DivParts {
+    location: usize,
+    div_new: usize,
+    flex: usize,
+    flex_col: usize,
+    child: usize,
+    into_any: usize,
+    child_button: usize,
+    button_new: usize,
+    button_variant: usize,
+    secondary_variant: u8,
+    button_size: usize,
+    on_click: usize,
+    alloc: usize,
+}
+
+/// `Button::new(out, id, id_len, label)`, the byte of the button the page
+/// then writes for the secondary variant, and `on_click`.
+struct MadeButton {
+    new: Call,
+    variant: usize,
+    secondary: u8,
+    click: RcSetter,
+}
+
+fn made_button(image: &Image, body: &[Instruction], calls: &[Call], site: usize, id: &[u8]) -> Result<MadeButton, String> {
+    let new = *calls
+        .iter()
+        .find(|call| call.at > site)
+        .filter(|call| {
+            matches!(call.args[0], Value::Frame(..))
+                && matches!(call.args[1], Value::Static(text) if image.read(text, id.len()) == Some(id))
+                && call.args[2] == Value::Immediate(id.len() as u64)
+                && matches!(call.args[3], Value::Frame(..))
+        })
+        .ok_or("the button is not built")?;
+    // `Button::new` returns where it built the button.
+    let holds_button = |index: usize, base: Register| {
+        base == Register::RAX
+            || code::last_write(body, index, base).is_some_and(|at| {
+                let lea = &body[at];
+                lea.code() == Code::Lea_r64_m
+                    && lea.memory_index() == Register::None
+                    && new.args[0] == Value::Frame(lea.memory_base(), lea.memory_displacement64() as i64)
+            })
+    };
+    let (variant, secondary) = body
+        .iter()
+        .enumerate()
+        .skip_while(|(_, instruction)| instruction.ip() as usize <= new.at)
+        .take(8)
+        .find_map(|(index, store)| {
+            let base = store.memory_base();
+            (store.code() == Code::Mov_rm8_r8 && store.op0_kind() == OpKind::Memory && holds_button(index, base)).then_some(())?;
+            let value = &body[code::last_write(body, index, store.op1_register())?];
+            (value.code() == Code::Mov_r8_imm8).then_some(())?;
+            Some((code::displacement(store, base)?, value.immediate(1) as u8))
+        })
+        .ok_or("the button's variant is not set")?;
+    let click = calls
+        .iter()
+        .filter(|call| call.at > new.at)
+        .find_map(|call| {
+            let setter = rc_setter(image, call.target)?;
+            if setter.size <= variant || setter.field.checked_add(16)? > setter.size {
+                return None;
+            }
+            let alloc = rust_alloc_in(image, setter.alloc).or_else(|| rust_alloc_in(image, call.target))?;
+            Some(RcSetter { alloc, ..setter })
+        })
+        .ok_or("the button has no on_click")?;
+    Ok(MadeButton { new, variant, secondary, click })
+}
+
+/// Whether `function` is `Div::child::<Button>`: it copies the `Div` and
+/// moves the button. The latter copy can appear in the builder itself or
+/// its first callee.
+fn adds_button(image: &Image, function: usize, div_size: usize, button_size: usize) -> bool {
+    let moves = |function: usize, size: usize| copies(image, function, size) || super::native::moves(image, function, size);
+    moves(function, div_size)
+        && (moves(function, button_size)
+            || code::call_targets(image, function)
+                .and_then(|targets| targets.first().copied())
+                .is_some_and(|inner| moves(inner, button_size)))
+}
+
+/// Reads the builders from the function at `row`, which loads the button's
+/// ID at `site`: the button goes into a `Div`, and that into another.
+fn div_parts(image: &Image, row: usize, site: usize, id: &[u8], style: &StyleFields) -> Result<DivParts, String> {
+    let body = code::function(image, row).ok_or("the button's page is unmapped")?;
+    let calls = code::calls_with_frame_aliases(&body);
+    let button = made_button(image, &body, &calls, site, id)?;
+    // Two other setters in a row make no column.
+    let sets = |function: usize, field: usize| setter(image, function).is_ok_and(|setter| setter.field == field);
+    let mut made = columns(&calls);
+    made.retain(|column| sets(column.flex, style.display) && sets(column.flex_col, style.flex_direction));
+    let first = made.first().ok_or("the button's page builds no column")?;
+    if made.iter().any(|column| (column.div_new, column.flex, column.flex_col) != (first.div_new, first.flex, first.flex_col)) {
+        return Err("the columns of the button's page disagree".into());
+    }
+    let div_size = setter(image, first.flex)?.div_size;
+    let mut added = Vec::new();
+    for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.at > button.new.at) {
+        if !matches!(call.args, [Value::Frame(..), Value::Frame(..), Value::Frame(..), _])
+            || !adds_button(image, call.target, div_size, button.click.size)
+        {
+            continue;
+        }
+        // What the `Div` with the button in it is added to next.
+        let child = calls[index + 1..].iter().find(|next| next.args[2] == call.args[0] && matches!(next.args[1], Value::Frame(..)));
+        added.extend(child.map(|child| (call.target, child.target)));
+    }
+    added.retain(|&(child_button, child)| child_button != child);
+    let (child_button, child) = unique(added, "Div::child<Button>, then Div::child<Div>")?;
+    // `Div::child(out, div, child)` makes an element of the child first.
+    let body = code::function(image, child).ok_or("Div::child is unmapped")?;
+    let into_any = code::calls(&body)
+        .first()
+        .filter(|call| {
+            (copies(image, child, div_size) || super::native::moves(image, child, div_size))
+                && body
+                    .iter()
+                    .position(|instruction| instruction.ip() as usize == call.at)
+                    .and_then(|index| code::argument_in(&body, index, Register::RDX))
+                    == Some(Register::R8)
+        })
+        .map(|call| call.target)
+        .ok_or("Div::child does not make an element of the Div it is given")?;
+    Ok(DivParts {
+        location: first.location,
+        div_new: first.div_new,
+        flex: first.flex,
+        flex_col: first.flex_col,
+        child,
+        into_any,
+        child_button,
+        button_new: button.new.target,
+        button_variant: button.variant,
+        secondary_variant: button.secondary,
+        button_size: button.click.size,
+        on_click: button.click.field,
+        alloc: button.click.alloc,
+    })
+}
+
 /// A style name only Mana's `Button` render uses, for a disabled button.
 const BUTTON_RENDER: &[u8] = b"disabled-fade";
 
@@ -1210,73 +1455,14 @@ pub(crate) fn find_button_render(anchors: &Anchors) -> Result<usize, String> {
     unique(anchors.functions_loading(BUTTON_RENDER), "button render")
 }
 
-/// Reads the builders from Phoenix's debug-log upload row, which builds a
-/// column, a Mana button with an `on_click`, and an `ActionRow` holding it.
-pub(crate) fn gpui_at(
-    image: &Image,
-    section: &Section,
-    (page, site): (usize, usize),
-    switch_row: (usize, usize),
-    heading_row: (usize, usize),
-    style_debug: usize,
-) -> Result<Gpui, String> {
-    if code::loads_text(image, page, UPLOAD) != Some(site) {
-        return Err("debug log upload row changed".into());
-    }
+/// The builders of the debug-log upload row, where Phoenix lays it out in
+/// `Div`s: a column, a Mana button with an `on_click`, and an `ActionRow`
+/// holding it, whose text block is the second of what is returned.
+fn upload_parts(image: &Image, section: &Section, page: usize, site: usize) -> Result<(DivParts, usize), String> {
     let body = code::function(image, page).ok_or("debug log upload row is unmapped")?;
     let calls = code::calls_with_frame_aliases(&body);
-    let after = |at: usize| calls.iter().filter(move |call| call.at > at);
-
-    // Button::new(out, id, id_len, label), then a store to button.variant.
-    let button_call = after(site)
-        .next()
-        .filter(|call| {
-            matches!(call.args[0], Value::Frame(..))
-                && matches!(call.args[1], Value::Static(id) if image.read(id, UPLOAD.len()) == Some(UPLOAD))
-                && call.args[2] == Value::Immediate(UPLOAD.len() as u64)
-                && matches!(call.args[3], Value::Frame(..))
-        })
-        .ok_or("debug log button is not built")?;
-    let mut value = None;
-    let mut button_ptr = Register::RAX;
-    let (button_variant, secondary_variant) = body
-        .iter()
-        .skip_while(|instruction| instruction.ip() as usize <= button_call.at)
-        .take(8)
-        .find_map(|instruction| {
-            if instruction.code() == Code::Mov_r8_imm8 {
-                value = Some((instruction.op0_register(), instruction.immediate(1) as u8));
-            }
-            if instruction.code() == Code::Lea_r64_m
-                && instruction.memory_index() == Register::None
-                && button_call.args[0] == Value::Frame(
-                    instruction.memory_base(),
-                    instruction.memory_displacement64() as i64,
-                )
-            {
-                button_ptr = instruction.op0_register();
-            }
-            let (register, value) = value?;
-            (instruction.code() == Code::Mov_rm8_r8
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.op1_register() == register)
-                .then(|| code::displacement(instruction, button_ptr))
-                .flatten()
-                .map(|offset| (offset, value))
-        })
-        .ok_or("debug log button variant is not set")?;
+    let button = made_button(image, &body, &calls, site, UPLOAD).map_err(|error| format!("debug log upload row: {error}"))?;
     let section_calls = &section.calls;
-    let click = after(button_call.at)
-        .find_map(|call| {
-            let setter = rc_setter(image, call.target)?;
-            if setter.size <= button_variant || setter.field.checked_add(16)? > setter.size {
-                return None;
-            }
-            let alloc = rust_alloc_in(image, setter.alloc)
-                .or_else(|| rust_alloc_in(image, call.target))?;
-            Some(RcSetter { alloc, ..setter })
-        })
-        .ok_or("debug log button has no on_click")?;
 
     let row_columns = columns(&calls);
     let [first, .., last] = &row_columns[..] else {
@@ -1289,6 +1475,7 @@ pub(crate) fn gpui_at(
         return Err("debug log row columns disagree".into());
     }
     // ActionRow(out, title, subtitle, button), then `parent.child(row)`.
+    let after = |at: usize| calls.iter().filter(move |call| call.at > at);
     let action_row = after(last.end)
         .find(|call| call.args.iter().all(|arg| matches!(arg, Value::Frame(..))))
         .ok_or("debug log action row is not built")?;
@@ -1344,22 +1531,7 @@ pub(crate) fn gpui_at(
         return Err("settings page and debug log row use different builders".into());
     }
 
-    let flex = setter(image, first.flex)?;
-    let flex_col = setter(image, first.flex_col)?;
-    let style = style_fields(image, style_debug)?;
-    if (flex.interactivity, flex.base_style, flex.div_size)
-        != (
-            flex_col.interactivity,
-            flex_col.base_style,
-            flex_col.div_size,
-        )
-        || flex.field != style.display
-        || flex_col.field != style.flex_direction
-    {
-        return Err("flex setters disagree with StyleRefinement".into());
-    }
-    // `Div::child<Button>` copies the Div and moves the Button. The latter
-    // copy can appear in the builder itself or its first callee.
+    let div_size = setter(image, first.flex)?.div_size;
     let child_button = unique(
         row_targets
             .iter()
@@ -1373,18 +1545,79 @@ pub(crate) fn gpui_at(
                     text_block,
                 ]
                 .contains(&target)
-                    && (copies(image, target, flex.div_size) || super::native::moves(image, target, flex.div_size))
-                    && (super::native::moves(image, target, click.size)
-                        || code::call_targets(image, target)
-                            .and_then(|targets| targets.first().copied())
-                            .is_some_and(|inner| copies(image, inner, click.size) || super::native::moves(image, inner, click.size)))
+                    && adds_button(image, target, div_size, button.click.size)
             })
             .collect(),
         "Div::child<Button>",
     )?;
+    let parts = DivParts {
+        location: first.location,
+        div_new: first.div_new,
+        flex: first.flex,
+        flex_col: first.flex_col,
+        child: child.target,
+        into_any,
+        child_button,
+        button_new: button.new.target,
+        button_variant: button.variant,
+        secondary_variant: button.secondary,
+        button_size: button.click.size,
+        on_click: button.click.field,
+        alloc: button.click.alloc,
+    };
+    Ok((parts, text_block))
+}
 
-    let switch = switch_parts(image, switch_row, first.div_new, click.alloc)?;
+/// Reads the builders from Phoenix's pages: the `Div`s and a button from
+/// the page at `button_row`, and a title over a line of text from the
+/// debug-log upload row at `upload`, which can be the same.
+pub(crate) fn gpui_at(
+    image: &Image,
+    section: &Section,
+    upload: (usize, usize),
+    button_row: (usize, usize),
+    switch_row: (usize, usize),
+    heading_row: (usize, usize),
+    style_debug: usize,
+) -> Result<Gpui, String> {
+    let (page, site) = upload;
+    if code::loads_text(image, page, UPLOAD) != Some(site) {
+        return Err("debug log upload row changed".into());
+    }
+    let style = style_fields(image, style_debug)?;
+    let (parts, text_block, leyline) = if button_row == upload {
+        let (parts, text_block) = upload_parts(image, section, page, site)?;
+        (parts, Form::Div(text_block), None)
+    } else {
+        let (row, site) = button_row;
+        let id = BUTTON_ROWS
+            .into_iter()
+            .find(|id| code::loads_text(image, row, id) == Some(site))
+            .ok_or("button row changed")?;
+        let parts = div_parts(image, row, site, id, &style)?;
+        let (leyline, text_block) = leyline::leyline_at(image, section, upload, parts.child)?;
+        (parts, Form::Leyline(text_block), Some(leyline))
+    };
+
+    let flex = setter(image, parts.flex)?;
+    let flex_col = setter(image, parts.flex_col)?;
+    if (flex.interactivity, flex.base_style, flex.div_size)
+        != (
+            flex_col.interactivity,
+            flex_col.base_style,
+            flex_col.div_size,
+        )
+        || flex.field != style.display
+        || flex_col.field != style.flex_direction
+    {
+        return Err("flex setters disagree with StyleRefinement".into());
+    }
+
+    let switch = switch_parts(image, switch_row, parts.div_new, parts.alloc)?;
     let heading = heading_parts(image, heading_row, flex.div_size)?;
+    if leyline.is_none() && [switch.row, heading.child_heading].iter().any(|form| matches!(form, Form::Leyline(_))) {
+        return Err("settings page elements are not ones a Div can be given".into());
+    }
     // Some renderers inline the Developer Mode switch, which provides a
     // second reference to the same constructor.
     let devmode = section
@@ -1398,10 +1631,11 @@ pub(crate) fn gpui_at(
         })
         .map(|instruction| instruction.ip() as usize);
     if let Some(devmode) = devmode
-        && section_calls
-        .iter()
-        .find(|call| call.at > devmode)
-        .map(|call| call.target)
+        && section
+            .calls
+            .iter()
+            .find(|call| call.at > devmode)
+            .map(|call| call.target)
         != Some(switch.new)
     {
         return Err("settings switches use different constructors".into());
@@ -1414,16 +1648,17 @@ pub(crate) fn gpui_at(
         on_change: switch.on_change,
         heading: heading.heading,
         child_heading: heading.child_heading,
-        location: first.location,
-        div_new: first.div_new,
-        flex: first.flex,
-        flex_col: first.flex_col,
-        child: child.target,
-        into_any,
+        leyline,
+        location: parts.location,
+        div_new: parts.div_new,
+        flex: parts.flex,
+        flex_col: parts.flex_col,
+        child: parts.child,
+        into_any: parts.into_any,
         text_block,
-        button_new: button_call.target,
-        child_button,
-        alloc: click.alloc,
+        button_new: parts.button_new,
+        child_button: parts.child_button,
+        alloc: parts.alloc,
         div_size: flex.div_size,
         interactivity: flex.interactivity,
         base_style: flex.base_style,
@@ -1446,10 +1681,10 @@ pub(crate) fn gpui_at(
         background: style.background,
         border_color: style.border_color,
         overflow: style.overflow,
-        button_size: click.size,
-        button_variant,
-        secondary_variant,
-        on_click: click.field,
+        button_size: parts.button_size,
+        button_variant: parts.button_variant,
+        secondary_variant: parts.secondary_variant,
+        on_click: parts.on_click,
     })
 }
 
@@ -1479,6 +1714,12 @@ mod tests {
                 eprintln!("{target}: {} {parts:x?}", String::from_utf8_lossy(id));
                 switches.extend(parts.ok());
             }
+            for id in leyline::SWITCHES {
+                let parts = leyline_switch(&anchors, id).map(|(_, parts)| parts);
+                eprintln!("{target}: {} {parts:x?}", String::from_utf8_lossy(id));
+                // A build with settings rows for switches uses those.
+                switches.extend(parts.ok().filter(|parts| gpui.switch_row == parts.row));
+            }
             assert!(
                 switches.len() >= 2 && switches.iter().all(|parts| *parts == switches[0]),
                 "{target}: switches {switches:x?}"
@@ -1494,6 +1735,46 @@ mod tests {
                 headings.len() >= 2 && headings.iter().all(|parts| *parts == headings[0]),
                 "{target}: headings {headings:x?}"
             );
+        }
+    }
+
+    /// Every one of [`BUTTON_ROWS`] a build lays out in `Div`s shows the
+    /// same builders.
+    #[test]
+    fn the_buttons_of_phoenixs_pages_agree() {
+        use protoncord_hook::builds;
+        let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+        let mut paths = builds::windows_history();
+        paths.extend(std::env::var_os("PROTONCORD_PHOENIX").map(|path| ("candidate".to_owned(), path.into())));
+        for (target, path) in paths {
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let anchors = Anchors::new(&image, ui);
+            let style = style_fields(&image, find_style_debug(&anchors).unwrap()).unwrap();
+            let mut rows = Vec::new();
+            for id in BUTTON_ROWS {
+                let parts = button_row(&anchors, id, &style).map(|(_, parts)| parts);
+                eprintln!("{target}: {} {parts:x?}", String::from_utf8_lossy(id));
+                rows.extend(parts.ok());
+            }
+            let sites = crate::sites::Sites::find(&image, ui);
+            let section = section_at(&image, sites.section.clone().unwrap()).unwrap();
+            let parts = upload_parts(&image, &section, sites.upload_row.clone().unwrap(), sites.upload_id.clone().unwrap());
+            eprintln!("{target}: upload {parts:x?}");
+            // Each crate has its own copies of what adds to a `Div`, so
+            // only what is made and what a button is like are compared.
+            let made = |parts: &DivParts| {
+                (
+                    [parts.div_new, parts.flex, parts.flex_col, parts.child, parts.button_new, parts.alloc],
+                    (parts.button_variant, parts.secondary_variant, parts.button_size, parts.on_click),
+                )
+            };
+            let mut found: Vec<_> = rows.iter().map(made).collect();
+            // Its page is one of `El`s since 2.0.102306.
+            match &parts {
+                Ok((parts, _)) => found.push(made(parts)),
+                Err(error) => assert!(rows.len() >= 2, "{target}: {} rows with a button, and {error}", rows.len()),
+            }
+            assert!(found.iter().all(|parts| *parts == found[0]), "{target}: the buttons {found:x?}");
         }
     }
 
@@ -1589,6 +1870,10 @@ mod tests {
         // SAFETY: the module stays mapped for the rest of the test process.
         let image = unsafe { Image::at(base as usize) }.unwrap();
         let rva = |address: usize| address - image.base();
+        let form = |form: Form| match form {
+            Form::Div(function) => format!("{:#x} (Div)", rva(function)),
+            Form::Leyline(function) => format!("{:#x} (leyline)", rva(function)),
+        };
 
         let start = std::time::Instant::now();
         let sites = crate::sites::Sites::find(
@@ -1641,6 +1926,10 @@ mod tests {
                 sites.upload_id.clone().unwrap(),
             ),
             (
+                sites.button_row.clone().unwrap(),
+                sites.button_row_id.clone().unwrap(),
+            ),
+            (
                 sites.switch_section.clone().unwrap(),
                 sites.switch_id.clone().unwrap(),
             ),
@@ -1652,7 +1941,7 @@ mod tests {
         )
         .unwrap();
         let settings_plan = crate::settings::plan(&image, &sites).unwrap();
-        let (div_new, div_size) = settings_plan.div_info();
+        let div = settings_plan.div_info();
         // The Developer link's wrench, by name from Phoenix's table of icons.
         let start = std::time::Instant::now();
         let wrench = settings_plan.developer_icon(&image).unwrap();
@@ -1752,10 +2041,10 @@ mod tests {
             &sites.composer_references,
             &sites.composer_sticker_closure,
             &sites.composer_send_closure,
+            &sites.composer_thread_send,
             &sites.composer_reply_mention,
             &sites.style_debug,
-            div_new,
-            div_size,
+            div,
         )
         .unwrap();
         crate::window::refresh_token_offset(&image, sites.refresh_check.clone().unwrap()).unwrap();
@@ -1867,26 +2156,36 @@ mod tests {
         );
         eprintln!(
             "location {:#x} div_new {:#x} flex {:#x} flex_col {:#x} child {:#x} into_any {:#x} \
-             text_block {:#x} button_new {:#x} alloc {:#x}",
+             child_button {:#x} button_new {:#x} alloc {:#x}",
             rva(gpui.location),
             rva(gpui.div_new),
             rva(gpui.flex),
             rva(gpui.flex_col),
             rva(gpui.child),
             rva(gpui.into_any),
-            rva(gpui.text_block),
+            rva(gpui.child_button),
             rva(gpui.button_new),
             rva(gpui.alloc)
         );
         eprintln!(
-            "switch new {:#x} row {:#x} size {:#x} on_change {:#x}; heading {:#x} child {:#x}",
+            "text_block {} switch new {:#x} row {} size {:#x} on_change {:#x}; heading {:#x} child {}",
+            form(gpui.text_block),
             rva(gpui.switch_new),
-            rva(gpui.switch_row),
+            form(gpui.switch_row),
             gpui.switch_size,
             gpui.on_change,
             rva(gpui.heading),
-            rva(gpui.child_heading)
+            form(gpui.child_heading)
         );
+        if let Some(leyline) = gpui.leyline {
+            eprintln!(
+                "leyline: El::new {:#x} into_any {:#x}; a Div's children {:#x} extend {:#x}",
+                rva(leyline.el_new),
+                rva(leyline.el_into_any),
+                leyline.children,
+                rva(leyline.extend)
+            );
+        }
         eprintln!(
             "div {:#x} interactivity {:#x} style {:#x} gap {:#x} button {:#x} variant {:#x}={} on_click {:#x}",
             gpui.div_size,

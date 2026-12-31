@@ -94,16 +94,34 @@ pub(crate) enum Side {
 ///   it keys the state the input is then made over;
 /// - the label of a clip's title in the clip editor, and of the postal
 ///   code asked for where a gift card is redeemed, for 2.0.102109, whose
-///   developer options no longer have the override.
-pub(crate) const TEXT_ANCHORS: [(&[u8], Side); 4] = [
+///   developer options no longer have the override;
+/// - the labels of the account of a PayPal payment and of a server
+///   product's name, for 2.0.102306, where all of those above are made of
+///   Discord's own kit for pages, `leyline`.
+pub(crate) const TEXT_ANCHORS: [(&[u8], Side); 6] = [
     (b"test-mode-modal-id", Side::Before),
     (b"change-log-override", Side::After),
     (b"CLIPS_EDIT_TITLE", Side::Around),
     (b"GiftCard.GIFT_CARD_REDEMPTION_MODAL_POSTAL_CODE_INPUT_LABEL", Side::Around),
+    (b"PAYMENT_SOURCE_PAYPAL_ACCOUNT", Side::Around),
+    (b"GUILD_PRODUCT_EDIT_MODAL_NAME_LABEL", Side::Around),
 ];
-/// What Phoenix asks its translations for to put in an empty answer of a
-/// new poll: the line a text input shows while it is empty.
-pub(crate) const HINT_ANCHOR: &[u8] = b"CREATE_POLL_ANSWER_PLACEHOLDER";
+
+/// Where a text input is handed what it shows while it is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hinted {
+    /// Right after the text, which is that line.
+    Next,
+    /// As the other string the input is handed after the text, which is
+    /// its label.
+    Other,
+}
+
+/// Texts beside a text input that is handed a line to show while it is
+/// empty, tried in order: that line itself in an answer of a new poll, up
+/// to 2.0.102220, and the label of the account of a PayPal payment.
+pub(crate) const HINT_ANCHORS: [(&[u8], Hinted); 2] =
+    [(b"CREATE_POLL_ANSWER_PLACEHOLDER", Hinted::Next), (b"PAYMENT_SOURCE_PAYPAL_ACCOUNT", Hinted::Other)];
 /// What an overlay bug report's dropdown of games shows with none chosen,
 /// in Phoenix's table of translations: the report hands it to the dropdown
 /// with a search twice, as what it shows and as what it is called.
@@ -744,9 +762,23 @@ pub(crate) fn find_text_row(anchors: &Anchors) -> Result<usize, String> {
     Err(errors.join("; "))
 }
 
-/// The function that builds the answers of a new poll.
+/// The function that hands a plain text input what it shows while it is
+/// empty, by the first of [`HINT_ANCHORS`] that one function does it beside.
 pub(crate) fn find_hint_row(anchors: &Anchors) -> Result<usize, String> {
-    unique(anchors.functions_loading(HINT_ANCHOR), "Phoenix's poll answer field")
+    let (_, _, size) = text_input_of(anchors.image, find_text_row(anchors)?)?;
+    let mut errors = Vec::new();
+    for (anchor, hinted) in HINT_ANCHORS {
+        let handed: Vec<usize> = anchors
+            .functions_loading(anchor)
+            .into_iter()
+            .filter(|&row| placeholder_at(anchors.image, row, anchor, hinted, size).is_ok())
+            .collect();
+        match unique(handed, HINT_WHAT) {
+            Ok(row) => return Ok(row),
+            Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(anchor))),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 /// The function that builds a colour picker of its ID and its state, by
@@ -773,8 +805,8 @@ pub(crate) fn find_slider_row(anchors: &Anchors) -> Result<usize, String> {
 }
 
 /// What builds a `TextInput`, read from a plain text field of Phoenix's
-/// (see [`TEXT_ANCHORS`]) and, for what an empty one shows, from the
-/// answers of a new poll.
+/// (see [`TEXT_ANCHORS`]) and, for what an empty one shows, from one that
+/// is handed that (see [`HINT_ANCHORS`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextParts {
     /// `TextInput::new(out, &Entity<FieldState>)`.
@@ -787,6 +819,7 @@ pub(crate) struct TextParts {
 }
 
 const TEXT_WHAT: &str = "Phoenix's plain text field";
+const HINT_WHAT: &str = "Phoenix's text field with a line in it while it is empty";
 
 /// `TextInput -> AnyElement` as the function at `function` reaches it:
 /// that function itself, or, since 2.0.102033, a form row's builder,
@@ -847,23 +880,76 @@ fn text_input_at(image: &Image, row: usize, anchor: &[u8], side: Side) -> Result
     Ok((new.target, into_any, size))
 }
 
-pub(crate) fn text_at(image: &Image, row: usize, hint_row: usize) -> Result<TextParts, String> {
+/// [`text_input_at`] of the function at `row`, by the first of
+/// [`TEXT_ANCHORS`] in it.
+fn text_input_of(image: &Image, row: usize) -> Result<(usize, usize, usize), String> {
     let (anchor, side) = TEXT_ANCHORS
         .into_iter()
         .find(|(anchor, _)| code::loads_text(image, row, anchor).is_some())
         .ok_or_else(|| format!("{TEXT_WHAT} changed"))?;
-    let (new, into_any, size) = text_input_at(image, row, anchor, side)?;
-    // The dialog's field has a label over it and nothing in it, and the
-    // change log override hands its placeholder to a setter of a `&str`.
-    // A poll's answer is handed what it shows while empty, a
-    // `SharedString`, as soon as that is translated.
-    let hint = code::loads_text(image, hint_row, HINT_ANCHOR).ok_or("Phoenix's poll answer field changed")?;
-    let placeholder = code::calls(&body_of(image, hint_row, "Phoenix's poll answer field")?)
+    text_input_at(image, row, anchor, side)
+}
+
+/// Where a setter `(out, self, &SharedString)` of a control of `size` bytes
+/// keeps the string it is handed: it drops what is there, puts the string's
+/// three words in its place and moves the control.
+fn string_field(image: &Image, function: usize, size: usize) -> Option<usize> {
+    let body = code::function(image, function).filter(|body| body.len() <= 48)?;
+    let [dropped, moved] = code::calls(&body)[..] else { return None };
+    let field = body
+        .iter()
+        .take_while(|instruction| (instruction.ip() as usize) < dropped.at)
+        .filter(|instruction| instruction.code() == Code::Lea_r64_m && instruction.op0_register() == Register::RCX)
+        .find_map(|instruction| code::displacement(instruction, Register::RDX))?;
+    let stored = |code: Code, at: usize| {
+        body.iter()
+            .filter(|instruction| (dropped.at..moved.at).contains(&(instruction.ip() as usize)))
+            .any(|instruction| {
+                instruction.code() == code
+                    && instruction.memory_base() != Register::RBP
+                    && code::displacement(instruction, instruction.memory_base()) == Some(at)
+            })
+    };
+    (stored(Code::Movups_xmmm128_xmm, 0) && stored(Code::Mov_rm64_r64, 16) && moves(image, function, size)).then_some(field)
+}
+
+/// `TextInput::placeholder(out, self, &SharedString)`, read from the
+/// function at `row`, which hands an input of `size` bytes what it shows
+/// while empty, as `hinted` says, beside the text `anchor`.
+///
+/// The test-mode dialog's field has a label over it and nothing in it, and
+/// the change log override hands its placeholder to a setter of a `&str`.
+/// A poll's answer is handed a `SharedString`, as soon as that is
+/// translated. The PayPal account is handed two: its label, right after the
+/// text, and what it shows while empty. Its state is set in between.
+fn placeholder_at(image: &Image, row: usize, anchor: &[u8], hinted: Hinted, size: usize) -> Result<usize, String> {
+    let site = code::loads_text(image, row, anchor).ok_or_else(|| format!("{HINT_WHAT} changed"))?;
+    let mut setters = code::calls(&body_of(image, row, HINT_WHAT)?)
         .into_iter()
-        .filter(|call| call.at > hint)
-        .find(|call| moves(image, call.target, size) && protoncord_hook::arguments::arguments(image, call.target) == Some(3))
-        .ok_or("a poll's answer is given no placeholder")?;
-    Ok(TextParts { new, placeholder: placeholder.target, into_any, size })
+        .filter(|call| call.at > site)
+        .take_while(|call| hinted == Hinted::Next || text_element(image, call.target).is_none())
+        .map(|call| call.target)
+        .filter(|&target| moves(image, target, size) && protoncord_hook::arguments::arguments(image, target) == Some(3));
+    match hinted {
+        Hinted::Next => setters.next().ok_or_else(|| format!("{HINT_WHAT} is given none")),
+        Hinted::Other => {
+            let strings: Vec<(usize, usize)> =
+                setters.filter_map(|target| Some((target, string_field(image, target, size)?))).collect();
+            match strings[..] {
+                [(_, label), (placeholder, field)] if field != label => Ok(placeholder),
+                _ => Err(format!("{HINT_WHAT} is handed {} strings, not two", strings.len())),
+            }
+        }
+    }
+}
+
+pub(crate) fn text_at(image: &Image, row: usize, hint_row: usize) -> Result<TextParts, String> {
+    let (new, into_any, size) = text_input_of(image, row)?;
+    let (anchor, hinted) = HINT_ANCHORS
+        .into_iter()
+        .find(|(anchor, _)| code::loads_text(image, hint_row, anchor).is_some())
+        .ok_or_else(|| format!("{HINT_WHAT} changed"))?;
+    Ok(TextParts { new, placeholder: placeholder_at(image, hint_row, anchor, hinted, size)?, into_any, size })
 }
 
 /// What builds a control made of its ID and its state: a colour picker or
@@ -2907,7 +2993,7 @@ mod tests {
         for (target, path) in paths {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let sites = crate::sites::Sites::find(&image, ui);
-            let (_, div_size) = crate::settings::plan(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}")).div_info();
+            let div_size = crate::settings::plan(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}")).div_info().size;
             let anchors = Anchors::new(&image, ui);
             let mut selects = Vec::new();
             for (anchor, _) in SELECT_ANCHORS {
@@ -2929,6 +3015,25 @@ mod tests {
             }
             assert!(selects.iter().all(|parts| *parts == selects[0]), "{target}: dropdowns {selects:x?}");
             assert!(texts.iter().all(|parts| *parts == texts[0]), "{target}: text fields {texts:x?}");
+            // The host's own text fields are drawn where Phoenix's are not
+            // found, as on the oldest builds.
+            let Some(&(_, size)) = texts.first() else { continue };
+            let mut hints = Vec::new();
+            for (anchor, hinted) in HINT_ANCHORS {
+                for row in anchors.functions_loading(anchor) {
+                    match placeholder_at(&image, row, anchor, hinted, size) {
+                        Ok(setter) => {
+                            eprintln!("{target}: {} placeholder {setter:#x}", String::from_utf8_lossy(anchor));
+                            hints.push((setter, string_field(&image, setter, size)));
+                        }
+                        Err(error) => eprintln!("{target}: {} {error}", String::from_utf8_lossy(anchor)),
+                    }
+                }
+            }
+            // One found alone may be compiled in a way whose field is not
+            // read, as in 2.0.101321; two have to keep it in one place.
+            let agree = hints.len() < 2 || hints.iter().all(|&(_, field)| field.is_some() && field == hints[0].1);
+            assert!(!hints.is_empty() && agree, "{target}: placeholders {hints:x?}");
         }
     }
 

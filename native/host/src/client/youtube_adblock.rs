@@ -12,7 +12,8 @@
 //!
 //! The tweak finds that function as the one called with Phoenix's script
 //! (`lea r8, [script]; mov r9d, length; call`) at each of its uses, three
-//! in 0.1.0.2208 and four in 0.1.0.2498. While a plugin asks, the detour
+//! in 0.1.0.2208, four in 0.1.0.2498, and one since 2.0.102306, whose one
+//! embed player also plays Twitch and SoundCloud. While a plugin asks, the detour
 //! adds a script of the host's after Phoenix's: in a YouTube document it
 //! takes the ads out of the player's data before the player reads it
 //! (`adPlacements`, `adSlots`, `playerAds`), hides what is left of an ad's
@@ -24,8 +25,11 @@ use crate::{code, sites::Site, tweaks::Tweak};
 use protoncord_hook::{Image, Pattern};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// How Phoenix's embed script starts.
-const EMBED_SCRIPT: &[u8] = b"(function () {\n  if (!/(^|\\.)tiktok\\.com$/.test(location.hostname) &&";
+/// How Phoenix's embed script starts: since 2.0.102306, and before.
+const EMBED_SCRIPTS: [&[u8]; 2] = [
+    b"(function () {\n  if (!/(^|\\.)(tiktok\\.com|youtube\\.com|",
+    b"(function () {\n  if (!/(^|\\.)tiktok\\.com$/.test(location.hostname) &&",
+];
 /// `mov r8d, size; mov rcx, out; call memcpy`: how 2.0.101652 moves the
 /// builder into `out`.
 const MOVE_CALL: Pattern = Pattern::new("41 B8 ?? ?? 00 00 48 89 ?? E8");
@@ -132,7 +136,8 @@ fn host_script() -> &'static str {
 /// The view builder's script function: what each use of Phoenix's embed
 /// script calls with it. All uses must agree.
 fn adds_script(image: &Image) -> Result<usize, String> {
-    let scripts = image.find_data(EMBED_SCRIPT);
+    const SHORTEST: usize = 200;
+    let scripts = image.find_data_all(&EMBED_SCRIPTS).concat();
     if scripts.is_empty() {
         return Err("Phoenix's embed script is not in this build".into());
     }
@@ -144,7 +149,7 @@ fn adds_script(image: &Image) -> Result<usize, String> {
             .into_iter()
             .find(|call| call.at > site && call.args[2] == code::Value::Static(script))
             .ok_or("a use of the embed script passes it to no call")?;
-        if !matches!(call.args[3], code::Value::Immediate(length) if length > EMBED_SCRIPT.len() as u64) {
+        if !matches!(call.args[3], code::Value::Immediate(length) if length > SHORTEST as u64) {
             return Err("a use of the embed script does not pass its length".into());
         }
         targets.push(call.target);
@@ -187,8 +192,10 @@ type AddFn = unsafe extern "C-unwind" fn(usize, usize, *const u8, usize) -> usiz
 
 /// Whether a script is Phoenix's embed script.
 unsafe fn is_embed_script(script: *const u8, length: usize) -> bool {
-    // SAFETY: Phoenix's `&str`, read no further than its length.
-    length >= EMBED_SCRIPT.len() && unsafe { std::slice::from_raw_parts(script, EMBED_SCRIPT.len()) } == EMBED_SCRIPT
+    EMBED_SCRIPTS.iter().any(|starts| {
+        // SAFETY: Phoenix's `&str`, read no further than its length.
+        length >= starts.len() && unsafe { std::slice::from_raw_parts(script, starts.len()) } == *starts
+    })
 }
 
 /// Adds Phoenix's script, then the host's after its embed script.

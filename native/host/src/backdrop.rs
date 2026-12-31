@@ -27,6 +27,9 @@
 //! `RSSetScissorRects`, since Phoenix redraws only what changed. And it
 //! fades the base-layer quads as GPUI uploads them (`Map` and `Unmap`).
 //! `Present` and `Present1` on GPUI's swap chains mark where a frame ends.
+//! (From 2.0.102306 GPUI keeps records from frame to frame and writes only
+//! those that changed, past `Map`; `write_whole_frames` has it write them all
+//! again, which this and `shapes.rs` and `focus.rs` change.)
 //!
 //! That vtable is the context's own, and Direct3D writes its functions back
 //! into it as it goes: the clear and draw slots between frames, so nothing
@@ -241,6 +244,16 @@ const QUAD_STOPS: [usize; 2] = [17, 22];
 const QUAD_UNUSED: u32 = u32::MAX;
 /// `D3D11_MAP_WRITE_DISCARD`: the buffer's old content is given up.
 const MAP_WRITE_DISCARD: i32 = 4;
+/// The environment variable in which Phoenix, from 2.0.102306, takes the
+/// parts of GPUI's retained drawing to leave off, as numbers with commas
+/// between them. It reads it with its first frame.
+const RETAINED_OFF: &str = "GPUI_RETAINED_OFF";
+/// The parts that keep records in buffers from frame to frame, where only
+/// what changed is written, with `UpdateSubresource`: 15 compares a frame's
+/// records with the last one's, and 21 splits a scene into segments with
+/// buffers of their own, whose quads carry an order within the segment. With
+/// both off each frame is mapped and written whole, as in every build before.
+const KEPT_RECORDS: [u8; 2] = [15, 21];
 static CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static CREATE_ON12: AtomicUsize = AtomicUsize::new(0);
 
@@ -621,6 +634,8 @@ type CreateOn12Fn = unsafe extern "system" fn(
 /// # Safety
 /// Must be called before Phoenix's entry point while no thread runs.
 pub(crate) unsafe fn install(image: &protoncord_hook::Image) -> Result<(), String> {
+    // SAFETY: the caller guarantees that no thread runs yet.
+    unsafe { write_whole_frames() };
     let redirect = |dll: &str, name: &str, detour: usize, original: &AtomicUsize| -> Result<bool, String> {
         let Some(slot) = image.find_import(dll, name) else {
             return Ok(false);
@@ -647,6 +662,29 @@ pub(crate) unsafe fn install(image: &protoncord_hook::Image) -> Result<(), Strin
     redirect("d3d11.dll", "D3D11CreateDevice", create_device_detour as CreateDeviceFn as usize, &CREATE_DEVICE)?;
     redirect("d3d11.dll", "D3D11On12CreateDevice", create_on12_detour as CreateOn12Fn as usize, &CREATE_ON12)?;
     Ok(())
+}
+
+/// Has GPUI write every record of every frame, for the hooks to see. A
+/// build that keeps none does not read the variable.
+///
+/// # Safety
+/// Must be called while no other thread runs.
+unsafe fn write_whole_frames() {
+    let off = retained_off(std::env::var(RETAINED_OFF).ok().as_deref());
+    // SAFETY: the caller guarantees that nothing reads the environment now.
+    unsafe { std::env::set_var(RETAINED_OFF, off) };
+}
+
+/// [`KEPT_RECORDS`] after what is left off already.
+fn retained_off(set: Option<&str>) -> String {
+    let mut off: Vec<String> =
+        set.unwrap_or_default().split(',').map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect();
+    for part in KEPT_RECORDS.map(|part| part.to_string()) {
+        if !off.contains(&part) {
+            off.push(part);
+        }
+    }
+    off.join(",")
 }
 
 unsafe extern "system" fn create_device_detour(
@@ -3963,6 +4001,104 @@ fn decode(path: &std::path::Path) -> Result<Frames, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code;
+    use iced_x86::{Mnemonic, OpKind, Register};
+    use protoncord_hook::Image;
+
+    #[test]
+    fn leaves_off_what_keeps_records_beside_what_is_left_off_already() {
+        assert_eq!(retained_off(None), "15,21");
+        assert_eq!(retained_off(Some("")), "15,21");
+        assert_eq!(retained_off(Some("3, 21")), "3,21,15");
+    }
+
+    /// The parts of GPUI's retained drawing that its renderer asks about
+    /// before it writes a frame's records, read from the function that
+    /// decides whether they are kept; `None` for a build without any.
+    fn kept_records(image: &Image) -> Result<Option<Vec<u8>>, String> {
+        let named = image.find_data(RETAINED_OFF.as_bytes());
+        let functions = |sites: Vec<(usize, usize)>| {
+            let mut functions: Vec<usize> =
+                sites.into_iter().filter_map(|(_, site)| image.function(site).map(|(start, _)| start)).collect();
+            functions.sort_unstable();
+            functions.dedup();
+            functions
+        };
+        let [reads] = functions(image.lea_references(&named))[..] else {
+            return if named.is_empty() { Ok(None) } else { Err("the variable is not read in one place".into()) };
+        };
+        // What reads it is the last method of the closure that fills the
+        // mask in once, whose table the function that waits for it loads.
+        let tables: Vec<usize> =
+            image.find_data(&(reads as u64).to_le_bytes()).into_iter().map(|entry| entry - 4 * size_of::<usize>()).collect();
+        let [wait] = functions(image.lea_references(&tables))[..] else {
+            return Err("the mask is not waited for in one place".into());
+        };
+        let users = functions(image.call_references(&[wait]));
+        let ip_relative = |ins: &iced_x86::Instruction| {
+            (0..ins.op_count()).any(|operand| ins.op_kind(operand) == OpKind::Memory) && ins.is_ip_rel_memory_operand()
+        };
+        let mut found = Vec::new();
+        for user in users {
+            let body = code::function(image, user).ok_or("a user of the mask is unmapped")?;
+            // It asks for two parts by their bits and calls nothing else.
+            if body.len() > 60 || code::calls(&body).iter().any(|call| call.target != wait) {
+                continue;
+            }
+            let Some(mask) = code::calls(&body).first().and_then(|call| match call.args[0] {
+                code::Value::Static(mask) => Some(mask),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let bit = |ins: &iced_x86::Instruction, tested: u64| {
+                let at = (ins.ip_rel_memory_address() as usize).checked_sub(mask).filter(|&at| at < 16)?;
+                (tested.count_ones() == 1).then(|| at as u8 * 8 + tested.trailing_zeros() as u8)
+            };
+            let mut parts: Vec<u8> = Vec::new();
+            for (at, ins) in body.iter().enumerate().filter(|(_, ins)| ip_relative(ins)) {
+                let part = match ins.mnemonic() {
+                    // `test byte ptr [mask + n], bit`
+                    Mnemonic::Test => bit(ins, ins.immediate(1) & 0xff),
+                    // `movzx eax, byte ptr [mask + n]`, then `and al, bit`
+                    Mnemonic::Movzx => body[at + 1..]
+                        .iter()
+                        .take(1)
+                        .find(|next| next.mnemonic() == Mnemonic::And && next.op0_register() == Register::AL)
+                        .and_then(|next| bit(ins, next.immediate(1) & 0xff)),
+                    _ => None,
+                };
+                parts.extend(part);
+            }
+            parts.sort_unstable();
+            parts.dedup();
+            // Whoever asks is the renderer, about to write a frame's records.
+            let writes = functions(image.call_references(&[user]))
+                .into_iter()
+                .any(|caller| code::loads_text(image, caller, b"kept instances above").is_some());
+            if parts.len() == 2 && writes {
+                found.push(parts);
+            }
+        }
+        match found.len() {
+            1 => Ok(found.pop()),
+            _ => Err(format!("{} functions say whether records are kept", found.len())),
+        }
+    }
+
+    /// Were GPUI to number the parts anew, or to keep records in another
+    /// way, a frame's records would no longer all come through `Map`, and
+    /// nothing else would say so.
+    #[test]
+    fn what_keeps_records_has_the_same_numbers_on_every_windows_build() {
+        let history = protoncord_hook::builds::windows_history().into_iter().map(|(_, path)| path);
+        for exe in crate::windows_builds().into_iter().chain(history) {
+            let image = Image::open(&exe, None).unwrap();
+            let kept = kept_records(&image).unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
+            assert!(kept.as_ref().is_none_or(|kept| kept[..] == KEPT_RECORDS), "{}: {kept:?}", exe.display());
+            eprintln!("{}: records are kept by {kept:?}", exe.display());
+        }
+    }
 
     /// A solid quad of `alpha`, with a content mask of the whole window.
     fn quad(order: u32, bounds: [f32; 4], alpha: f32) -> [u32; QUAD_WORDS] {

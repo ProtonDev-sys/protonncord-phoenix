@@ -8,12 +8,11 @@
 
 use super::*;
 use crate::tweaks::Tweak;
+use iced_x86::Instruction;
 
-/// The builder asking for it: the text and the channel are stored in the
-/// request, `mov qword [r8], 6; mov rax, vtable; mov rax, [rax + 0x70]`.
-const ASKS: Pattern = Pattern::new(
-    "41 0F 11 48 18 48 8B 85 ?? ?? ?? ?? 49 89 40 28 41 0F 11 40 08 49 C7 00 06 00 00 00 48 8B 85 ?? ?? ?? ?? 48 8B 40 70",
-);
+/// The builder asking for it: `mov qword [r8], 6`, the request's kind (see
+/// [`asks_at`]).
+const ASKS: Pattern = Pattern::new("49 C7 00 06 00 00 00");
 /// The request for a Mention.
 const MENTION: usize = 6;
 /// Where the object's vtable has the function that makes items, and the
@@ -38,15 +37,52 @@ pub(crate) const PATTERNS: [Pattern; 1] = [ASKS];
 /// The image's first and last address, once the request was checked.
 static IMAGE: OnceLock<(usize, usize)> = OnceLock::new();
 
+/// Whether the [`ASKS`] at `at` in `body` asks the object for a Mention: the
+/// channel (`[r8 + 8]`, 16 bytes) and the text (`[r8 + 0x18]`, 16 bytes, and
+/// `[r8 + 0x28]`) are stored in the request too, and `mov rax, [vtable +
+/// 0x70]` loads the function that is called with it. The vtable is loaded
+/// from the frame until 2.0.102228, and kept in a register in 2.0.102306.
+fn asks_at(body: &[Instruction], at: usize) -> bool {
+    use iced_x86::{FlowControl, Mnemonic};
+    let Some(kind) = body.iter().position(|instruction| instruction.ip() as usize == at) else { return false };
+    let leaves = |instruction: &Instruction| instruction.flow_control() != FlowControl::Next;
+    let start = body[..kind].iter().rposition(leaves).map_or(0, |index| index + 1);
+    let Some(call) = body[kind..].iter().position(leaves).map(|index| kind + index) else { return false };
+    let run = &body[start..call];
+    let stores = |offset: usize, size: usize| {
+        run.iter().any(|instruction| {
+            instruction.op0_kind() == OpKind::Memory
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register().size() == size
+                && code::displacement(instruction, Register::R8) == Some(offset)
+        })
+    };
+    let makes = code::last_write(run, run.len(), Register::RAX).is_some_and(|write| {
+        run[write].code() == Code::Mov_r64_rm64
+            && run[write].op1_kind() == OpKind::Memory
+            && code::displacement(&run[write], run[write].memory_base()) == Some(MAKES_ITEMS)
+    });
+    matches!(body[call].mnemonic(), Mnemonic::Call) && stores(8, 16) && stores(0x18, 16) && stores(0x28, 8) && makes
+}
+
+/// Where `function` asks for a Mention.
+fn asks_in(image: &Image, function: usize) -> Option<usize> {
+    let body = code::function(image, function)?;
+    let code = image.function_code(function)?;
+    ASKS.find_in(code).into_iter().map(|offset| function + offset).find(|&at| asks_at(&body, at))
+}
+
 fn find_sites(image: &Image) -> Vec<Site> {
-    let asking = image.scan(ASKS).into_iter().filter_map(|at| image.function(at).map(|(start, _)| start));
-    vec![unique(asking, "Mention")]
+    let mut asking: Vec<usize> =
+        image.scan(ASKS).into_iter().filter_map(|at| image.function(at).map(|(start, _)| start)).collect();
+    asking.dedup();
+    vec![unique(asking.into_iter().filter(|&function| asks_in(image, function).is_some()), "Mention")]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[builder] = sites else { return Err("one site is needed".into()) };
     // The last thing done before the request is stored is to write its text.
-    let asks = first_match(image, builder, ASKS);
+    let asks = asks_in(image, builder);
     let body = code::function(image, builder);
     let writes = asks.zip(body).and_then(|(asks, body)| {
         let before = |call: &code::Call| call.at < asks && asks - call.at < 0x40;

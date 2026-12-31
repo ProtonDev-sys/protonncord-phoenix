@@ -52,7 +52,7 @@ pub(crate) struct Overlay {
 
 /// Where the `jmp rel32` at `address` goes, or `address` itself: some of
 /// GPUI's functions are reached through such a stub.
-fn through_jump(image: &Image, address: usize) -> usize {
+pub(super) fn through_jump(image: &Image, address: usize) -> usize {
     match image.read(address, 1) {
         Some([0xe9]) => image.rel32(address + 1).unwrap_or(address),
         _ => address,
@@ -61,7 +61,7 @@ fn through_jump(image: &Image, address: usize) -> usize {
 
 /// The vtable an `AnyElement` constructor leaves in its result: `lea reg,
 /// [vtable]`, then `mov [out + 0x10], reg`.
-fn stored_vtable(image: &Image, constructor: usize) -> Option<usize> {
+pub(super) fn stored_vtable(image: &Image, constructor: usize) -> Option<usize> {
     let body = code::function(image, constructor)?;
     body.windows(2)
         .find_map(|window| {

@@ -28,7 +28,7 @@
 //! custom status with only text, put in the item for the call the same way.
 
 use crate::{log, member_lists, members, sites::Site, tweaks::Tweak, window};
-use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use protoncord_hook::{Image, memory};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -581,7 +581,8 @@ fn loads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
 /// finds the item with `lookup([model + at] + add, key)`, tests it, and
 /// takes the context at `lea r, [state + context]` (2.0.102047: `mov r,
 /// state; add r, context`), which it is checked to copy the server and the
-/// channel from.
+/// channel from: word by word, or with the rest of it, 16 bytes at a time
+/// (2.0.102306).
 ///
 /// 2.0.101652's is a closure body `fn(u8, &captures)`: it keeps its
 /// captures (`rdx`) in a register and loads the handles, the key and `cx`
@@ -713,8 +714,9 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
     let mut info = InstructionInfoFactory::new();
     let mut state_regs = vec![Register::RAX];
     let mut state_slots: Vec<u64> = Vec::new();
+    // Where the context is in the state, and where its address is taken.
     let mut context = None;
-    for instruction in &head[first + 1..] {
+    for (at, instruction) in head.iter().enumerate().skip(first + 1) {
         if instruction.mnemonic() == Mnemonic::Call {
             state_regs.retain(|reg| !matches!(reg, Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11));
             continue;
@@ -724,14 +726,14 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
             && !instruction.is_ip_rel_memory_operand()
             && state_regs.contains(&instruction.memory_base())
         {
-            context = usize::try_from(instruction.memory_displacement64()).ok().filter(|&disp| disp > 0 && disp < 0x1000);
+            context = usize::try_from(instruction.memory_displacement64()).ok().map(|disp| (disp, at));
             break;
         }
         if matches!(instruction.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
             && instruction.op0_kind() == OpKind::Register
             && state_regs.contains(&instruction.op0_register())
         {
-            context = usize::try_from(instruction.immediate(1)).ok().filter(|&disp| disp > 0 && disp < 0x1000);
+            context = usize::try_from(instruction.immediate(1)).ok().map(|disp| (disp, at));
             break;
         }
         if instruction.code() == Code::Mov_rm64_r64
@@ -762,10 +764,11 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
             state_regs.push(dest);
         }
     }
-    let context = context?;
+    let (context, taken) = context.filter(|&(context, _)| context > 0 && context < 0x1000)?;
     let apart = lookup != entity;
     let near = cx.is_none_or(|cx| cx < 0x100);
-    let checked = reads_member_item(body) && copies_context(body, context);
+    let copied = copies_context(body, context) || copies_whole_context(body, taken);
+    let checked = reads_member_item(body) && copied;
     (checked && apart && items_at < 0x1000 && items_add < 0x100 && near && entities < 0x1000).then_some(RowsLayout {
         state: entity,
         model: entity,
@@ -817,6 +820,52 @@ fn copies_context(body: &[Instruction], context: usize) -> bool {
             .map_or(after.len(), |written| written + 1);
         [8, 0x10, 0x18].into_iter().all(|step| after[..end].iter().any(|load| word_of(load, context + step) == Some(base)))
     })
+}
+
+/// Whether the row function copies a member row's context whole through the
+/// address `body[taken]` leaves in a register, as 2.0.102306 does: its first
+/// two 16-byte parts, the server and the channel, each loaded on a way
+/// through the code from there that leaves the register as it is.
+fn copies_whole_context(body: &[Instruction], taken: usize) -> bool {
+    let register = body[taken].op0_register().full_register();
+    let mut info = InstructionInfoFactory::new();
+    let mut seen = vec![false; body.len()];
+    let mut ways = vec![taken + 1];
+    let (mut server, mut channel) = (false, false);
+    while let Some(at) = ways.pop() {
+        if at >= body.len() || std::mem::replace(&mut seen[at], true) {
+            continue;
+        }
+        let instruction = &body[at];
+        if matches!(
+            instruction.code(),
+            Code::Movups_xmm_xmmm128 | Code::Movaps_xmm_xmmm128 | Code::Movdqu_xmm_xmmm128 | Code::Movdqa_xmm_xmmm128
+        ) {
+            match crate::code::displacement(instruction, register) {
+                Some(OFF_GUILD) => server = true,
+                Some(OFF_CHANNEL) => channel = true,
+                _ => {}
+            }
+        }
+        // A call leaves the registers the convention has it keep.
+        let mut lost = instruction.mnemonic() == Mnemonic::Call
+            && !matches!(
+                register,
+                Register::RBX | Register::RSI | Register::RDI | Register::R12 | Register::R13 | Register::R14 | Register::R15
+            );
+        crate::code::each_written(&mut info, instruction, |written| lost |= written == register);
+        if lost {
+            continue;
+        }
+        let flow = instruction.flow_control();
+        if matches!(flow, FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+            ways.extend(body.binary_search_by_key(&instruction.near_branch_target(), Instruction::ip).ok());
+        }
+        if matches!(flow, FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall | FlowControl::ConditionalBranch) {
+            ways.push(at + 1);
+        }
+    }
+    server && channel
 }
 
 /// The new list's row function and its layout, or `None` in a build

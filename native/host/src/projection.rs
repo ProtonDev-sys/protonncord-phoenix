@@ -245,6 +245,41 @@ fn is_message_arc(arc: usize) -> bool {
         && word(16 + layout.author) >= 0x10000
 }
 
+/// Whether `callee` is `Message::clone(out, &message)`: a long function that
+/// counts up the author and the text it shares with the message, and hands
+/// its vectors on to be cloned. Its length alone does not tell it apart:
+/// since 2.0.102306 the row also calls a comparison of two styles, longer
+/// still.
+fn clones_message(image: &Image, callee: usize, layout: &MessageLayout) -> bool {
+    let long = image.function(callee).is_some_and(|(start, end)| start == callee && end - start > 7000);
+    long && code::function(image, callee).is_some_and(|body| {
+        let field = |op: &Instruction| {
+            let base = op.memory_base();
+            (base.is_gpr64() && !matches!(base, Register::RSP | Register::RBP) && op.memory_index() == Register::None)
+                .then(|| op.memory_displacement64() as usize)
+        };
+        let shares = |part: usize| {
+            body.iter().enumerate().any(|(at, op)| {
+                op.mnemonic() == Mnemonic::Inc
+                    && op.has_lock_prefix()
+                    && code::displacement(op, op.memory_base()) == Some(0)
+                    && code::last_write(&body, at, op.memory_base()).is_some_and(|from| {
+                        body[from].code() == Code::Mov_r64_rm64
+                            && body[from].op1_kind() == OpKind::Memory
+                            && field(&body[from]) == Some(part)
+                    })
+            })
+        };
+        let hands_on = |part: usize| {
+            body.iter().any(|op| {
+                op.mnemonic() == Mnemonic::Lea && op.op0_register() == Register::RDX && field(op) == Some(part)
+            })
+        };
+        [layout.author, layout.content].into_iter().all(shares)
+            && [layout.attachments, layout.embeds, layout.stickers].into_iter().all(hands_on)
+    })
+}
+
 fn has_arc_message_new(image: &Image, callee: usize, layout: &MessageLayout) -> bool {
     let inline = if layout.is_v2 {
         has(image, callee, ARC_COPY_2B0) && has(image, callee, ARC_ALLOC_2C0)
@@ -540,9 +575,11 @@ fn load(instruction: &Instruction) -> Option<(Register, Register, u64)> {
         })
 }
 
-/// The row passes the cache entry past its first word. Since 2.0.101652
-/// it keeps the cache in a separate register and uses a non-destructive
-/// lea: from r14 there, from rdi in 2.0.101989.
+/// The row passes the cache entry past what the comparison has no use for:
+/// its first word, and since 2.0.102306 also the pointer after it, to what
+/// the row's body was last built from. Since 2.0.101652 it keeps the cache
+/// in a separate register and uses a non-destructive lea: from r14 there,
+/// from rdi in 2.0.101989 and 2.0.102306.
 fn cache_argument(before: &Instruction) -> bool {
     before.op0_register() == Register::RCX
         && match before.code() {
@@ -551,15 +588,15 @@ fn cache_argument(before: &Instruction) -> bool {
                 before.memory_base().is_gpr64()
                     && !matches!(before.memory_base(), Register::RSP | Register::RBP)
                     && before.memory_index() == Register::None
-                    && before.memory_displacement64() == 8
+                    && matches!(before.memory_displacement64(), 8 | 0x10)
             }
             _ => false,
         }
 }
 
 /// The row's comparison of its cached state with the row context: a call
-/// to a function with [`EQUAL_PROLOGUE`], given `&cache + 8`, whose result
-/// is tested at once.
+/// to a function with [`EQUAL_PROLOGUE`], given the cache as
+/// [`cache_argument`] has it, whose result is tested at once.
 fn equality(image: &Image, body: &[Instruction]) -> Result<usize, String> {
     let found = body.iter().enumerate().filter_map(|(index, instruction)| {
         let target = is_call(instruction)?;
@@ -1124,20 +1161,13 @@ pub(crate) fn find(anchors: &settings::Anchors, row: Site, content: Site) -> Fou
         )
     });
 
-    // 4. Inside `row`, `Message::clone` is the unique callee of size > 7000 bytes.
+    // 4. Inside `row`, `Message::clone` is the unique long callee that reads a message.
     let row_info = row.as_ref().map_err(Clone::clone).and_then(|&row_fn| {
         self::row_with_layout(image, row_fn).map(|(body, frame, layout)| (row_fn, body, frame, layout))
     });
-    let clone_message = row_info.as_ref().map_err(Clone::clone).and_then(|(row_fn, ..)| {
+    let clone_message = row_info.as_ref().map_err(Clone::clone).and_then(|(row_fn, _, _, layout)| {
         let callees = code::call_targets(image, *row_fn).unwrap_or_default();
-        unique(
-            callees.into_iter().filter(|&target| {
-                image
-                    .function(target)
-                    .is_some_and(|(s, e)| s == target && e - s > 7000)
-            }),
-            "Message::clone",
-        )
+        unique(callees.into_iter().filter(|&target| clones_message(image, target, layout)), "Message::clone")
     });
 
     // 5. Callers of `Message::clone` call `Arc::<Message>::new` (< 160 bytes, copies sizeof(Message) & allocs +0x10).
@@ -1275,7 +1305,7 @@ pub(crate) fn plan(
         }
         if image.function(p).is_none_or(|(s, e)| s != p || e - s >= 100)
             || image.function(d).is_none_or(|(s, e)| s != d || e - s <= 1800)
-            || image.function(c).is_none_or(|(s, e)| s != c || e - s <= 7000)
+            || !clones_message(image, c, layout)
             || !has_arc_message_new(image, a, layout)
             || !arc_new_of(image, ap, prepared.size)
             || !prepare_starts
@@ -3516,7 +3546,9 @@ mod tests {
         assert!(cache(&[0x49, 0x8d, 0x4e, 8])); // lea rcx, [r14 + 8]
         assert!(cache(&[0x48, 0x8d, 0x4f, 8])); // lea rcx, [rdi + 8]
         assert!(!cache(&[0x48, 0x8d, 0x4d, 8])); // lea rcx, [rbp + 8]
-        assert!(!cache(&[0x49, 0x8d, 0x4e, 16]));
+        assert!(cache(&[0x48, 0x8d, 0x4f, 16])); // lea rcx, [rdi + 0x10]
+        assert!(!cache(&[0x48, 0x83, 0xc1, 16]));
+        assert!(!cache(&[0x49, 0x8d, 0x4e, 24]));
         assert!(!cache(&[0x49, 0x8d, 0x56, 8]));
         let theme = |bytes: &[u8]| theme_start(&code::instructions(bytes, 0).collect::<Vec<_>>());
         assert_eq!(theme(&[0xf3, 0x0f, 0x6f, 0x40, 32]), Some(0));

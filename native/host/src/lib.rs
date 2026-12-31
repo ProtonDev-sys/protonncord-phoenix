@@ -26,6 +26,8 @@ mod header;
 mod hover_bar;
 mod knowledge;
 mod local_messages;
+#[cfg(all(test, windows))]
+mod mapped;
 mod quick_reactions;
 mod media;
 mod media_guard;

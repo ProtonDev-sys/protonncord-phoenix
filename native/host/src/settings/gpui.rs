@@ -1,11 +1,11 @@
 //! Renders the ProtonnCord settings page with Phoenix's own GPUI and Mana
-//! builders, found by [`super::locate::gpui`].
+//! builders, found by [`super::locate::gpui_at`].
 //!
 //! Values are built in place in fixed buffers and moved into Phoenix by its
 //! own functions. Anything Phoenix later frees, such as strings and click
 //! handlers, is allocated with Phoenix's allocator.
 
-use super::locate::Gpui;
+use super::locate::{Form, Gpui};
 use super::overlay::{ELEMENT_NAME, ELEMENT_NAME_STRING, Overlay};
 use super::placed::What;
 use super::sidebar::{self, Page};
@@ -147,6 +147,16 @@ type DivChildButton = unsafe extern "C" fn(*mut Div, *mut Div, *mut Button) -> *
 pub(crate) type DivChildAny = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 type IntoAny = unsafe extern "C" fn(*mut RawAnyElement, *mut Div) -> *mut RawAnyElement;
 type TextBlock = unsafe extern "C" fn(*mut Div, *mut SharedString, *mut SharedString) -> *mut Div;
+/// `leyline`'s `El`, a pointer that its builders take and return.
+type El = *mut c_void;
+type ElNew = unsafe extern "C" fn() -> El;
+type ElIntoAny = unsafe extern "C" fn(*mut RawAnyElement, El) -> *mut RawAnyElement;
+type ElTextBlock = unsafe extern "C" fn(*mut SharedString, *mut SharedString) -> El;
+type ElChildHeading = unsafe extern "C" fn(El, *mut Heading) -> El;
+/// Adds an `AnyElement` to a `Div`'s children.
+type Extend = unsafe extern "C" fn(*mut u8, *mut AnySlot);
+/// `into_any(out, switch, location)`.
+type SwitchIntoAny = unsafe extern "C" fn(*mut RawAnyElement, *mut Switch, *const c_void) -> *mut RawAnyElement;
 type ButtonNew =
     unsafe extern "C" fn(*mut Button, *const u8, usize, *mut SharedString) -> *mut Button;
 type Alloc = unsafe extern "C" fn(usize, usize) -> *mut u8;
@@ -168,6 +178,22 @@ struct Deferred {
     priority: usize,
 }
 
+/// What Phoenix's pages have in place of a `Div` with a text block, a
+/// heading or a switch in it, since 2.0.102306.
+struct Leyline {
+    el_new: ElNew,
+    el_into_any: ElIntoAny,
+    /// Where a `Div`'s children are, and what adds one to them.
+    children: usize,
+    extend: Extend,
+}
+
+/// A builder that makes a `Div`, or its counterpart in `leyline`.
+enum Either<D, L> {
+    Div(D),
+    Leyline(L),
+}
+
 struct Builders {
     found: Gpui,
     div_new: DivNew,
@@ -176,13 +202,15 @@ struct Builders {
     child: DivChild,
     child_button: DivChildButton,
     into_any: IntoAny,
-    text_block: TextBlock,
+    text_block: Either<TextBlock, ElTextBlock>,
     button_new: ButtonNew,
     alloc: Alloc,
     switch_new: SwitchNew,
-    switch_row: SwitchRow,
+    switch_row: Either<SwitchRow, SwitchIntoAny>,
     heading: HeadingNew,
-    child_heading: ChildHeading,
+    child_heading: Either<ChildHeading, ElChildHeading>,
+    /// There if any of the above is `leyline`'s.
+    leyline: Option<Leyline>,
     /// What a dialog over the window is made with, each where Phoenix's
     /// was found: `AnyElement::new::<Deferred>`, the offset of
     /// `Interactivity::hitbox_behavior`, and the offsets of
@@ -232,6 +260,7 @@ pub(super) fn validate_layout(found: &Gpui) -> Result<(), String> {
         || !fits(found.button_variant, 1, found.button_size)
         || !fits(found.on_click, 16, found.button_size)
         || !fits(found.on_change, 16, found.switch_size)
+        || found.leyline.is_some_and(|leyline| !fits(leyline.children, 8, found.div_size))
     {
         return Err("Phoenix GPUI layouts exceed ProtonnCord's buffers".into());
     }
@@ -287,13 +316,28 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
             child: function::<usize, DivChild>(found.child),
             child_button: function::<usize, DivChildButton>(found.child_button),
             into_any: function::<usize, IntoAny>(found.into_any),
-            text_block: function::<usize, TextBlock>(found.text_block),
+            text_block: match found.text_block {
+                Form::Div(address) => Either::Div(function::<usize, TextBlock>(address)),
+                Form::Leyline(address) => Either::Leyline(function::<usize, ElTextBlock>(address)),
+            },
             button_new: function::<usize, ButtonNew>(found.button_new),
             alloc: function::<usize, Alloc>(found.alloc),
             switch_new: function::<usize, SwitchNew>(found.switch_new),
-            switch_row: function::<usize, SwitchRow>(found.switch_row),
+            switch_row: match found.switch_row {
+                Form::Div(address) => Either::Div(function::<usize, SwitchRow>(address)),
+                Form::Leyline(address) => Either::Leyline(function::<usize, SwitchIntoAny>(address)),
+            },
             heading: function::<usize, HeadingNew>(found.heading),
-            child_heading: function::<usize, ChildHeading>(found.child_heading),
+            child_heading: match found.child_heading {
+                Form::Div(address) => Either::Div(function::<usize, ChildHeading>(address)),
+                Form::Leyline(address) => Either::Leyline(function::<usize, ElChildHeading>(address)),
+            },
+            leyline: found.leyline.map(|leyline| Leyline {
+                el_new: function::<usize, ElNew>(leyline.el_new),
+                el_into_any: function::<usize, ElIntoAny>(leyline.el_into_any),
+                children: leyline.children,
+                extend: function::<usize, Extend>(leyline.extend),
+            }),
             found,
         }
     };
@@ -717,15 +761,48 @@ impl Builders {
         output
     }
 
+    /// What `leyline`'s elements are put in a `Div` with. The locator takes
+    /// none of them without.
+    fn leyline(&self) -> &Leyline {
+        self.leyline.as_ref().expect("leyline's elements are located together")
+    }
+
+    /// `parent` with `element` after its other children.
+    fn child_element(&self, mut parent: Div, mut element: AnySlot) -> Div {
+        let leyline = self.leyline();
+        // SAFETY: install checked the children lie in the Div; the element
+        // is moved into them.
+        unsafe { (leyline.extend)(parent.as_mut_ptr().add(leyline.children), &raw mut element) };
+        parent
+    }
+
+    /// `parent` with `el` after its other children.
+    fn child_el(&self, parent: Div, el: El) -> Div {
+        let mut element = AnySlot([0; 32]);
+        // SAFETY: the element takes the El, and the slot has room for it.
+        unsafe { (self.leyline().el_into_any)(element.0.as_mut_ptr().cast(), el) };
+        self.child_element(parent, element)
+    }
+
     fn text(&self, title: &str, subtitle: &str) -> Div {
         let (mut title, mut subtitle) = (
             SharedString::from_str(title),
             SharedString::from_str(subtitle),
         );
-        let mut output = Div::new();
-        // SAFETY: TextBlock::new takes ownership of both strings.
-        unsafe { (self.text_block)(&raw mut output, &raw mut title, &raw mut subtitle) };
-        output
+        match self.text_block {
+            Either::Div(text_block) => {
+                let mut output = Div::new();
+                // SAFETY: TextBlock::new takes ownership of both strings.
+                unsafe { text_block(&raw mut output, &raw mut title, &raw mut subtitle) };
+                output
+            }
+            // In a column of its own, which callers give a size and margins.
+            Either::Leyline(text_block) => {
+                // SAFETY: as above.
+                let block = unsafe { text_block(&raw mut title, &raw mut subtitle) };
+                self.child_el(self.column(0.0), block)
+            }
+        }
     }
 
     /// A title with a line under it, or a title alone where there is no
@@ -758,13 +835,21 @@ impl Builders {
     fn heading(&self, mut parent: Div, title: &str) -> Div {
         let mut title = SharedString::from_str(title);
         let mut heading = Heading::new();
-        let mut output = Div::new();
-        // SAFETY: the heading takes the string; the child call moves both.
-        unsafe {
-            (self.heading)(&raw mut heading, &raw mut title);
-            (self.child_heading)(&raw mut output, &raw mut parent, &raw mut heading);
+        // SAFETY: the heading takes the string.
+        unsafe { (self.heading)(&raw mut heading, &raw mut title) };
+        match self.child_heading {
+            Either::Div(child_heading) => {
+                let mut output = Div::new();
+                // SAFETY: the child call moves the Div and the heading.
+                unsafe { child_heading(&raw mut output, &raw mut parent, &raw mut heading) };
+                output
+            }
+            Either::Leyline(child_heading) => {
+                // SAFETY: the new El takes the heading.
+                let el = unsafe { child_heading((self.leyline().el_new)(), &raw mut heading) };
+                self.child_el(parent, el)
+            }
         }
-        output
     }
 
     /// A page's title, level with what stands beside it: Phoenix's heading
@@ -817,23 +902,38 @@ impl Builders {
     /// A switch by itself. Phoenix passes the new state to `action` when
     /// it is flipped.
     fn toggle(&self, id: &str, checked: bool, action: Action) -> Div {
+        /// As tall as a row's buttons, with the switch in its middle.
+        const SLOT: f32 = 40.0;
         let id = intern(id);
         let mut switch = Switch::new();
-        let mut toggle = Div::new();
-        // SAFETY: Switch::new builds into the buffer, and the row layout
-        // takes the switch.
+        // SAFETY: Switch::new builds into the buffer.
         unsafe { (self.switch_new)(&raw mut switch, id.as_ptr(), id.len(), checked) };
         switch.write(self.found.on_change, self.handler(action));
         switch.write(self.found.on_change + 8, &raw const SWITCH_VTABLE);
-        // SAFETY: as above.
-        unsafe { (self.switch_row)(&raw mut toggle, &raw mut switch) };
-        // Phoenix's layout is 48 pixels tall with the 24-pixel switch 8
-        // from its top, so centred in a row the switch sits 4 above the
-        // row's text and buttons. A 40-pixel slot has it in its middle;
-        // the empty rest of the layout hangs out below.
-        let slot = self.div();
-        self.size(&slot, None, Some(40.0));
-        self.child(slot, toggle)
+        match self.switch_row {
+            Either::Div(switch_row) => {
+                let mut toggle = Div::new();
+                // SAFETY: the row layout takes the switch.
+                unsafe { switch_row(&raw mut toggle, &raw mut switch) };
+                // Phoenix's layout is 48 pixels tall with the 24-pixel
+                // switch 8 from its top, so centred in a row the switch
+                // sits 4 above the row's text and buttons. The slot has it
+                // in its middle; the empty rest of the layout hangs out
+                // below.
+                let slot = self.div();
+                self.size(&slot, None, Some(SLOT));
+                self.child(slot, toggle)
+            }
+            Either::Leyline(into_any) => {
+                let mut element = AnySlot([0; 32]);
+                // SAFETY: the element takes the switch, and the slot has
+                // room for it.
+                unsafe { into_any(element.0.as_mut_ptr().cast(), &raw mut switch, self.found.location as *const c_void) };
+                let slot = self.row(0.0);
+                self.size(&slot, None, Some(SLOT));
+                self.child_element(slot, element)
+            }
+        }
     }
 
     fn button(&self, id: &str, label: &str, action: Action) -> Button {
@@ -1628,6 +1728,94 @@ fn restart_notice(catalog: &super::Catalog, palette_deferred: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vtables of `div`'s children: a `SmallVec` of two elements, whose
+    /// length, or room once they are elsewhere, is past them.
+    fn children(ui: &Builders, div: &Div) -> Vec<usize> {
+        const ROOM: usize = 2;
+        let word = |at: usize| usize::from_ne_bytes(div.0[at..at + 8].try_into().unwrap());
+        let at = ui.found.div_size - 8 - ROOM * 32;
+        let (first, count) = match word(ui.found.div_size - 8) {
+            count if count <= ROOM => (div.0[at..].as_ptr() as usize, count),
+            _ => (word(at), word(at + 8)),
+        };
+        // SAFETY: that many elements of 32 bytes, each with its vtable third.
+        (0..count).map(|index| unsafe { ((first + index * 32 + 16) as *const usize).read_unaligned() }).collect()
+    }
+
+    /// Phoenix's own builders, run from its image: what a settings page is
+    /// made of, as the pages here put it together.
+    #[test]
+    #[ignore = "changes the mapped Phoenix other tests read; run it alone with --ignored"]
+    fn phoenix_builds_what_a_page_is_made_of() {
+        let named = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+        let newest = || crate::windows_builds().into_iter().max_by_key(|path| crate::message_limit::tests::version(path));
+        let Some(path) = named.or_else(newest) else { return eprintln!("no Phoenix to run here") };
+        let image = crate::mapped::map(&path);
+        let ui = crate::startup::UiFeatures { messaging: true, translation: false, theme: false };
+        let sites = crate::sites::Sites::find(image, ui);
+        let plan = crate::settings::plan(image, &sites).unwrap();
+        let composer = crate::composer::plan(
+            image,
+            &sites.composer_render,
+            &sites.composer_when_apps,
+            &sites.composer_apps_closure,
+            &sites.composer_references,
+            &sites.composer_sticker_closure,
+            &sites.composer_send_closure,
+            &sites.composer_thread_send,
+            &sites.composer_reply_mention,
+            &sites.style_debug,
+            plan.div_info(),
+        )
+        .unwrap();
+        // SAFETY: nothing runs in the mapped image but the builders called
+        // here, as the pages call them.
+        unsafe {
+            crate::settings::install(image, plan).unwrap();
+            crate::composer::install(image, composer).unwrap();
+            crate::mapped::run(image, || builds(image));
+        }
+    }
+
+    fn builds(image: &protoncord_hook::Image) {
+        let ui = BUILDERS.get().unwrap();
+        let elements = |what: &str, div: &Div, count: usize| {
+            let children = children(ui, div);
+            assert_eq!(children.len(), count, "{what}");
+            // An element's vtable starts with what drops it, its size and
+            // its alignment, then its methods.
+            for &vtable in &children {
+                let word = |index: usize| image.read_usize(vtable + index * 8).unwrap_or_else(|| panic!("{what}: {vtable:#x}"));
+                assert!(word(0) == 0 || image.is_code(word(0)), "{what}");
+                assert!(word(1) % word(2) == 0 && word(2).is_power_of_two(), "{what}");
+                assert!((3..8).all(|index| image.is_code(word(index))), "{what}");
+            }
+            eprintln!("{what}: {:x?}", children.iter().map(|vtable| vtable - image.base()).collect::<Vec<_>>());
+            children
+        };
+        let action = || Action::TogglePlugin { id: "a-plugin".to_owned() };
+        elements("a column", &ui.column(12.0), 0);
+        let long = "a line of text that is far too long to be kept inside a string, and has to be on the heap";
+        elements("a text in a column", &ui.child(ui.column(0.0), ui.text("A title", long)), 1);
+        let heading = elements("a heading", &ui.heading(ui.column(0.0), "A section"), 1);
+        assert_eq!(elements("two headings", &ui.heading(ui.heading(ui.column(0.0), "A section"), long), 2), [heading[0]; 2]);
+        elements("a switch", &ui.toggle("a-switch", true, action()), 1);
+        elements("a switch's row", &ui.switch("a-switch", "A title", long, false, action()), 2);
+        elements("a button", &ui.child_button(ui.row(8.0), ui.button("a-button", "A label", action())), 1);
+        elements("an icon", &ui.icon("an-icon", "Lock", "A name", action()), 1);
+        let (card, pressable) = ui.pressable(ui.card(), 300.0, "a-card", "A card", action());
+        assert!(pressable);
+        elements("a pressable card", &card, 1);
+        // Past the two a `Div` has room for.
+        let page = (0..5).fold(ui.column(12.0), |page, _| ui.child(ui.heading(page, "A section"), ui.words("A title", "")));
+        elements("a page", &page, 10);
+        let mut page = page;
+        let mut element = AnySlot([0; 32]);
+        // SAFETY: the page is moved into the element.
+        unsafe { (ui.into_any)(element.0.as_mut_ptr().cast(), &raw mut page) };
+        assert!(element.0.iter().any(|&byte| byte != 0));
+    }
 
     #[test]
     fn a_name_is_cut_only_where_it_is_wider_than_its_room() {
