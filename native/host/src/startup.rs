@@ -265,7 +265,7 @@ impl Plans {
             let settings = checked("settings", || settings::plan(image, sites));
             let composer = ui.messaging.then(|| match &settings {
                 Ok(plan) => {
-                    let (div_new, div_size) = plan.div_info();
+                    let div = plan.div_info();
                     checked("composer", || composer::plan(
                         image,
                         &sites.composer_render,
@@ -274,10 +274,10 @@ impl Plans {
                         &sites.composer_references,
                         &sites.composer_sticker_closure,
                         &sites.composer_send_closure,
+                        &sites.composer_thread_send,
                         &sites.composer_reply_mention,
                         &sites.style_debug,
-                        div_new,
-                        div_size,
+                        div,
                     ))
                 }
                 Err(error) => Err(format!("settings builders unavailable: {error}")),

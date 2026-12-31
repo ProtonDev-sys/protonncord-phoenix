@@ -12,6 +12,7 @@ pub(crate) use gpui::{
 };
 pub(crate) use gpui::{banded, empty_element, quest_home};
 pub(crate) mod locate;
+mod leyline;
 mod overlay;
 mod placed;
 mod remembered;
@@ -23,7 +24,7 @@ mod theme_editor;
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
     Anchors, StyleFields, visibility_patterns,
-    all_needles, find_heading_row, find_section, find_style_debug, find_switch_row,
+    all_needles, find_button_row, find_heading_row, find_section, find_style_debug, find_switch_row,
     find_upload_row, find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
 pub(crate) use sidebar::{GROUP_LOAD as SIDEBAR_GROUP_LOAD, find_call as find_sidebar_call};
@@ -889,6 +890,16 @@ pub(crate) struct Plan {
     native: native::Located,
 }
 
+/// What the composer needs of a `Div`.
+#[derive(Clone, Copy)]
+pub(crate) struct DivInfo {
+    pub(crate) new: usize,
+    pub(crate) size: usize,
+    /// Where its children are, and what adds an element to them, where the
+    /// settings pages need it themselves.
+    pub(crate) extend: Option<(usize, usize)>,
+}
+
 impl Plan {
     /// Discord's own dropdown and text field, as far as they were found.
     #[cfg(test)]
@@ -902,8 +913,12 @@ impl Plan {
         self.sidebar.developer_icon(image)
     }
 
-    pub(crate) fn div_info(&self) -> (usize, usize) {
-        (self.gpui.div_new, self.gpui.div_size)
+    pub(crate) fn div_info(&self) -> DivInfo {
+        DivInfo {
+            new: self.gpui.div_new,
+            size: self.gpui.div_size,
+            extend: self.gpui.leyline.map(|leyline| (leyline.children, leyline.extend)),
+        }
     }
 
     /// Optional controls have independent fallbacks. A missing slider
@@ -950,6 +965,7 @@ fn builders_at(image: &Image, sites: &Sites) -> Result<(locate::Section, locate:
         image,
         &section,
         (sites.upload_row.clone()?, sites.upload_id.clone()?),
+        (sites.button_row.clone()?, sites.button_row_id.clone()?),
         (sites.switch_section.clone()?, sites.switch_id.clone()?),
         (sites.heading_section.clone()?, sites.heading_id.clone()?),
         sites.style_debug.clone()?,

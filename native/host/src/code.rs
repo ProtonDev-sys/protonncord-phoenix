@@ -574,6 +574,57 @@ pub(crate) fn last_write(body: &[Instruction], index: usize, register: Register)
     })
 }
 
+/// Every instruction whose write can be what `register` holds just before
+/// `body[index]`: the last write on each way there, by the function's
+/// branches forwards and back. `None` where a way there begins without one:
+/// at the function's entry, or at code that nothing is seen to lead to (a
+/// jump table's case).
+pub(crate) fn reaching_writes(body: &[Instruction], index: usize, register: Register) -> Option<Vec<usize>> {
+    let register = register.full_register();
+    let mut branches: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (at, instruction) in body.iter().enumerate() {
+        if matches!(instruction.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+            branches.entry(instruction.near_branch_target()).or_default().push(at);
+        }
+    }
+    let goes_on = |instruction: &Instruction| {
+        !matches!(
+            instruction.flow_control(),
+            FlowControl::UnconditionalBranch
+                | FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::Interrupt
+                | FlowControl::Exception
+        )
+    };
+    let mut info = InstructionInfoFactory::new();
+    let mut seen = vec![false; body.len()];
+    let mut open = vec![index];
+    let mut found = Vec::new();
+    while let Some(at) = open.pop() {
+        let mut before = branches.get(&body.get(at)?.ip()).cloned().unwrap_or_default();
+        before.extend(at.checked_sub(1).filter(|&previous| goes_on(&body[previous])));
+        // Nothing runs the padding between a jump and what comes after it.
+        if before.is_empty() && body[at].mnemonic() != Mnemonic::Nop {
+            return None;
+        }
+        for at in before {
+            if std::mem::replace(&mut seen[at], true) {
+                continue;
+            }
+            let instruction = &body[at];
+            let wrote = if instruction.mnemonic() == Mnemonic::Call {
+                VOLATILE.contains(&register)
+            } else {
+                writes(&mut info, instruction, register)
+            };
+            if wrote { found.push(at) } else { open.push(at) }
+        }
+    }
+    found.sort_unstable();
+    Some(found)
+}
+
 /// Whether `instruction` writes `register`, a whole one.
 fn writes(info: &mut InstructionInfoFactory, instruction: &Instruction, register: Register) -> bool {
     let mut found = false;
@@ -729,6 +780,25 @@ mod tests {
         assert_eq!(last_write(&body, 4, Register::RCX), Some(3));
         assert_eq!(last_write(&body, 2, Register::RAX), Some(1));
         assert_eq!(last_write(&body, 2, Register::RBX), None);
+    }
+
+    /// As the settings page renderer reads its page since 2.0.102306: after
+    /// the branch that shows a notice instead, which reuses the register.
+    #[test]
+    fn a_write_on_another_way_does_not_reach() {
+        // mov r14,rcx; test eax,eax; je read; mov r14,rdx; jmp end; nop;
+        // read: movzx eax,byte [r14+0x28]; end: ret
+        let code = [
+            0x49, 0x89, 0xce, 0x85, 0xc0, 0x74, 0x06, 0x49, 0x89, 0xd6, 0xeb, 0x06, 0x90, 0x41, 0x0f, 0xb6, 0x46, 0x28,
+            0xc3,
+        ];
+        let body: Vec<_> = instructions(&code, 0x1000).collect();
+        assert_eq!(body.len(), 8);
+        assert_eq!(last_write(&body, 6, Register::R14), Some(3));
+        assert_eq!(reaching_writes(&body, 6, Register::R14), Some(vec![0]));
+        // Both reach the end, and nothing writes rbx on the way.
+        assert_eq!(reaching_writes(&body, 7, Register::R14), Some(vec![0, 3]));
+        assert_eq!(reaching_writes(&body, 6, Register::RBX), None);
     }
 
     /// As the method that reads a type's value into its slot does since

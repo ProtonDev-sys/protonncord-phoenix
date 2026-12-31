@@ -414,8 +414,18 @@ static ORIGINAL_RENDER: OnceLock<Render> = OnceLock::new();
 static ORIGINAL_NAV: OnceLock<BuildNav> = OnceLock::new();
 
 /// The renderer's prologue: eight pushes, then a frame large enough for
-/// `__chkstk` (0x11A8 bytes in 2208, 0x1898 in 2498).
-const HOST_RENDER: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
+/// `__chkstk` (0x11A8 bytes in 2208, 0x1898 in 2498), or since 2.0.102306
+/// one that is not (0xDF8 bytes).
+const HOST_RENDERS: [Pattern; 2] = [
+    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8"),
+    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00"),
+];
+
+fn is_render_prologue(image: &Image, render: usize) -> bool {
+    HOST_RENDERS
+        .iter()
+        .any(|prologue| image.read(render, prologue.span()).is_some_and(|code| prologue.matches(code)))
+}
 /// `BuildNav`'s prologue when it is a function of its own: 0.1.0.2498's,
 /// and 2.0.101989's, which no longer inlines it into the renderer.
 const NAV_PROLOGUES: [Pattern; 2] = [
@@ -458,10 +468,11 @@ const GROUP_SIZE: usize = 64;
 /// drop_list`) and the content it kept in its frame (`mov rcx, [rbp+0x18]`
 /// in 2498, `[rbp+0x10]` in 2.0.101989).
 const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D ?? E8 ?? ?? ?? ??");
-/// Inlined `BuildNav` indirect call site inside `render` (2.0.100863):
-/// `mov [rsp+0x20], reg; lea rcx, [rbp+disp32]; call [__guard_dispatch_icall_fptr]`,
-/// the register being rsi in 2.0.100863 and r14 in 2.0.101321
-/// ([`is_stack_store`] checks the first five bytes).
+/// Inlined `BuildNav` indirect call site inside `render` (2.0.100863, and
+/// again in 2.0.102306): `mov [rsp+0x20], reg; lea rcx, [rbp+disp32];
+/// call [__guard_dispatch_icall_fptr]`. The register, the rows, is rsi in
+/// 2.0.100863, r14 in 2.0.101321 and r11 in 2.0.102306 ([`is_stack_store`]
+/// checks the first five bytes).
 const INLINED_NAV_CALL: Pattern =
     Pattern::new("?? 89 ?? 24 20 48 8D 8D ?? ?? 00 00 FF 15 ?? ?? ?? ??");
 
@@ -502,7 +513,7 @@ pub(crate) fn find_call(image: &Image) -> Result<usize, String> {
         .scan(GROUP_LOAD)
         .into_iter()
         .filter_map(|site| image.function(site).map(|(start, _)| start))
-        .filter(|&render| image.read(render, HOST_RENDER.span()).is_some_and(|code| HOST_RENDER.matches(code)))
+        .filter(|&render| is_render_prologue(image, render))
         .collect();
     renders.sort_unstable();
     renders.dedup();
@@ -579,10 +590,7 @@ fn lists_utility_group(image: &Image, table: usize) -> bool {
 /// In `render`, the call of the row builder: its output, state and rows are
 /// in the frame, and the builder drops the rows when it has nothing to add.
 fn nav_call(image: &Image, render: usize) -> Result<usize, String> {
-    if !image
-        .read(render, HOST_RENDER.span())
-        .is_some_and(|code| HOST_RENDER.matches(code))
-    {
+    if !is_render_prologue(image, render) {
         return Err("settings sidebar renderer changed".into());
     }
     let body = crate::code::function(image, render).ok_or("missing settings host function")?;
@@ -606,10 +614,7 @@ fn nav_call(image: &Image, render: usize) -> Result<usize, String> {
 /// In `render`, finds the inlined `BuildNav` CFG call site and its preceding
 /// pair of `drop_list` calls.
 fn inlined_nav_site(image: &Image, render: usize) -> Result<(usize, usize), String> {
-    if !image
-        .read(render, HOST_RENDER.span())
-        .is_some_and(|code| HOST_RENDER.matches(code))
-    {
+    if !is_render_prologue(image, render) {
         return Err("settings sidebar renderer changed".into());
     }
     let code = function_code(image, render)?;
@@ -755,10 +760,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<
         Ok::<_, String>(u16::from_le_bytes(bytes.try_into().unwrap()))
     };
 
-    if !image
-        .read(render, HOST_RENDER.span())
-        .is_some_and(|code| HOST_RENDER.matches(code))
-    {
+    if !is_render_prologue(image, render) {
         return Err("settings sidebar prologues changed".into());
     }
     // SAFETY: each callback's call site and layout were validated above.

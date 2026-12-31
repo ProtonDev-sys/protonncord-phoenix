@@ -30,6 +30,8 @@ pub(crate) struct Sites {
     pub(crate) heading_section: Site,
     pub(crate) heading_id: Site,
     pub(crate) style_debug: Site,
+    pub(crate) button_row: Site,
+    pub(crate) button_row_id: Site,
     pub(crate) sidebar_call: Site,
     pub(crate) refresh_check: Site,
     pub(crate) send_body: Site,
@@ -48,6 +50,7 @@ pub(crate) struct Sites {
     pub(crate) composer_apps_closure: Site,
     pub(crate) composer_sticker_closure: Site,
     pub(crate) composer_send_closure: Site,
+    pub(crate) composer_thread_send: Site,
     pub(crate) composer_reply_mention: Site,
     pub(crate) markdown_parse: Site,
     pub(crate) markdown_old: Site,
@@ -117,8 +120,8 @@ pub(crate) struct Sites {
 
 // Rediscover previously missing or moved sites on the first launch after
 // updating, even if the previous cache is still fresh.
-const FORMAT: &str = "protoncord-sites 39";
-const NAMES: [&str; 80] = [
+const FORMAT: &str = "protoncord-sites 40";
+const NAMES: [&str; 83] = [
     "label",
     "visibility",
     "section",
@@ -129,6 +132,8 @@ const NAMES: [&str; 80] = [
     "heading_section",
     "heading_id",
     "style_debug",
+    "button_row",
+    "button_row_id",
     "sidebar_call",
     "refresh_check",
     "send_body",
@@ -143,6 +148,7 @@ const NAMES: [&str; 80] = [
     "composer_apps_closure",
     "composer_sticker_closure",
     "composer_send_closure",
+    "composer_thread_send",
     "composer_reply_mention",
     "markdown_parse",
     "markdown_old",
@@ -312,6 +318,7 @@ impl Sites {
             };
             projection::find(&anchors, row_site.clone(), content)
         });
+        let button = check(|| settings::find_button_row(&anchors, &upload, &style_debug));
         let mut sites = Self {
             label,
             visibility,
@@ -328,6 +335,8 @@ impl Sites {
                 .map(|&(section, _)| section)
                 .map_err(Clone::clone),
             heading_id: heading.map(|(_, id)| id),
+            button_row: button.as_ref().map(|&(row, _)| row).map_err(Clone::clone),
+            button_row_id: button.map(|(_, id)| id),
             style_debug,
             sidebar_call,
             refresh_check,
@@ -345,6 +354,7 @@ impl Sites {
             composer_apps_closure: selected_site(&comp, |sites| &sites.apps_closure),
             composer_sticker_closure: selected_site(&comp, |sites| &sites.sticker_closure),
             composer_send_closure: selected_site(&comp, |sites| &sites.send_closure),
+            composer_thread_send: selected_site(&comp, |sites| &sites.thread_send),
             composer_reply_mention: selected_site(&comp, |sites| &sites.reply_mention),
             markdown_parse: selected_site(&markdown, |sites| &sites.0),
             markdown_old: selected_site(&markdown, |sites| &sites.1),
@@ -425,6 +435,8 @@ impl Sites {
             &self.heading_section,
             &self.heading_id,
             &self.style_debug,
+            &self.button_row,
+            &self.button_row_id,
             &self.sidebar_call,
             &self.refresh_check,
             &self.send_body,
@@ -439,6 +451,7 @@ impl Sites {
             &self.composer_apps_closure,
             &self.composer_sticker_closure,
             &self.composer_send_closure,
+            &self.composer_thread_send,
             &self.composer_reply_mention,
             &self.markdown_parse,
             &self.markdown_old,
@@ -515,6 +528,8 @@ impl Sites {
             heading_section: next()?,
             heading_id: next()?,
             style_debug: next()?,
+            button_row: next()?,
+            button_row_id: next()?,
             sidebar_call: next()?,
             refresh_check: next()?,
             send_body: next()?,
@@ -531,6 +546,7 @@ impl Sites {
             composer_apps_closure: next()?,
             composer_sticker_closure: next()?,
             composer_send_closure: next()?,
+            composer_thread_send: next()?,
             composer_reply_mention: next()?,
             markdown_parse: next()?,
             markdown_old: next()?,
@@ -772,7 +788,7 @@ mod tests {
         assert!(parse(&text.replace(&label, "label 2")).is_none());
         assert!(parse(&text[..text.len() - 1]).is_none());
         let payload = crate::compatibility::verified(&text).unwrap();
-        let old = payload.replacen(super::FORMAT, "protoncord-sites 38", 1);
+        let old = payload.replacen(super::FORMAT, "protoncord-sites 39", 1);
         assert!(parse(&crate::compatibility::checked(&old)).is_none());
         for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
             assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());
