@@ -2,9 +2,12 @@
 //! started, so that a test can see what they make of what the host hands
 //! them without a Discord running.
 //!
-//! `Image::map` leaves two things out that such a function may need: what
-//! the image imports, and the storage each of its threads has.
+//! `Image::map` leaves out what such a function may need: what the image
+//! imports, the storage each of its threads has, and the C runtime linked
+//! into it, whose locks Rust's standard library takes too.
 
+use crate::code;
+use iced_x86::Mnemonic;
 use protoncord_hook::Image;
 use std::{arch::asm, path::Path, sync::OnceLock};
 use windows_sys::Win32::System::{
@@ -21,8 +24,8 @@ const MODULES: [&str; 5] =
 static MAPPED: OnceLock<(usize, usize)> = OnceLock::new();
 
 /// `Image::map`, after which a crash says where in Phoenix it was.
-pub(crate) fn map(path: &Path) -> Image {
-    let image = Image::map(path).unwrap();
+pub(crate) fn map(path: &Path) -> &'static Image {
+    let image: &'static Image = Box::leak(Box::new(Image::map(path).unwrap()));
     let end = image.sections().iter().map(|section| section.address + section.len).max().unwrap();
     if MAPPED.set((image.base(), end)).is_ok() {
         // SAFETY: the handler reads what it is given and the stack.
@@ -31,22 +34,34 @@ pub(crate) fn map(path: &Path) -> Image {
     image
 }
 
+/// How a panic or a C++ exception is raised, which someone may catch.
+const THROWN: u32 = 0xe06d_7363;
+
 /// Prints an exception's kind, where it was and what of the image is on the
-/// stack, and leaves it to others.
+/// stack. Phoenix would try again and again after most.
 unsafe extern "system" fn report(exception: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system gives both, and the stack runs up from `Rsp`.
     unsafe {
         let (record, context) = (&*(*exception).ExceptionRecord, &*(*exception).ContextRecord);
         let &(base, end) = MAPPED.get().unwrap();
-        let place = |address: usize| if (base..end).contains(&address) { format!("Phoenix+{:x}", address - base) } else { format!("{address:x}") };
+        let own = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
+        let place = |address: usize| match address {
+            at if (base..end).contains(&at) => format!("Phoenix+{:x}", at - base),
+            at if (own..own + 0x1000_0000).contains(&at) => format!("test+{:x}", at - own),
+            at => format!("{at:x}"),
+        };
         let kind = record.ExceptionCode as u32;
         if kind >= 0xc000_0000 {
-            eprintln!("exception {kind:x} at {} {:x?}", place(context.Rip as usize), &record.ExceptionInformation[..2]);
+            eprintln!("exception {kind:x} at {}, address {}, Phoenix is at {base:x}", place(context.Rip as usize), place(record.ExceptionInformation[1]));
             let top: usize;
             asm!("mov {}, gs:[8]", out(reg) top, options(nostack, preserves_flags, readonly));
             let on_stack = (context.Rsp as usize..top).step_by(8).map(|at| (at as *const usize).read());
-            let shown: Vec<String> = on_stack.filter(|address| (base..end).contains(address)).take(40).map(place).collect();
+            let shown: Vec<String> = on_stack.map(place).filter(|place| place.contains('+')).take(60).collect();
             eprintln!("on the stack: {}", shown.join(" "));
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            if kind != THROWN {
+                std::process::abort();
+            }
         }
     }
     0
@@ -55,39 +70,74 @@ unsafe extern "system" fn report(exception: *mut EXCEPTION_POINTERS) -> i32 {
 const IMPORTS: usize = 1;
 const THREAD_STORAGE: usize = 9;
 
-/// The address and size of a PE32+ data directory.
-fn directory(image: &Image, index: usize) -> (usize, usize) {
-    let nt = image.base() + image.read_u32(image.base() + 0x3c).unwrap_or(0) as usize;
+/// What the field at `offset` of a mapped image's optional header points at.
+fn header(image: &Image, offset: usize) -> usize {
     // SAFETY: a mapped image has its headers, and `Image` checked these.
-    let field = |at: usize| unsafe { ((nt + 0x18 + 112 + index * 8 + at) as *const u32).read_unaligned() } as usize;
-    (image.base() + field(0), field(4))
+    let field = |at: usize| unsafe { ((image.base() + at) as *const u32).read_unaligned() } as usize;
+    image.base() + field(field(0x3c) + 0x18 + offset)
+}
+
+/// A PE32+ data directory.
+fn directory(image: &Image, index: usize) -> usize {
+    header(image, 112 + index * 8)
 }
 
 /// Runs `what` on a thread of its own, on which the functions of `image` can
-/// run.
+/// run. The thread is left waiting: what Phoenix would do as one ends needs
+/// more of Phoenix than there is.
 ///
 /// # Safety
 /// Nothing else runs or reads the image, and `what` calls no more of it than
-/// functions it hands what they take.
-pub(crate) unsafe fn run(image: &Image, what: impl FnOnce() + Send) {
+/// functions it hands what they take. Once in a process.
+pub(crate) unsafe fn run(image: &'static Image, what: impl FnOnce() + Send + 'static) {
     // SAFETY: the caller's promise.
     unsafe { resolve(image) };
-    std::thread::scope(|scope| {
-        let done = scope.spawn(|| {
-            // SAFETY: as above; the thread is this one.
-            let given = unsafe { Storage::give(image) };
-            what();
-            drop(given);
-        });
-        done.join().unwrap();
+    let (done, waits) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: as above; the storage is this thread's.
+        unsafe {
+            give_storage(image);
+            start_runtime(image);
+        }
+        done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(what))).unwrap();
+        loop {
+            std::thread::park();
+        }
     });
+    if let Err(panic) = waits.recv().unwrap() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Starts the C runtime of `image`, as its entry point does first:
+/// `__scrt_initialize_crt(exe)`, then `_initterm_e` with the runtime's own
+/// table. The one after that, with what Phoenix sets up, is left out.
+unsafe fn start_runtime(image: &Image) {
+    const ENTRY_POINT: usize = 16;
+    // `call __security_init_cookie`, then a jump to that function.
+    let entry = code::function(image, header(image, ENTRY_POINT)).unwrap();
+    let main = entry.iter().find(|instruction| instruction.mnemonic() == Mnemonic::Jmp).unwrap().near_branch64();
+    let calls = code::calls(&code::function(image, main as usize).unwrap());
+    assert_eq!(calls[0].args[0], code::Value::Immediate(1), "the entry point does not start the C runtime first");
+    let (first, last, table) = calls
+        .iter()
+        .find_map(|call| match call.args {
+            [code::Value::Static(first), code::Value::Static(last), ..] => Some((first, last, call.target)),
+            _ => None,
+        })
+        .unwrap();
+    // SAFETY: the runtime's own functions, as it calls them.
+    unsafe {
+        assert!(std::mem::transmute::<usize, unsafe extern "C" fn(i32) -> bool>(calls[0].target)(1));
+        assert_eq!(std::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> i32>(table)(first, last), 0);
+    }
 }
 
 /// Fills in what `image` imports of [`MODULES`].
 unsafe fn resolve(image: &Image) {
     // SAFETY: the import tables of a mapped image, which end with a zero.
     let text = |at: usize| unsafe { std::ffi::CStr::from_ptr(at as *const _) };
-    let (mut module, _) = directory(image, IMPORTS);
+    let mut module = directory(image, IMPORTS);
     loop {
         let field = |at: usize| image.read_u32(module + at).unwrap() as usize;
         let (names, name, slots) = (field(0), field(12), field(16));
@@ -115,50 +165,32 @@ unsafe fn resolve(image: &Image) {
     }
 }
 
-/// This thread's storage of the image, in a list of the storage of every
-/// module that takes the system's place. It is put back in the end: the
-/// system frees it with the thread.
-struct Storage {
-    before: *const usize,
-    _list: Vec<usize>,
-    _block: Vec<u128>,
-}
-
-impl Storage {
-    /// The place of the image's storage in the list, past any the system
-    /// gave.
+/// Gives this thread its storage of `image`: in a copy of the list of the
+/// storage each module has on it, which takes the system's place.
+///
+/// # Safety
+/// As for [`run`], and the thread never ends.
+unsafe fn give_storage(image: &Image) {
+    // The storage's place in the list, past any the system gave.
     const PLACE: usize = 63;
-
-    /// # Safety
-    /// As for [`run`].
-    unsafe fn give(image: &Image) -> Self {
-        let (at, _) = directory(image, THREAD_STORAGE);
-        let word = |index: usize| image.read_usize(at + index * 8).unwrap();
-        let (start, end, index) = (word(0), word(1), word(2));
-        let zeros = image.read_u32(at + 32).unwrap() as usize;
-        let mut block = vec![0u128; (end - start + zeros).div_ceil(16)];
-        let mut list = vec![0usize; Self::PLACE + 1];
+    let at = directory(image, THREAD_STORAGE);
+    let word = |index: usize| image.read_usize(at + index * 8).unwrap();
+    let (start, end, index) = (word(0), word(1), word(2));
+    let zeros = image.read_u32(at + 32).unwrap() as usize;
+    let block = Box::leak(vec![0u128; (end - start + zeros).div_ceil(16)].into_boxed_slice());
+    let list = Box::leak(Box::new([0usize; PLACE + 1]));
+    // SAFETY: the template lies in the image and fits the block. The list
+    // this thread has is preceded by its length and a link, as `TLS_VECTOR`
+    // has it, and holds that many entries.
+    unsafe {
+        std::ptr::copy_nonoverlapping(start as *const u8, block.as_mut_ptr().cast(), end - start);
         let before: *const usize;
-        // SAFETY: the template lies in the image and fits the block. The
-        // list this thread has is preceded by its length and a link, as
-        // `TLS_VECTOR` has it, and holds that many entries.
-        unsafe {
-            std::ptr::copy_nonoverlapping(start as *const u8, block.as_mut_ptr().cast(), end - start);
-            asm!("mov {}, gs:[0x58]", out(reg) before, options(nostack, preserves_flags, readonly));
-            let length = before.sub(2).cast::<u32>().read() as usize;
-            assert!((1..Self::PLACE).contains(&length), "{length} modules have storage on this thread");
-            std::ptr::copy_nonoverlapping(before, list.as_mut_ptr(), length);
-            list[Self::PLACE] = block.as_ptr() as usize;
-            image.patch(index, &(Self::PLACE as u32).to_le_bytes()).unwrap();
-            asm!("mov gs:[0x58], {}", in(reg) list.as_ptr(), options(nostack, preserves_flags));
-        }
-        Self { before, _list: list, _block: block }
-    }
-}
-
-impl Drop for Storage {
-    fn drop(&mut self) {
-        // SAFETY: what this thread had, which is still there.
-        unsafe { asm!("mov gs:[0x58], {}", in(reg) self.before, options(nostack, preserves_flags)) };
+        asm!("mov {}, gs:[0x58]", out(reg) before, options(nostack, preserves_flags, readonly));
+        let length = before.sub(2).cast::<u32>().read() as usize;
+        assert!((1..PLACE).contains(&length), "{length} modules have storage on this thread");
+        std::ptr::copy_nonoverlapping(before, list.as_mut_ptr(), length);
+        list[PLACE] = block.as_ptr() as usize;
+        image.patch(index, &(PLACE as u32).to_le_bytes()).unwrap();
+        asm!("mov gs:[0x58], {}", in(reg) list.as_ptr(), options(nostack, preserves_flags));
     }
 }

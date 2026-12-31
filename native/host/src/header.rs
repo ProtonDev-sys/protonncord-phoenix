@@ -160,6 +160,10 @@ fn find(image: &Image) -> Vec<Site> {
     vec![find_closure(image)]
 }
 
+/// The templates of the element IDs `"name-{}"` and `"role-dot-{}"`.
+pub(crate) const NAME_ID: &[u8] = b"\x05name-\xc0\x00";
+pub(crate) const ROLE_DOT_ID: &[u8] = b"\trole-dot-\xc0\x00";
+
 /// The closure is the function, among those loading the `"name-"` or the
 /// `"role-dot-"` element ID template and their callers, that opens with the
 /// one-shot gate `mov rax,[rdx]; cmp byte [rax],1` and whose layout can be
@@ -167,11 +171,11 @@ fn find(image: &Image) -> Vec<Site> {
 /// 2.0.102306 another comes between them. The name is made in a function the
 /// closure calls, the role's dot in the closure itself.
 fn find_closure(image: &Image) -> Site {
-    let mut targets = image.find_data(b"\x05name-\xc0\x00");
+    let mut targets = image.find_data(NAME_ID);
     if targets.is_empty() {
         return Err("no \"name-\" element ID".into());
     }
-    targets.extend(image.find_data(b"\trole-dot-\xc0\x00"));
+    targets.extend(image.find_data(ROLE_DOT_ID));
     let loaders: HashSet<usize> = image
         .lea_references(&targets)
         .into_iter()

@@ -1748,14 +1748,15 @@ mod tests {
     #[test]
     #[ignore = "changes the mapped Phoenix other tests read; run it alone with --ignored"]
     fn phoenix_builds_what_a_page_is_made_of() {
-        let newest = crate::windows_builds().into_iter().max_by_key(|path| crate::message_limit::tests::version(path));
-        let Some(path) = newest else { return eprintln!("no Phoenix to run here") };
+        let named = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+        let newest = || crate::windows_builds().into_iter().max_by_key(|path| crate::message_limit::tests::version(path));
+        let Some(path) = named.or_else(newest) else { return eprintln!("no Phoenix to run here") };
         let image = crate::mapped::map(&path);
         let ui = crate::startup::UiFeatures { messaging: true, translation: false, theme: false };
-        let sites = crate::sites::Sites::find(&image, ui);
-        let plan = crate::settings::plan(&image, &sites).unwrap();
+        let sites = crate::sites::Sites::find(image, ui);
+        let plan = crate::settings::plan(image, &sites).unwrap();
         let composer = crate::composer::plan(
-            &image,
+            image,
             &sites.composer_render,
             &sites.composer_when_apps,
             &sites.composer_apps_closure,
@@ -1771,9 +1772,9 @@ mod tests {
         // SAFETY: nothing runs in the mapped image but the builders called
         // here, as the pages call them.
         unsafe {
-            crate::settings::install(&image, plan).unwrap();
-            crate::composer::install(&image, composer).unwrap();
-            crate::mapped::run(&image, || builds(&image));
+            crate::settings::install(image, plan).unwrap();
+            crate::composer::install(image, composer).unwrap();
+            crate::mapped::run(image, || builds(image));
         }
     }
 
